@@ -1,6 +1,7 @@
 """Supabase access-token verification for the ResearchGraph API."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 import os
 from urllib.parse import urlparse
@@ -26,6 +27,32 @@ class InvalidAccessToken(RuntimeError):
 
 class AuthVerificationUnavailable(RuntimeError):
     """The Supabase signing-key or Auth endpoint could not be reached."""
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedCaller:
+    """Verified caller identity alongside the caller's Bearer token for RLS calls."""
+
+    user_id: str
+    access_token: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.user_id, str) or not self.user_id.strip():
+            raise InvalidAccessToken("Authenticated caller user_id is required.")
+        try:
+            normalized_user_id = str(uuid.UUID(self.user_id.strip()))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise InvalidAccessToken("Authenticated caller user_id must be a valid UUID.") from exc
+        if not isinstance(self.access_token, str) or not self.access_token.strip():
+            raise InvalidAccessToken("Authenticated caller access_token is required.")
+        object.__setattr__(self, "user_id", normalized_user_id)
+        object.__setattr__(self, "access_token", self.access_token.strip())
+
+    def __repr__(self) -> str:
+        return f"AuthenticatedCaller(user_id={self.user_id!r}, access_token='[REDACTED]')"
+
+    def __str__(self) -> str:
+        return repr(self)
 
 
 def _supabase_url() -> str:

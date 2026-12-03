@@ -10,9 +10,21 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 try:
-    from .auth import AuthConfigurationError, AuthVerificationUnavailable, InvalidAccessToken, verify_access_token
+    from .auth import (
+        AuthenticatedCaller,
+        AuthConfigurationError,
+        AuthVerificationUnavailable,
+        InvalidAccessToken,
+        verify_access_token,
+    )
 except ImportError:  # Supports Render's backend-root command: uvicorn main:app
-    from auth import AuthConfigurationError, AuthVerificationUnavailable, InvalidAccessToken, verify_access_token
+    from auth import (
+        AuthenticatedCaller,
+        AuthConfigurationError,
+        AuthVerificationUnavailable,
+        InvalidAccessToken,
+        verify_access_token,
+    )
 
 try:
     from .pipeline import (
@@ -83,7 +95,9 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "An internal server error occurred."})
 
 
-def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> str:
+def _authenticate_credentials(
+    credentials: HTTPAuthorizationCredentials | None,
+) -> AuthenticatedCaller:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=401,
@@ -91,7 +105,11 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
-        return str(verify_access_token(credentials.credentials))
+        user_uuid = verify_access_token(credentials.credentials)
+        return AuthenticatedCaller(
+            user_id=str(user_uuid),
+            access_token=credentials.credentials,
+        )
     except AuthConfigurationError as exc:
         logger.error("Auth configuration error: %s", exc.__class__.__name__)
         raise HTTPException(status_code=503, detail="Backend authentication is not configured.") from exc
@@ -105,6 +123,18 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
             detail="Your sign-in session is invalid or expired. Please sign in again.",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+
+def get_authenticated_caller(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> AuthenticatedCaller:
+    """Validate the incoming Supabase Bearer token and return caller ID plus token."""
+    return _authenticate_credentials(credentials)
+
+
+def get_current_user(caller: AuthenticatedCaller = Depends(get_authenticated_caller)) -> str:
+    """Compatibility adapter returning verified user_id for legacy endpoints."""
+    return caller.user_id
 
 
 app.add_middleware(

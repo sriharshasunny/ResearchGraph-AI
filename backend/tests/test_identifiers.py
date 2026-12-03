@@ -313,3 +313,91 @@ def test_metadata_extraction_is_pure_deduplicated_and_never_invents_aliases():
         NormalizedIdentifier("arxiv", "arxiv:1706.03762v7", "1706.03762")
     ]
     assert identifiers.SUPPORTED_IDENTIFIER_TYPES == ("doi", "openalex", "arxiv", "pmid", "pmcid", "isbn", "other")
+
+
+def test_openalex_extraction_preserves_cross_linked_arxiv_locations_and_serializes_deterministically():
+    work = {
+        "id": "https://openalex.org/W2626778328",
+        "doi": "https://doi.org/10.48550/arXiv.1706.03762",
+        "ids": {
+            "openalex": "W2626778328",
+            "pmid": "31452104",
+            "pmcid": "PMC6712345",
+        },
+        "primary_location": {
+            "landing_page_url": "https://arxiv.org/abs/1706.03762v7",
+            "pdf_url": "https://arxiv.org/pdf/1706.03762v7.pdf",
+        },
+        "locations": [
+            {"landing_page_url": "https://arxiv.org/abs/1706.03762", "pdf_url": None},
+            {"landing_page_url": "https://neurips.cc/paper/7181", "pdf_url": "https://neurips.cc/paper/7181.pdf"},
+        ],
+    }
+    extracted = extract_identifiers_from_openalex(work)
+    assert extracted == [
+        NormalizedIdentifier("doi", "https://doi.org/10.48550/arXiv.1706.03762", "10.48550/arxiv.1706.03762"),
+        NormalizedIdentifier("openalex", "https://openalex.org/W2626778328", "W2626778328"),
+        NormalizedIdentifier("arxiv", "https://arxiv.org/abs/1706.03762v7", "1706.03762"),
+        NormalizedIdentifier("pmid", "31452104", "31452104"),
+        NormalizedIdentifier("pmcid", "PMC6712345", "PMC6712345"),
+    ]
+
+    records = identifiers.serialize_identifier_records(extracted, default_provider="openalex")
+    assert records == [
+        {
+            "identifier_type": "doi",
+            "original_value": "https://doi.org/10.48550/arXiv.1706.03762",
+            "normalized_value": "10.48550/arxiv.1706.03762",
+            "source_provider": "openalex",
+            "is_primary": True,
+        },
+        {
+            "identifier_type": "openalex",
+            "original_value": "https://openalex.org/W2626778328",
+            "normalized_value": "W2626778328",
+            "source_provider": "openalex",
+            "is_primary": False,
+        },
+        {
+            "identifier_type": "arxiv",
+            "original_value": "https://arxiv.org/abs/1706.03762v7",
+            "normalized_value": "1706.03762",
+            "source_provider": "arxiv",
+            "is_primary": False,
+        },
+        {
+            "identifier_type": "pmid",
+            "original_value": "31452104",
+            "normalized_value": "31452104",
+            "source_provider": "openalex",
+            "is_primary": False,
+        },
+        {
+            "identifier_type": "pmcid",
+            "original_value": "PMC6712345",
+            "normalized_value": "PMC6712345",
+            "source_provider": "openalex",
+            "is_primary": False,
+        },
+    ]
+
+
+def test_serialize_identifier_records_preserves_caller_order_and_single_primary():
+    arxiv_v5 = normalize_arxiv("arXiv:1706.03762v5")
+    arxiv_v7 = normalize_arxiv("https://arxiv.org/abs/1706.03762v7")
+    doi = normalize_doi("https://doi.org/10.48550/arXiv.1706.03762")
+    doi_dup = normalize_doi("10.48550/ARXIV.1706.03762")
+    openalex = normalize_openalex("https://openalex.org/W2626778328")
+
+    # Input order [arXiv, DOI, OpenAlex] must keep arXiv as the sole primary record.
+    records = identifiers.serialize_identifier_records(
+        [arxiv_v5, doi, arxiv_v7, openalex, doi_dup],
+        default_provider="openalex",
+    )
+    assert [(item["identifier_type"], item["normalized_value"], item["is_primary"]) for item in records] == [
+        ("arxiv", "1706.03762", True),
+        ("doi", "10.48550/arxiv.1706.03762", False),
+        ("openalex", "W2626778328", False),
+    ]
+    assert sum(1 for item in records if item["is_primary"]) == 1
+    assert [item["source_provider"] for item in records] == ["arxiv", "openalex", "openalex"]

@@ -17,6 +17,27 @@ from urllib.parse import quote, urlparse
 
 import requests
 
+try:
+    from .identifiers import (
+        InvalidIdentifierError,
+        NormalizedIdentifier,
+        extract_identifiers_from_arxiv,
+        extract_identifiers_from_openalex,
+        extract_metadata_identifiers,
+        parse_external_identifier,
+        serialize_identifier_records,
+    )
+except ImportError:  # Supports backend-root execution: uvicorn main:app
+    from identifiers import (
+        InvalidIdentifierError,
+        NormalizedIdentifier,
+        extract_identifiers_from_arxiv,
+        extract_identifiers_from_openalex,
+        extract_metadata_identifiers,
+        parse_external_identifier,
+        serialize_identifier_records,
+    )
+
 OPENALEX = "https://api.openalex.org/works"
 ARXIV_API = "https://export.arxiv.org/api/query"
 USER_AGENT = "ResearchGraphAI/1.0 (academic paper indexing; contact: configure OPENALEX_MAILTO)"
@@ -29,7 +50,6 @@ ALLOWED_RELATIONS = {
 }
 ALLOWED_ENTITY_TYPES = {"Author", "Method", "Model", "Dataset", "Algorithm", "Concept", "ResearchTask", "Paper"}
 SECTION_RE = re.compile(r"^(?:\d+(?:\.\d+)*\s+)?(?:abstract|introduction|related work|background|method(?:ology)?|approach|experiments?|results?|discussion|limitations?|conclusion|references)\s*$", re.I)
-ARXIV_RE = re.compile(r"^(?:arxiv:)?((?:\d{4}\.\d{4,5})(?:v\d+)?|[a-z-]+/\d{7}(?:v\d+)?)$", re.I)
 
 
 class PipelineError(RuntimeError):
@@ -134,16 +154,39 @@ def _abstract_from_inverted(index: dict[str, list[int]] | None) -> str:
     return " ".join(word for word in words if word)
 
 
+def extract_paper_identifiers(metadata: dict[str, Any]) -> list[NormalizedIdentifier]:
+    """Extract canonical normalized identifiers from provider or paper metadata."""
+    return extract_metadata_identifiers(metadata)
+
+
 def _openalex_id(value: str) -> str:
-    raw = value.strip()
-    if raw.startswith("https://openalex.org/"):
-        return raw
-    if re.fullmatch(r"W\d+", raw, re.I):
-        return f"https://openalex.org/{raw.upper()}"
-    if raw.startswith("https://doi.org/") or raw.lower().startswith("10."):
-        doi = raw.removeprefix("https://doi.org/")
-        return f"{OPENALEX}/https://doi.org/{quote(doi, safe='/') }"
-    return raw
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    try:
+        parsed = parse_external_identifier(value)
+    except InvalidIdentifierError:
+        return ""
+    if parsed.kind != "external" or parsed.identifier is None:
+        return ""
+    if parsed.identifier.identifier_type == "openalex":
+        return f"https://openalex.org/{parsed.identifier.normalized_value}"
+    if parsed.identifier.identifier_type == "doi":
+        return f"{OPENALEX}/https://doi.org/{quote(parsed.identifier.normalized_value, safe='/')}"
+    return ""
+
+
+def _preserved_provider_ids(
+    raw_ids: Any,
+    extracted: list[NormalizedIdentifier],
+) -> dict[str, str]:
+    preserved: dict[str, str] = {}
+    if isinstance(raw_ids, dict):
+        for key, value in raw_ids.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                preserved[key.strip()] = value.strip()
+    for item in extracted:
+        preserved.setdefault(item.identifier_type, item.original_value)
+    return preserved
 
 
 def _normalize_openalex(work: dict[str, Any]) -> dict[str, Any]:
@@ -156,28 +199,47 @@ def _normalize_openalex(work: dict[str, Any]) -> dict[str, Any]:
     locations = [work.get("best_oa_location") or {}, work.get("primary_location") or {}, work.get("open_access") or {}]
     pdf_url = next((location.get("pdf_url") or location.get("oa_url") for location in locations if location.get("pdf_url") or location.get("oa_url")), None)
     primary = work.get("primary_location") or {}
+    extracted_identifiers = extract_identifiers_from_openalex(work)
+    preserved_ids = _preserved_provider_ids(work.get("ids"), extracted_identifiers)
     return {
         "id": work.get("id"), "title": work.get("title") or "Untitled paper", "authors": authors,
         "abstract": _abstract_from_inverted(work.get("abstract_inverted_index")),
-        "year": work.get("publication_year"), "doi": work.get("doi"), "venue": (primary.get("source") or {}).get("display_name"),
+        "year": work.get("publication_year"), "doi": work.get("doi") or preserved_ids.get("doi"),
+        "venue": (primary.get("source") or {}).get("display_name"),
         "source": "OpenAlex", "source_url": work.get("id"), "pdf_url": pdf_url,
         "open_access": bool((work.get("open_access") or {}).get("is_oa")),
         "topics": [topic.get("display_name") for topic in (work.get("topics") or work.get("concepts") or [])[:30] if topic.get("display_name")],
+        "ids": preserved_ids,
+        "identifiers": serialize_identifier_records(extracted_identifiers, default_provider="openalex"),
     }
 
 
-def _arxiv_metadata(value: str) -> dict[str, Any] | None:
-    match = ARXIV_RE.fullmatch(value.strip())
-    if not match:
+def _arxiv_provider_id(value: str) -> str | None:
+    if not isinstance(value, str) or not value.strip():
         return None
-    arxiv_id = match.group(1)
+    try:
+        parsed = parse_external_identifier(value)
+    except InvalidIdentifierError:
+        return None
+    if parsed.kind != "external" or parsed.identifier is None or parsed.identifier.identifier_type != "arxiv":
+        return None
+    version_match = re.search(r"(v[1-9]\d*)(?:\.pdf)?$", parsed.identifier.original_value.strip(), re.I)
+    if version_match:
+        return f"{parsed.identifier.normalized_value}{version_match.group(1).lower()}"
+    return parsed.identifier.normalized_value
+
+
+def _arxiv_metadata(value: str) -> dict[str, Any] | None:
+    arxiv_id = _arxiv_provider_id(value)
+    if not arxiv_id:
+        return None
     try:
         response = _session().get(ARXIV_API, params={"id_list": arxiv_id}, timeout=(5, 30))
         response.raise_for_status()
         root = ET.fromstring(response.text)
     except (requests.RequestException, ET.ParseError) as exc:
         raise PipelineError("arXiv metadata could not be retrieved.") from exc
-    ns = {"a": "http://www.w3.org/2005/Atom"}
+    ns = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
     entry = root.find("a:entry", ns)
     if entry is None or entry.findtext("a:id", default="", namespaces=ns).endswith("/api/errors"):
         raise PaperNotFound("The requested arXiv record was not found.")
@@ -186,10 +248,19 @@ def _arxiv_metadata(value: str) -> dict[str, Any] | None:
     authors = [author for author in authors if author["name"]]
     published = entry.findtext("a:published", default="", namespaces=ns)
     abstract = " ".join(entry.findtext("a:summary", default="", namespaces=ns).split())
+    raw_doi = entry.findtext("arxiv:doi", default="", namespaces=ns).strip() or None
     canonical = f"arxiv:{arxiv_id}"
-    return {"id": canonical, "title": title, "authors": authors, "abstract": abstract, "year": int(published[:4]) if published[:4].isdigit() else None,
-            "doi": None, "venue": "arXiv", "source": "arXiv", "source_url": f"https://arxiv.org/abs/{arxiv_id}",
-            "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}", "open_access": True, "topics": []}
+    record: dict[str, Any] = {
+        "id": canonical, "title": title, "authors": authors, "abstract": abstract,
+        "year": int(published[:4]) if published[:4].isdigit() else None,
+        "doi": raw_doi, "venue": "arXiv", "source": "arXiv",
+        "source_url": f"https://arxiv.org/abs/{arxiv_id}",
+        "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}", "open_access": True, "topics": [],
+    }
+    extracted = extract_identifiers_from_arxiv(record)
+    record["ids"] = _preserved_provider_ids(None, extracted)
+    record["identifiers"] = serialize_identifier_records(extracted, default_provider="arxiv")
+    return record
 
 
 def get_paper_metadata(paper_id: str) -> dict[str, Any]:

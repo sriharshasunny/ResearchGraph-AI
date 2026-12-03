@@ -337,3 +337,62 @@ def test_fastapi_get_current_user_maps_auth_exceptions_to_expected_http_statuses
     )
     res_unavail_503 = client.get("/api/graph", headers={"Authorization": "Bearer synthetic-token"})
     assert res_unavail_503.status_code == 503
+
+
+def test_authenticated_caller_preserves_validated_token_and_redacts_secrets(monkeypatch, caplog):
+    from fastapi import Depends, FastAPI
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    _mock_jwks(monkeypatch, private_key.public_key())
+    monkeypatch.setattr(main, "verify_access_token", auth.verify_access_token)
+
+    valid_token = _signed_es256_token(private_key)
+    expired_token = _signed_es256_token(private_key, expires_in=-10, issued_at_offset=-60)
+
+    caller = auth.AuthenticatedCaller(user_id=USER_ID, access_token=valid_token)
+    assert caller.user_id == USER_ID
+    assert caller.access_token == valid_token
+    assert valid_token not in repr(caller)
+    assert valid_token not in str(caller)
+    assert "[REDACTED]" in repr(caller)
+
+    with pytest.raises(auth.InvalidAccessToken):
+        auth.AuthenticatedCaller(user_id="", access_token=valid_token)
+    with pytest.raises(auth.InvalidAccessToken):
+        auth.AuthenticatedCaller(user_id="not-a-uuid", access_token=valid_token)
+    with pytest.raises(auth.InvalidAccessToken):
+        auth.AuthenticatedCaller(user_id=USER_ID, access_token="   ")
+
+    probe_app = FastAPI()
+
+    @probe_app.get("/caller")
+    def read_caller(resolved: auth.AuthenticatedCaller = Depends(main.get_authenticated_caller)):
+        # Simulate accidental logging of caller object; token must never appear.
+        main.logger.info("Authenticated caller resolved: %s", resolved)
+        return {"user_id": resolved.user_id, "token_present": resolved.access_token == valid_token}
+
+    @probe_app.get("/user-id")
+    def read_user_id(user_id: str = Depends(main.get_current_user)):
+        return {"user_id": user_id}
+
+    probe_client = TestClient(probe_app)
+    with caplog.at_level("INFO", logger="researchgraph.api"):
+        ok_caller = probe_client.get(
+            "/caller?owner_id=99999999-9999-4999-8999-999999999999",
+            headers={
+                "Authorization": f"Bearer {valid_token}",
+                "X-Owner-Id": "99999999-9999-4999-8999-999999999999",
+            },
+        )
+    assert ok_caller.status_code == 200
+    assert ok_caller.json() == {"user_id": USER_ID, "token_present": True}
+    assert valid_token not in ok_caller.text
+    assert valid_token not in caplog.text
+
+    ok_uid = probe_client.get("/user-id", headers={"Authorization": f"Bearer {valid_token}"})
+    assert ok_uid.status_code == 200
+    assert ok_uid.json() == {"user_id": USER_ID}
+
+    assert probe_client.get("/caller").status_code == 401
+    assert probe_client.get("/caller", headers={"Authorization": "Bearer not-a-jwt"}).status_code == 401
+    assert probe_client.get("/caller", headers={"Authorization": f"Bearer {expired_token}"}).status_code == 401

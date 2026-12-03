@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 from urllib.parse import unquote, urlparse
 import uuid
+
+ALLOWED_SOURCE_PROVIDERS = {"openalex", "arxiv", "crossref", "manual_upload", "other"}
 
 IdentifierType = Literal["doi", "openalex", "arxiv", "pmid", "pmcid", "isbn", "other"]
 
@@ -413,17 +415,51 @@ def extract_identifiers_from_openalex(work: dict[str, Any]) -> list[NormalizedId
         except InvalidIdentifierError:
             return
 
+    def _try_add_arxiv_url(value: Any) -> None:
+        if not isinstance(value, str) or not value.strip():
+            return
+        parsed = urlparse(value.strip())
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme in {"http", "https"} and host in _ARXIV_HOSTS:
+            _try_add("arxiv", value)
+
     _try_add("openalex", work.get("id"))
     _try_add("doi", work.get("doi"))
 
     ids_map = work.get("ids")
     if isinstance(ids_map, dict):
-        for id_type in ("openalex", "doi", "pmid", "pmcid"):
+        for id_type in ("openalex", "doi", "arxiv", "pmid", "pmcid"):
             _try_add(id_type, ids_map.get(id_type))
 
     _try_add("pmid", work.get("pmid"))
     _try_add("pmcid", work.get("pmcid"))
     _try_add("arxiv", work.get("arxiv_id"))
+
+    # Cross-linked arXiv URLs appear in OpenAlex location metadata without guessing from DOIs.
+    for loc_key in ("primary_location", "best_oa_location", "open_access"):
+        loc = work.get(loc_key)
+        if isinstance(loc, dict):
+            _try_add_arxiv_url(loc.get("landing_page_url"))
+            _try_add_arxiv_url(loc.get("pdf_url"))
+            _try_add_arxiv_url(loc.get("oa_url"))
+    locations = work.get("locations")
+    if isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict):
+                _try_add_arxiv_url(loc.get("landing_page_url"))
+                _try_add_arxiv_url(loc.get("pdf_url"))
+    _try_add_arxiv_url(work.get("pdf_url"))
+
+    raw_identifiers = work.get("identifiers")
+    if isinstance(raw_identifiers, list):
+        for item in raw_identifiers:
+            if isinstance(item, NormalizedIdentifier):
+                _try_add(item.identifier_type, item.original_value)
+            elif isinstance(item, dict):
+                id_type = item.get("identifier_type")
+                orig = item.get("original_value")
+                if id_type in SUPPORTED_IDENTIFIER_TYPES and isinstance(orig, str):
+                    _try_add(id_type, orig)
 
     return _dedupe_and_sort_identifiers(candidates)
 
@@ -446,7 +482,24 @@ def extract_identifiers_from_arxiv(record: dict[str, Any]) -> list[NormalizedIde
     _try_add("arxiv", record.get("id"))
     _try_add("arxiv", record.get("arxiv_id"))
     _try_add("arxiv", record.get("source_url"))
+    _try_add("arxiv", record.get("pdf_url"))
     _try_add("doi", record.get("doi"))
+
+    ids_map = record.get("ids")
+    if isinstance(ids_map, dict):
+        for id_type in ("arxiv", "doi", "openalex", "pmid", "pmcid"):
+            _try_add(id_type, ids_map.get(id_type))
+
+    raw_identifiers = record.get("identifiers")
+    if isinstance(raw_identifiers, list):
+        for item in raw_identifiers:
+            if isinstance(item, NormalizedIdentifier):
+                _try_add(item.identifier_type, item.original_value)
+            elif isinstance(item, dict):
+                id_type = item.get("identifier_type")
+                orig = item.get("original_value")
+                if id_type in SUPPORTED_IDENTIFIER_TYPES and isinstance(orig, str):
+                    _try_add(id_type, orig)
 
     return _dedupe_and_sort_identifiers(candidates)
 
@@ -471,3 +524,33 @@ def extract_metadata_identifiers(metadata: dict[str, Any]) -> list[NormalizedIde
         except InvalidIdentifierError:
             pass
     return _dedupe_and_sort_identifiers(candidates)
+
+
+def infer_identifier_source_provider(
+    identifier: NormalizedIdentifier,
+    default_provider: str = "other",
+) -> str:
+    """Return the canonical provenance provider tag for a normalized identifier."""
+    if identifier.identifier_type in {"openalex", "arxiv"}:
+        return identifier.identifier_type
+    return default_provider if default_provider in ALLOWED_SOURCE_PROVIDERS else "other"
+
+
+def serialize_identifier_records(
+    identifiers: Sequence[NormalizedIdentifier],
+    default_provider: str = "other",
+) -> list[dict[str, Any]]:
+    """Serialize deduplicated identifiers preserving input order with the first marked primary."""
+    deduped: dict[tuple[IdentifierType, str], NormalizedIdentifier] = {}
+    for item in identifiers:
+        deduped.setdefault((item.identifier_type, item.normalized_value), item)
+    return [
+        {
+            "identifier_type": item.identifier_type,
+            "original_value": item.original_value,
+            "normalized_value": item.normalized_value,
+            "source_provider": infer_identifier_source_provider(item, default_provider),
+            "is_primary": idx == 0,
+        }
+        for idx, item in enumerate(deduped.values())
+    ]

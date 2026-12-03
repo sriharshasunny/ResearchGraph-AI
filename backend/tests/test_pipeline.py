@@ -627,3 +627,118 @@ def test_graph_failure_keeps_vector_stage_as_a_reported_partial_result(monkeypat
     assert status["stage"] == "knowledge_graph"
     assert status["vector_ready"] is True
     assert status["graph_ready"] is False
+
+
+def test_normalize_openalex_preserves_ids_pmid_pmcid_and_cross_linked_arxiv():
+    work = {
+        "id": "https://openalex.org/W2626778328",
+        "title": "Attention Is All You Need",
+        "doi": "https://doi.org/10.48550/arXiv.1706.03762",
+        "ids": {
+            "openalex": "https://openalex.org/W2626778328",
+            "doi": "https://doi.org/10.48550/arXiv.1706.03762",
+            "pmid": "https://pubmed.ncbi.nlm.nih.gov/31452104/",
+            "pmcid": "https://pmc.ncbi.nlm.nih.gov/articles/PMC6712345/",
+        },
+        "authorships": [{"author": {"id": "https://openalex.org/A1", "display_name": "A. Vaswani"}}],
+        "abstract_inverted_index": {"Attention": [0], "model.": [1]},
+        "publication_year": 2017,
+        "primary_location": {
+            "landing_page_url": "https://arxiv.org/abs/1706.03762v7",
+            "pdf_url": "https://arxiv.org/pdf/1706.03762v7.pdf",
+            "source": {"display_name": "NeurIPS"},
+        },
+        "best_oa_location": {"pdf_url": "https://arxiv.org/pdf/1706.03762v7.pdf"},
+        "open_access": {"is_oa": True},
+        "topics": [{"display_name": "Transformers"}],
+    }
+
+    normalized = pipeline._normalize_openalex(work)
+    assert normalized["id"] == "https://openalex.org/W2626778328"
+    assert normalized["title"] == "Attention Is All You Need"
+    assert normalized["authors"] == [{"name": "A. Vaswani", "id": "https://openalex.org/A1"}]
+    assert normalized["venue"] == "NeurIPS"
+    assert normalized["year"] == 2017
+    assert normalized["doi"] == "https://doi.org/10.48550/arXiv.1706.03762"
+    assert normalized["ids"]["pmid"] == "https://pubmed.ncbi.nlm.nih.gov/31452104/"
+    assert normalized["ids"]["pmcid"] == "https://pmc.ncbi.nlm.nih.gov/articles/PMC6712345/"
+    assert normalized["ids"]["arxiv"] == "https://arxiv.org/abs/1706.03762v7"
+
+    extracted = pipeline.extract_paper_identifiers(normalized)
+    assert [(item.identifier_type, item.normalized_value) for item in extracted] == [
+        ("doi", "10.48550/arxiv.1706.03762"),
+        ("openalex", "W2626778328"),
+        ("arxiv", "1706.03762"),
+        ("pmid", "31452104"),
+        ("pmcid", "PMC6712345"),
+    ]
+    assert {item.identifier_type: item.original_value for item in extracted}["arxiv"].startswith("https://arxiv.org/")
+
+
+def test_get_paper_metadata_uses_external_identifiers_and_never_fetches_uuids(monkeypatch):
+    openalex_calls: list[str] = []
+    arxiv_calls: list[tuple[str, dict | None]] = []
+
+    def fake_request_json(url, params=None):
+        openalex_calls.append(url)
+        return {
+            "id": "https://openalex.org/W2626778328",
+            "title": "Synthetic OpenAlex Work",
+            "doi": "https://doi.org/10.48550/arXiv.1706.03762",
+            "ids": {
+                "openalex": "https://openalex.org/W2626778328",
+                "pmid": "31452104",
+            },
+            "authorships": [],
+            "topics": [],
+            "open_access": {"is_oa": False},
+        }
+
+    class FakeArxivResponse:
+        text = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">'
+            "<entry>"
+            "<id>http://arxiv.org/abs/1706.03762v7</id>"
+            "<published>2017-06-12T00:00:00Z</published>"
+            "<title>Attention Is All You Need</title>"
+            "<summary>Synthetic arXiv abstract.</summary>"
+            "<arxiv:doi>10.48550/arXiv.1706.03762</arxiv:doi>"
+            "</entry>"
+            "</feed>"
+        )
+
+        def raise_for_status(self):
+            return None
+
+    class FakeSession:
+        def get(self, url, *, params=None, timeout=None):
+            arxiv_calls.append((url, params))
+            return FakeArxivResponse()
+
+    monkeypatch.setattr(pipeline, "_request_json", fake_request_json)
+    monkeypatch.setattr(pipeline, "_session", lambda: FakeSession())
+
+    with pytest.raises(pipeline.PaperNotFound):
+        pipeline.get_paper_metadata("00000000-0000-4000-8000-000000000001")
+    with pytest.raises(pipeline.PaperNotFound):
+        pipeline.get_paper_metadata("31452104")
+    assert openalex_calls == []
+    assert arxiv_calls == []
+
+    oa_doi_meta = pipeline.get_paper_metadata("doi:10.48550/ARXIV.1706.03762")
+    oa_id_meta = pipeline.get_paper_metadata("https://api.openalex.org/works/w2626778328")
+    arxiv_meta = pipeline.get_paper_metadata("https://arxiv.org/abs/1706.03762v7")
+
+    assert openalex_calls == [
+        "https://api.openalex.org/works/https://doi.org/10.48550/arxiv.1706.03762",
+        "https://openalex.org/W2626778328",
+    ]
+    assert arxiv_calls == [(pipeline.ARXIV_API, {"id_list": "1706.03762v7"})]
+    assert oa_doi_meta["ids"]["pmid"] == "31452104"
+    assert oa_id_meta["id"] == "https://openalex.org/W2626778328"
+    assert arxiv_meta["id"] == "arxiv:1706.03762v7"
+    assert [(item.identifier_type, item.normalized_value) for item in pipeline.extract_paper_identifiers(arxiv_meta)] == [
+        ("doi", "10.48550/arxiv.1706.03762"),
+        ("arxiv", "1706.03762"),
+    ]

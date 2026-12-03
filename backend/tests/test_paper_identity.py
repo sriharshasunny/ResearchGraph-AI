@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import importlib
 import os
+import re
 import threading
 import time
 import uuid
@@ -12,12 +13,15 @@ import pytest
 import requests
 
 from backend import paper_identity
+from backend.auth import AuthenticatedCaller
 from backend.identifiers import (
     InvalidIdentifierError,
     NormalizedIdentifier,
     normalize_arxiv,
     normalize_doi,
     normalize_openalex,
+    normalize_pmcid,
+    normalize_pmid,
     normalize_uuid,
 )
 from backend.paper_identity import (
@@ -27,8 +31,12 @@ from backend.paper_identity import (
     IdentityServiceUnavailable,
     IdentityValidationError,
     PaperIdentityError,
+    PaperLookupResult,
     PaperMetadataInput,
     PaperResolutionResult,
+    StoredPaperRecord,
+    get_owned_paper,
+    lookup_paper_ids_by_identifiers,
     resolve_or_create_paper,
 )
 
@@ -49,31 +57,112 @@ class StatefulFakePostgrest:
         self.identifiers: dict[tuple[str, str, str], dict] = {}
         self.requests_seen: list[dict] = []
         self.inject_failure: tuple[int, dict] | None = None
+        self.inject_get_failure: tuple[int, object] | None = None
+        self.inject_foreign_leak: bool = False
 
-    def post(self, url, *, json, headers, timeout):
-        class FakeResponse:
-            def __init__(self, status_code: int, payload: dict):
-                self.status_code = status_code
-                self._payload = payload
+    class _FakeResponse:
+        def __init__(self, status_code: int, payload: object):
+            self.status_code = status_code
+            self._payload = payload
 
-            def json(self):
-                return self._payload
+        def json(self):
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload
 
+    def get(self, url, *, params=None, headers=None, timeout=None):
         with self._lock:
-            self.requests_seen.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
-            if self.inject_failure is not None:
-                code, body = self.inject_failure
-                return FakeResponse(code, body)
+            params = params or {}
+            headers = headers or {}
+            self.requests_seen.append(
+                {"method": "GET", "url": url, "params": params, "headers": headers, "timeout": timeout}
+            )
+            if self.inject_get_failure is not None:
+                code, body = self.inject_get_failure
+                return self._FakeResponse(code, body)
 
             auth_header = headers.get("Authorization", "")
             token = auth_header.removeprefix("Bearer ").strip()
             owner_id = self.token_to_uid.get(token)
             if not owner_id:
-                return FakeResponse(401, {"code": "28000", "message": "RG_UNAUTHENTICATED"})
+                return self._FakeResponse(401, {"code": "28000", "message": "RG_UNAUTHENTICATED"})
+
+            owner_filter = str(params.get("owner_id") or "")
+            expected_owner = owner_filter.removeprefix("eq.") if owner_filter.startswith("eq.") else owner_id
+
+            if url.endswith("/rest/v1/papers"):
+                id_filter = str(params.get("id") or "")
+                target_id = id_filter.removeprefix("eq.")
+                rows = []
+                for paper_id, rec in self.papers.items():
+                    if paper_id != target_id:
+                        continue
+                    if not self.inject_foreign_leak and rec["owner_id"] != expected_owner:
+                        continue
+                    p = rec.get("paper") or {}
+                    rows.append(
+                        {
+                            "id": rec["id"],
+                            "owner_id": rec["owner_id"],
+                            "title": p.get("title", "Untitled paper"),
+                            "abstract": p.get("abstract"),
+                            "publication_year": p.get("publication_year"),
+                            "venue": p.get("venue"),
+                            "source_provider": p.get("source_provider", "other"),
+                            "source_url": p.get("source_url"),
+                            "pdf_url": p.get("pdf_url"),
+                            "open_access": p.get("open_access"),
+                            "access_type": p.get("access_type", "metadata_only"),
+                            "metadata": p.get("metadata", {}),
+                            "created_at": "2026-12-03T00:00:00Z",
+                            "updated_at": "2026-12-03T00:00:00Z",
+                        }
+                    )
+                return self._FakeResponse(200, rows[:1])
+
+            if url.endswith("/rest/v1/paper_identifiers"):
+                or_expr = str(params.get("or") or "")
+                clause_pairs = re.findall(
+                    r'and\(identifier_type\.eq\.([^,]+),normalized_value\.eq\."((?:\\.|[^"\\])*)"\)',
+                    or_expr,
+                )
+                wanted = {
+                    (id_type, norm.replace('\\"', '"').replace("\\\\", "\\"))
+                    for id_type, norm in clause_pairs
+                }
+                rows = []
+                for (row_owner, row_type, row_norm), item in self.identifiers.items():
+                    if not self.inject_foreign_leak and row_owner != expected_owner:
+                        continue
+                    if (row_type, row_norm) in wanted:
+                        rows.append(
+                            {
+                                "paper_id": item["paper_id"],
+                                "owner_id": item["owner_id"],
+                                "identifier_type": item["identifier_type"],
+                                "normalized_value": item["normalized_value"],
+                            }
+                        )
+                return self._FakeResponse(200, rows)
+
+            return self._FakeResponse(404, {"message": "Not found"})
+
+    def post(self, url, *, json, headers, timeout):
+        with self._lock:
+            self.requests_seen.append({"method": "POST", "url": url, "json": json, "headers": headers, "timeout": timeout})
+            if self.inject_failure is not None:
+                code, body = self.inject_failure
+                return self._FakeResponse(code, body)
+
+            auth_header = headers.get("Authorization", "")
+            token = auth_header.removeprefix("Bearer ").strip()
+            owner_id = self.token_to_uid.get(token)
+            if not owner_id:
+                return self._FakeResponse(401, {"code": "28000", "message": "RG_UNAUTHENTICATED"})
 
             items = json.get("p_identifiers")
             if not isinstance(items, list) or not items:
-                return FakeResponse(400, {"code": "22023", "message": "RG_INVALID_IDENTIFIER"})
+                return self._FakeResponse(400, {"code": "22023", "message": "RG_INVALID_IDENTIFIER"})
 
             matched: set[str] = set()
             for item in items:
@@ -83,7 +172,7 @@ class StatefulFakePostgrest:
 
             if len(matched) > 1:
                 ordered = ",".join(sorted(matched))
-                return FakeResponse(
+                return self._FakeResponse(
                     409,
                     {"code": "P0409", "message": f"RG_ALIAS_CONFLICT: identifiers resolve to multiple papers ({ordered})"},
                 )
@@ -109,7 +198,7 @@ class StatefulFakePostgrest:
                     },
                 )
 
-            return FakeResponse(200, {"paper_id": paper_id, "created": created})
+            return self._FakeResponse(200, {"paper_id": paper_id, "created": created})
 
 
 def _configure_env(monkeypatch, fake_store: StatefulFakePostgrest | None = None):
@@ -117,6 +206,7 @@ def _configure_env(monkeypatch, fake_store: StatefulFakePostgrest | None = None)
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_fixture")
     store = fake_store or StatefulFakePostgrest()
     monkeypatch.setattr(paper_identity.requests, "post", store.post)
+    monkeypatch.setattr(paper_identity.requests, "get", store.get)
     return store
 
 
@@ -809,3 +899,241 @@ def test_integration_helpers_validate_cleanup_identity_sync_and_strict_mode(monk
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(AssertionError, match="REQUIRE_LIVE_IDENTITY_TESTS=1"):
         _require_live_supabase_env()
+
+
+def test_get_owned_paper_reads_owner_scoped_records_and_never_mutates_or_leaks(monkeypatch):
+    store = _configure_env(monkeypatch)
+    caller_a = AuthenticatedCaller(user_id=USER_A, access_token=TOKEN_A)
+    caller_b = AuthenticatedCaller(user_id=USER_B, access_token=TOKEN_B)
+
+    created = resolve_or_create_paper(
+        access_token=TOKEN_A,
+        identifiers=[normalize_doi("10.1234/owned-read")],
+        paper=PaperMetadataInput(
+            title="Owned Paper",
+            abstract="Synthetic abstract",
+            publication_year=2025,
+            venue="NeurIPS",
+            source_provider="openalex",
+            source_url="https://openalex.org/W1",
+            open_access=True,
+            access_type="metadata_only",
+            metadata={"arxiv_versions": ["1706.03762v7"]},
+        ),
+    )
+    post_count_before = sum(1 for r in store.requests_seen if r["method"] == "POST")
+
+    found = get_owned_paper(caller_a, created.paper_id)
+    assert isinstance(found, StoredPaperRecord)
+    assert found.paper_id == created.paper_id
+    assert str(found.owner_id) == USER_A
+    assert found.title == "Owned Paper"
+    assert found.publication_year == 2025
+    assert found.metadata == {"arxiv_versions": ["1706.03762v7"]}
+
+    # Absent UUID and foreign-owned UUID both return None without revealing existence.
+    assert get_owned_paper(caller_a, uuid.uuid4()) is None
+    assert get_owned_paper(caller_b, created.paper_id) is None
+
+    # Even if an upstream response leaks a cross-user row, defense-in-depth hides it.
+    store.inject_foreign_leak = True
+    assert get_owned_paper(caller_b, created.paper_id) is None
+    store.inject_foreign_leak = False
+
+    # Verify read-only GET headers/params and zero POST/RPC calls.
+    get_reqs = [r for r in store.requests_seen if r["method"] == "GET"]
+    assert len(get_reqs) == 4
+    assert sum(1 for r in store.requests_seen if r["method"] == "POST") == post_count_before
+    first_get = get_reqs[0]
+    assert first_get["url"] == f"{PROJECT_URL}/rest/v1/papers"
+    assert first_get["headers"]["Authorization"] == f"Bearer {TOKEN_A}"
+    assert first_get["headers"]["apikey"] == "sb_publishable_fixture"
+    assert first_get["params"]["owner_id"] == f"eq.{USER_A}"
+    assert first_get["params"]["id"] == f"eq.{created.paper_id}"
+
+    # Invalid UUID fails locally without issuing an HTTP request.
+    reqs_before = len(store.requests_seen)
+    with pytest.raises(IdentityValidationError):
+        get_owned_paper(caller_a, "not-a-uuid")
+    assert len(store.requests_seen) == reqs_before
+
+
+def test_lookup_paper_ids_by_identifiers_resolves_aliases_conflicts_and_empty_inputs(monkeypatch):
+    store = _configure_env(monkeypatch)
+    caller_a = AuthenticatedCaller(user_id=USER_A, access_token=TOKEN_A)
+    caller_b = AuthenticatedCaller(user_id=USER_B, access_token=TOKEN_B)
+
+    # Empty identifiers must short-circuit with zero HTTP requests.
+    assert lookup_paper_ids_by_identifiers(caller_a, []) is None
+    assert store.requests_seen == []
+
+    # Comma + parentheses in DOI verify PostgREST filter quoting.
+    doi = normalize_doi("10.1002/(SICI)1097-0258(1998)17:1,2")
+    openalex = normalize_openalex("https://openalex.org/W2626778328")
+    arxiv = normalize_arxiv("arXiv:1706.03762v7")
+    pmid = normalize_pmid("31452104")
+    pmcid = normalize_pmcid("PMC6712345")
+
+    paper_1 = resolve_or_create_paper(
+        access_token=TOKEN_A,
+        identifiers=[doi, openalex, arxiv, pmid, pmcid],
+        paper=PaperMetadataInput(title="Paper One", source_provider="openalex"),
+    )
+    paper_2 = resolve_or_create_paper(
+        access_token=TOKEN_A,
+        identifiers=[normalize_doi("10.9999/other-paper")],
+        paper=PaperMetadataInput(title="Paper Two", source_provider="openalex"),
+    )
+    post_count_before = sum(1 for r in store.requests_seen if r["method"] == "POST")
+
+    # Individual lookup by DOI, OpenAlex ID, or arXiv ID returns paper_1.paper_id.
+    res_doi = lookup_paper_ids_by_identifiers(caller_a, [doi])
+    res_oa = lookup_paper_ids_by_identifiers(caller_a, [normalize_openalex("w2626778328")])
+    res_arxiv = lookup_paper_ids_by_identifiers(caller_a, [normalize_arxiv("1706.03762")])
+    assert isinstance(res_doi, PaperLookupResult)
+    assert res_doi.paper_id == paper_1.paper_id
+    assert res_oa is not None and res_oa.paper_id == paper_1.paper_id
+    assert res_arxiv is not None and res_arxiv.paper_id == paper_1.paper_id
+
+    # Duplicate/multiple aliases resolving to the same paper collapse deterministically.
+    res_multi = lookup_paper_ids_by_identifiers(
+        caller_a,
+        [doi, normalize_doi(f"https://doi.org/{doi.normalized_value}"), arxiv, openalex, pmid, pmcid],
+    )
+    assert res_multi is not None
+    assert res_multi.paper_id == paper_1.paper_id
+    assert len(res_multi.identifiers) == 5
+
+    # Foreign user and unowned aliases return None without creating any rows.
+    assert lookup_paper_ids_by_identifiers(caller_b, [doi, openalex]) is None
+    assert lookup_paper_ids_by_identifiers(caller_a, [normalize_doi("10.9999/missing")]) is None
+    assert len(store.papers) == 2
+    assert sum(1 for r in store.requests_seen if r["method"] == "POST") == post_count_before
+
+    # Conflicting aliases pointing to two different owned papers raise AliasConflictError.
+    with pytest.raises(AliasConflictError) as exc_info:
+        lookup_paper_ids_by_identifiers(caller_a, [doi, normalize_doi("10.9999/other-paper")])
+    assert set(exc_info.value.conflicting_paper_ids) == {str(paper_1.paper_id), str(paper_2.paper_id)}
+
+    # Tampered normalized_value is rejected locally before HTTP.
+    reqs_before = len(store.requests_seen)
+    forged = NormalizedIdentifier("doi", "10.1234/real", "10.9999/forged")
+    with pytest.raises(IdentityValidationError):
+        lookup_paper_ids_by_identifiers(caller_a, [forged])
+    assert len(store.requests_seen) == reqs_before
+
+
+def test_read_helpers_map_auth_404_timeout_5xx_and_malformed_responses_safely(monkeypatch):
+    store = _configure_env(monkeypatch)
+    caller = AuthenticatedCaller(user_id=USER_A, access_token=TOKEN_A)
+    doi = normalize_doi("10.1234/error-cases")
+
+    # 401 / 403 -> IdentityAuthenticationError without leaking token
+    for status_code in (401, 403):
+        store.inject_get_failure = (status_code, {"message": "unauthorized"})
+        for fn in (
+            lambda: get_owned_paper(caller, USER_A),
+            lambda: lookup_paper_ids_by_identifiers(caller, [doi]),
+        ):
+            with pytest.raises(IdentityAuthenticationError) as exc:
+                fn()
+            assert TOKEN_A not in str(exc.value)
+
+    # PGRST116 returns None, whereas non-row 404 endpoint error raises PaperIdentityError
+    store.inject_get_failure = (404, {"code": "PGRST116", "message": "not found"})
+    assert get_owned_paper(caller, USER_A) is None
+    assert lookup_paper_ids_by_identifiers(caller, [doi]) is None
+
+    store.inject_get_failure = (404, {"message": "relation missing"})
+    with pytest.raises(PaperIdentityError):
+        get_owned_paper(caller, USER_A)
+
+    # 5xx / 429 -> IdentityServiceUnavailable
+    for status_code in (429, 503):
+        store.inject_get_failure = (status_code, {"message": "unavailable"})
+        with pytest.raises(IdentityServiceUnavailable):
+            lookup_paper_ids_by_identifiers(caller, [doi])
+
+    # Malformed JSON or non-list payload -> PaperIdentityError
+    store.inject_get_failure = (200, ValueError("bad json"))
+    with pytest.raises(PaperIdentityError):
+        get_owned_paper(caller, USER_A)
+
+    store.inject_get_failure = (200, {"unexpected": "object"})
+    with pytest.raises(PaperIdentityError):
+        lookup_paper_ids_by_identifiers(caller, [doi])
+
+    # Network timeout -> IdentityServiceUnavailable
+    def raise_timeout(*_args, **_kwargs):
+        raise requests.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(paper_identity.requests, "get", raise_timeout)
+    with pytest.raises(IdentityServiceUnavailable):
+        get_owned_paper(caller, USER_A)
+    with pytest.raises(IdentityServiceUnavailable):
+        lookup_paper_ids_by_identifiers(caller, [doi])
+
+
+def test_resolve_or_create_paper_preserves_caller_primary_order_over_duplicates(monkeypatch):
+    store = _configure_env(monkeypatch)
+    arxiv = normalize_arxiv("arXiv:1706.03762v7")
+    doi = normalize_doi("10.48550/arXiv.1706.03762")
+    openalex = normalize_openalex("https://openalex.org/W2626778328")
+    arxiv_dup = normalize_arxiv("1706.03762v5")
+
+    res = resolve_or_create_paper(
+        access_token=TOKEN_A,
+        identifiers=[arxiv, doi, openalex, arxiv_dup],
+        paper=PaperMetadataInput(title="Attention Is All You Need", source_provider="openalex"),
+    )
+    assert res.created is True
+    sent = store.requests_seen[0]["json"]["p_identifiers"]
+    assert [(row["identifier_type"], row["normalized_value"], row["is_primary"]) for row in sent] == [
+        ("arxiv", "1706.03762", True),
+        ("doi", "10.48550/arxiv.1706.03762", False),
+        ("openalex", "W2626778328", False),
+    ]
+    assert sum(1 for row in sent if row["is_primary"]) == 1
+
+
+@pytest.mark.parametrize(
+    "malformed_row",
+    [
+        {"owner_id": USER_A, "paper_id": USER_A, "identifier_type": ["doi"], "normalized_value": "10.1234/abc"},
+        {"owner_id": USER_A, "paper_id": USER_A, "identifier_type": "doi", "normalized_value": {"nested": "value"}},
+        {"owner_id": USER_A, "paper_id": USER_A, "normalized_value": "10.1234/abc"},
+        {"owner_id": USER_A, "paper_id": USER_A, "identifier_type": "doi"},
+        {"owner_id": USER_A, "paper_id": USER_A, "identifier_type": "doi", "normalized_value": "   "},
+        {"owner_id": USER_A, "paper_id": USER_A, "identifier_type": "unsupported_type", "normalized_value": "10.1234/abc"},
+    ],
+)
+def test_lookup_paper_ids_rejects_malformed_postgrest_identifier_rows(monkeypatch, malformed_row):
+    store = _configure_env(monkeypatch)
+    caller = AuthenticatedCaller(user_id=USER_A, access_token=TOKEN_A)
+    doi = normalize_doi("10.1234/abc")
+
+    store.inject_get_failure = (200, [malformed_row])
+    with pytest.raises(PaperIdentityError) as exc_info:
+        lookup_paper_ids_by_identifiers(caller, [doi])
+    assert type(exc_info.value) is PaperIdentityError
+
+
+def test_lookup_paper_ids_accepts_valid_multi_alias_rows_after_type_validation(monkeypatch):
+    store = _configure_env(monkeypatch)
+    caller = AuthenticatedCaller(user_id=USER_A, access_token=TOKEN_A)
+    doi = normalize_doi("10.1234/multi-valid")
+    openalex = normalize_openalex("W2626778328")
+    arxiv = normalize_arxiv("1706.03762v7")
+
+    created = resolve_or_create_paper(
+        access_token=TOKEN_A,
+        identifiers=[arxiv, doi, openalex],
+        paper=PaperMetadataInput(title="Multi Alias Valid Paper", source_provider="openalex"),
+    )
+    post_count = sum(1 for req in store.requests_seen if req["method"] == "POST")
+
+    result = lookup_paper_ids_by_identifiers(caller, [arxiv, doi, openalex])
+    assert result is not None
+    assert result.paper_id == created.paper_id
+    assert result.matched_identifiers == (arxiv, doi, openalex)
+    assert sum(1 for req in store.requests_seen if req["method"] == "POST") == post_count
