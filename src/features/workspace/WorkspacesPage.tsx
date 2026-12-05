@@ -32,6 +32,12 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, type ReadingStatus } from '../../context/AppContext';
+import { useAuth } from '../../context/AuthContext';
+import {
+  normalizeAuthenticatedUserId,
+  readUserStorageJson,
+  writeUserStorageJson,
+} from '../../lib/userStorage';
 import {
   askResearchQuestion,
   getPaperChunks,
@@ -54,6 +60,25 @@ type StatusFilter = 'all' | ReadingStatus | 'indexed';
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DOI_REGEX = /\b(10\.\d{4,9}\/[-._;()/:A-Z0-9]+)\b/i;
 const ARXIV_REGEX = /\b(?:arxiv[:\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)\b/i;
+
+function isWorkspaceChatHistory(value: unknown): value is Record<string, ChatMessage[]> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value as Record<string, unknown>).every(messages =>
+    Array.isArray(messages) && messages.every(message => {
+      if (!message || typeof message !== 'object') return false;
+      const item = message as Partial<ChatMessage>;
+      return typeof item.id === 'string' &&
+        (item.sender === 'user' || item.sender === 'assistant') &&
+        typeof item.content === 'string' &&
+        typeof item.timestamp === 'string';
+    }),
+  );
+}
+
+function isWorkspaceScratchpads(value: unknown): value is Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value as Record<string, unknown>).every(item => typeof item === 'string');
+}
 
 function parseBibtexBasic(raw: string): Partial<Paper> {
   const titleMatch = raw.match(/title\s*=\s*[{"]([^}"]+)[}"]/i);
@@ -100,13 +125,13 @@ export const WorkspacesPage: React.FC = () => {
     paperNotes,
     setPaperNote,
     scratchpad,
-    setScratchpad,
-    comparisonPaperIds,
     toggleComparisonPaper,
     clearComparison,
     setSelectedPaperId,
     setActivePage,
   } = useApp();
+  const { user } = useAuth();
+  const storageUserId = normalizeAuthenticatedUserId(user?.id);
 
   // Workspace creation modal
   const [isNewWorkspaceOpen, setIsNewWorkspaceOpen] = useState(false);
@@ -165,6 +190,9 @@ export const WorkspacesPage: React.FC = () => {
   // Right panel: Workspace Chatbot + Scratchpad
   const [rightTab, setRightTab] = useState<RightPanelTab>('chat');
   const [chatHistoryByWorkspace, setChatHistoryByWorkspace] = useState<Record<string, ChatMessage[]>>({});
+  const [workspaceScratchpads, setWorkspaceScratchpads] = useState<Record<string, string>>({});
+  const [chatStorageOwnerId, setChatStorageOwnerId] = useState<string | null>(null);
+  const [scratchpadStorageOwnerId, setScratchpadStorageOwnerId] = useState<string | null>(null);
   const [chatPrompt, setChatPrompt] = useState('');
   const [chatScopeMode, setChatScopeMode] = useState<'workspace' | 'selected'>('workspace');
   const [chatLoading, setChatLoading] = useState(false);
@@ -177,9 +205,59 @@ export const WorkspacesPage: React.FC = () => {
     () => chatHistoryByWorkspace[activeWorkspaceId] || [],
     [chatHistoryByWorkspace, activeWorkspaceId],
   );
+  const activeWorkspaceScratchpad =
+    workspaceScratchpads[activeWorkspaceId] ??
+    (Object.keys(workspaceScratchpads).length === 0 ? scratchpad : '');
+
+  // Persist chat threads and notes separately for each signed-in user and workspace.
+  useEffect(() => {
+    if (!storageUserId) {
+      setChatHistoryByWorkspace({});
+      setWorkspaceScratchpads({});
+      setChatStorageOwnerId(null);
+      setScratchpadStorageOwnerId(null);
+      return;
+    }
+
+    setChatStorageOwnerId(null);
+    setScratchpadStorageOwnerId(null);
+    setChatHistoryByWorkspace(
+      readUserStorageJson<Record<string, ChatMessage[]>>(
+        storageUserId,
+        'workspace_chat_history',
+        {},
+        isWorkspaceChatHistory,
+      ),
+    );
+    setWorkspaceScratchpads(
+      readUserStorageJson<Record<string, string>>(
+        storageUserId,
+        'workspace_scratchpads',
+        {},
+        isWorkspaceScratchpads,
+      ),
+    );
+    setChatStorageOwnerId(storageUserId);
+    setScratchpadStorageOwnerId(storageUserId);
+  }, [storageUserId]);
+
+  useEffect(() => {
+    if (!storageUserId || chatStorageOwnerId !== storageUserId) return;
+    writeUserStorageJson(storageUserId, 'workspace_chat_history', chatHistoryByWorkspace);
+  }, [storageUserId, chatStorageOwnerId, chatHistoryByWorkspace]);
+
+  useEffect(() => {
+    if (!storageUserId || scratchpadStorageOwnerId !== storageUserId) return;
+    writeUserStorageJson(storageUserId, 'workspace_scratchpads', workspaceScratchpads);
+  }, [storageUserId, scratchpadStorageOwnerId, workspaceScratchpads]);
 
   const handleSwitchWorkspace = useCallback(
     (workspaceId: string) => {
+      chatControllerRef.current?.abort();
+      chatControllerRef.current = null;
+      setChatLoading(false);
+      setChatPrompt('');
+      setChatScopeMode('workspace');
       setSelectedIds([]);
       setExaminedPaperId(null);
       setActiveWorkspaceId(workspaceId);
@@ -626,10 +704,10 @@ export const WorkspacesPage: React.FC = () => {
         : activeWorkspacePapers.map(p => p.id).slice(0, 10);
     if (candidateIds.length < 2) return;
     clearComparison();
+    // toggleComparisonPaper applies functional updates in order; do not inspect
+    // the comparison state captured by this render because it may be stale.
     for (const id of candidateIds) {
-      if (!comparisonPaperIds.includes(id)) {
-        toggleComparisonPaper(id);
-      }
+      toggleComparisonPaper(id);
     }
     setActivePage('compare');
   };
@@ -1487,12 +1565,17 @@ export const WorkspacesPage: React.FC = () => {
 
             {rightTab === 'notes' ? (
               <div className="flex flex-1 flex-col p-4">
-                <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">
-                  Capture cross-paper insights, research questions, and experiment notes while reviewing {activeWorkspace.name}.
-                </p>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Capture insights, research questions, and experiment notes for {activeWorkspace.name}.
+                  </p>
+                  <span className="shrink-0 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                    Saved in this browser
+                  </span>
+                </div>
                 <textarea
-                  value={scratchpad}
-                  onChange={e => setScratchpad(e.target.value)}
+                  value={activeWorkspaceScratchpad}
+                  onChange={e => setWorkspaceScratchpads(prev => ({ ...prev, [activeWorkspaceId]: e.target.value }))}
                   className="flex-1 w-full resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-3 text-xs leading-relaxed text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                   placeholder="Write workspace research notes..."
                 />
