@@ -539,13 +539,13 @@ def update_owned_paper_for_private_upload(
         metadata["authors"] = [{"name": item, "id": None} for item in cleaned_authors]
     payload: dict[str, Any] = {
         "title": cleaned_title,
-        "abstract": abstract.strip()[:100_000] if isinstance(abstract, str) and abstract.strip() else None,
+        "abstract": abstract.strip()[:100_000] if isinstance(abstract, str) and abstract.strip() else existing.abstract,
         "source_provider": "manual_upload",
         "access_type": "private_upload",
         "open_access": False,
         "metadata": metadata,
+        "publication_year": publication_year if publication_year is not None else existing.publication_year,
     }
-    payload["publication_year"] = publication_year
 
     project_url, publishable_key = _supabase_rpc_config()
     rows = _postgrest_request(
