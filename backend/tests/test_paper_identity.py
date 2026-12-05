@@ -35,9 +35,12 @@ from backend.paper_identity import (
     PaperMetadataInput,
     PaperResolutionResult,
     StoredPaperRecord,
+    get_identifiers_for_paper,
     get_owned_paper,
     lookup_paper_ids_by_identifiers,
+    map_provider_metadata_to_input,
     resolve_or_create_paper,
+    stored_paper_to_metadata_dict,
 )
 
 PROJECT_URL = "https://researchgraph-fixture.supabase.co"
@@ -121,7 +124,35 @@ class StatefulFakePostgrest:
                 return self._FakeResponse(200, rows[:1])
 
             if url.endswith("/rest/v1/paper_identifiers"):
+                paper_filter = str(params.get("paper_id") or "")
                 or_expr = str(params.get("or") or "")
+                rows = []
+                if paper_filter.startswith("eq."):
+                    target_paper_id = paper_filter.removeprefix("eq.")
+                    for (row_owner, _row_type, _row_norm), item in self.identifiers.items():
+                        if not self.inject_foreign_leak and row_owner != expected_owner:
+                            continue
+                        if item["paper_id"] == target_paper_id:
+                            rows.append(
+                                {
+                                    "paper_id": item["paper_id"],
+                                    "owner_id": item["owner_id"],
+                                    "identifier_type": item["identifier_type"],
+                                    "original_value": item["original_value"],
+                                    "normalized_value": item["normalized_value"],
+                                    "is_primary": bool(item.get("is_primary", False)),
+                                }
+                            )
+                    if str(params.get("order") or "").startswith("is_primary.desc"):
+                        rows.sort(
+                            key=lambda r: (
+                                0 if r.get("is_primary") else 1,
+                                str(r["identifier_type"]),
+                                str(r["normalized_value"]),
+                            )
+                        )
+                    return self._FakeResponse(200, rows)
+
                 clause_pairs = re.findall(
                     r'and\(identifier_type\.eq\.([^,]+),normalized_value\.eq\."((?:\\.|[^"\\])*)"\)',
                     or_expr,
@@ -130,7 +161,6 @@ class StatefulFakePostgrest:
                     (id_type, norm.replace('\\"', '"').replace("\\\\", "\\"))
                     for id_type, norm in clause_pairs
                 }
-                rows = []
                 for (row_owner, row_type, row_norm), item in self.identifiers.items():
                     if not self.inject_foreign_leak and row_owner != expected_owner:
                         continue
@@ -195,6 +225,7 @@ class StatefulFakePostgrest:
                         "identifier_type": item["identifier_type"],
                         "normalized_value": item["normalized_value"],
                         "original_value": item["original_value"],
+                        "is_primary": bool(item.get("is_primary", False)),
                     },
                 )
 
@@ -1137,3 +1168,228 @@ def test_lookup_paper_ids_accepts_valid_multi_alias_rows_after_type_validation(m
     assert result.paper_id == created.paper_id
     assert result.matched_identifiers == (arxiv, doi, openalex)
     assert sum(1 for req in store.requests_seen if req["method"] == "POST") == post_count
+
+
+def test_get_identifiers_for_paper_ordered_owner_scoped_and_validated(monkeypatch):
+    store = _configure_env(monkeypatch)
+    caller_a = AuthenticatedCaller(user_id=USER_A, access_token=TOKEN_A)
+    caller_b = AuthenticatedCaller(user_id=USER_B, access_token=TOKEN_B)
+
+    arxiv = normalize_arxiv("1706.03762v7")
+    doi = normalize_doi("10.48550/arXiv.1706.03762")
+    openalex = normalize_openalex("W2626778328")
+
+    created = resolve_or_create_paper(
+        access_token=TOKEN_A,
+        identifiers=[arxiv, doi, openalex],
+        paper=PaperMetadataInput(title="Ordered Aliases Paper", source_provider="arxiv"),
+    )
+    post_count = sum(1 for req in store.requests_seen if req["method"] == "POST")
+
+    # Primary alias comes first, followed by remaining aliases ordered deterministically, read-only.
+    fetched_a = get_identifiers_for_paper(caller_a, created.paper_id)
+    assert fetched_a == (arxiv, doi, openalex)
+    assert sum(1 for req in store.requests_seen if req["method"] == "POST") == post_count
+
+    # Different owner cannot see aliases for user A's paper UUID.
+    assert get_identifiers_for_paper(caller_b, created.paper_id) == ()
+
+    # Invalid paper UUID fails fast cleanly before any network request.
+    with pytest.raises(IdentityValidationError):
+        get_identifiers_for_paper(caller_a, "not-a-uuid")
+
+    # Fail closed on foreign row leaks (dropped) and corrupted rows (PaperIdentityError).
+    store.inject_foreign_leak = True
+    assert get_identifiers_for_paper(caller_b, created.paper_id) == ()
+    store.inject_foreign_leak = False
+
+    store.inject_get_failure = (
+        200,
+        [
+            {
+                "paper_id": str(created.paper_id),
+                "owner_id": USER_A,
+                "identifier_type": "doi",
+                "original_value": "10.48550/arXiv.1706.03762",
+                "normalized_value": "corrupted-value",
+            }
+        ],
+    )
+    with pytest.raises(PaperIdentityError):
+        get_identifiers_for_paper(caller_a, created.paper_id)
+
+    store.inject_get_failure = (
+        200,
+        [
+            {
+                "paper_id": str(uuid.uuid4()),
+                "owner_id": USER_A,
+                "identifier_type": "doi",
+                "original_value": "10.48550/arXiv.1706.03762",
+                "normalized_value": "10.48550/arxiv.1706.03762",
+            }
+        ],
+    )
+    with pytest.raises(PaperIdentityError):
+        get_identifiers_for_paper(caller_a, created.paper_id)
+
+
+def test_map_provider_metadata_to_input_allowlist_and_normalization():
+    raw_meta = {
+        "id": "https://openalex.org/W2626778328",
+        "title": "  Attention Is All You Need  ",
+        "authors": [{"name": "Ashish Vaswani", "id": "https://openalex.org/A1"}, "Noam Shazeer", {"name": "   "}],
+        "abstract": "  Landmark transformer architecture.  ",
+        "year": 2017,
+        "doi": "10.48550/arXiv.1706.03762",
+        "venue": " NeurIPS ",
+        "source": "OpenAlex",
+        "source_url": "https://openalex.org/W2626778328",
+        "pdf_url": "https://arxiv.org/pdf/1706.03762v7.pdf",
+        "open_access": True,
+        "topics": ["Deep Learning", "   ", "NLP"],
+        "ids": {"openalex": "https://openalex.org/W2626778328", "empty": "   "},
+        "extra_unlisted_field": "should-never-enter-metadata",
+        "bearer_token": "never-allowlisted",
+    }
+    mapped = map_provider_metadata_to_input(raw_meta)
+    assert mapped.title == "Attention Is All You Need"
+    assert mapped.abstract == "Landmark transformer architecture."
+    assert mapped.publication_year == 2017
+    assert mapped.venue == "NeurIPS"
+    assert mapped.source_provider == "openalex"
+    assert mapped.access_type == "open_access_pdf"
+    assert mapped.open_access is True
+    assert set(mapped.metadata.keys()) == {"authors", "topics", "doi", "ids", "external_id"}
+    assert mapped.metadata["authors"] == [
+        {"name": "Ashish Vaswani", "id": "https://openalex.org/A1"},
+        {"name": "Noam Shazeer", "id": None},
+    ]
+    assert mapped.metadata["topics"] == ["Deep Learning", "NLP"]
+    assert mapped.metadata["ids"] == {"openalex": "https://openalex.org/W2626778328"}
+    assert mapped.metadata["external_id"] == "https://openalex.org/W2626778328"
+
+    # Unknown provider & invalid years normalize safely; abstract-only vs metadata-only access types hold.
+    abstract_only = map_provider_metadata_to_input(
+        {"id": "x1", "title": "Abs", "abstract": "Only abstract.", "year": True, "source": "CustomDB"}
+    )
+    assert abstract_only.source_provider == "other"
+    assert abstract_only.publication_year is None
+    assert abstract_only.access_type == "abstract_only"
+
+    metadata_only = map_provider_metadata_to_input(
+        {"title": "", "publication_year": 999, "source": "arXiv"}
+    )
+    assert metadata_only.title == "Untitled paper"
+    assert metadata_only.source_provider == "arxiv"
+    assert metadata_only.publication_year is None
+    assert metadata_only.access_type == "metadata_only"
+
+
+def test_stored_paper_to_metadata_dict_preserves_fields_and_override():
+    paper_id = uuid.UUID("12121212-1212-4121-8121-121212121212")
+    owner_id = uuid.UUID(USER_A)
+    doi = normalize_doi("10.48550/arXiv.1706.03762")
+    arxiv = normalize_arxiv("arXiv:1706.03762v7")
+
+    stored = StoredPaperRecord(
+        paper_id=paper_id,
+        owner_id=owner_id,
+        title="Stored Paper Title",
+        abstract="Stored summary.",
+        publication_year=2024,
+        venue="ICLR",
+        source_provider="arxiv",
+        source_url="https://arxiv.org/abs/1706.03762v7",
+        pdf_url="https://arxiv.org/pdf/1706.03762v7.pdf",
+        open_access=True,
+        access_type="open_access_pdf",
+        metadata={
+            "authors": [{"name": "Ada Lovelace", "id": None}],
+            "topics": ["Reasoning"],
+            "ids": {"arxiv": "arXiv:1706.03762v7"},
+            "external_id": "arxiv:1706.03762v7",
+        },
+    )
+
+    reconstructed = stored_paper_to_metadata_dict(stored, (doi, arxiv))
+    assert reconstructed["id"] == "arxiv:1706.03762v7"
+    assert reconstructed["external_id"] == "arxiv:1706.03762v7"
+    assert reconstructed["internal_paper_id"] == str(paper_id)
+    assert reconstructed["title"] == "Stored Paper Title"
+    assert reconstructed["source"] == "arXiv"
+    assert reconstructed["doi"] == "10.48550/arXiv.1706.03762"
+    assert reconstructed["ids"] == {
+        "arxiv": "arXiv:1706.03762v7",
+        "doi": "10.48550/arXiv.1706.03762",
+    }
+    assert len(reconstructed["identifiers"]) == 2
+    assert reconstructed["identifiers"][0]["is_primary"] is True
+    assert reconstructed["identifiers"][0]["identifier_type"] == "doi"
+
+    overridden = stored_paper_to_metadata_dict(stored, (doi,), external_id_override="https://doi.org/10.48550/arXiv.1706.03762")
+    assert overridden["id"] == "https://doi.org/10.48550/arXiv.1706.03762"
+    assert overridden["external_id"] == "https://doi.org/10.48550/arXiv.1706.03762"
+    assert overridden["internal_paper_id"] == str(paper_id)
+
+
+def test_stored_paper_to_metadata_dict_external_id_aliases_and_no_uuid_fallback():
+    from backend.identifiers import normalize_isbn, normalize_other
+
+    paper_id = uuid.UUID("34343434-3434-4343-8343-343434343434")
+    owner_id = uuid.UUID(USER_A)
+
+    def _stored(*, metadata=None, source_url=None, source_provider="other"):
+        return StoredPaperRecord(
+            paper_id=paper_id,
+            owner_id=owner_id,
+            title="Alias Paper",
+            source_provider=source_provider,
+            source_url=source_url,
+            metadata=metadata or {},
+        )
+
+    pmid_only = stored_paper_to_metadata_dict(_stored(), (normalize_pmid("31452104"),))
+    assert pmid_only["id"] == "pmid:31452104"
+    assert pmid_only["external_id"] == "pmid:31452104"
+    assert pmid_only["internal_paper_id"] == str(paper_id)
+
+    pmcid_only = stored_paper_to_metadata_dict(_stored(), (normalize_pmcid("PMC6712345"),))
+    assert pmcid_only["id"] == "pmcid:PMC6712345"
+
+    isbn_only = stored_paper_to_metadata_dict(_stored(), (normalize_isbn("978-0-306-40615-7"),))
+    assert isbn_only["id"] == "isbn:9780306406157"
+
+    other_only = stored_paper_to_metadata_dict(_stored(), (normalize_other("custom:slug-42"),))
+    assert other_only["id"] == "custom:slug-42"
+
+    # Deterministic alias precedence when metadata.external_id is absent.
+    multi = stored_paper_to_metadata_dict(
+        _stored(),
+        (
+            normalize_pmid("31452104"),
+            normalize_arxiv("1706.03762v7"),
+            normalize_openalex("W2626778328"),
+        ),
+    )
+    assert multi["id"] == "https://openalex.org/W2626778328"
+
+    # Poisoned UUID strings in external_id or source_url are ignored in favor of valid aliases,
+    # and if no external identifier exists at all, conversion fails explicitly rather than emitting UUID.
+    poisoned_with_alias = stored_paper_to_metadata_dict(
+        _stored(metadata={"external_id": str(paper_id)}, source_url=str(paper_id)),
+        (normalize_pmid("31452104"),),
+    )
+    assert poisoned_with_alias["id"] == "pmid:31452104"
+
+    with pytest.raises(IdentityValidationError):
+        stored_paper_to_metadata_dict(_stored(), ())
+
+    with pytest.raises(IdentityValidationError):
+        stored_paper_to_metadata_dict(
+            _stored(metadata={"external_id": str(paper_id)}, source_url=str(paper_id)),
+            (normalize_other(str(paper_id)),),
+        )
+
+    with pytest.raises(IdentityValidationError):
+        stored_paper_to_metadata_dict(_stored(), (normalize_pmid("31452104"),), external_id_override=str(paper_id))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import re
 from typing import Any, Literal, Sequence
 from urllib.parse import urlparse
 import uuid
@@ -20,6 +21,7 @@ try:
         InvalidIdentifierError,
         NormalizedIdentifier,
         SUPPORTED_IDENTIFIER_TYPES,
+        is_valid_uuid,
         normalize_identifier,
         normalize_uuid,
         serialize_identifier_records,
@@ -30,6 +32,7 @@ except ImportError:  # Supports backend-root execution: uvicorn main:app
         InvalidIdentifierError,
         NormalizedIdentifier,
         SUPPORTED_IDENTIFIER_TYPES,
+        is_valid_uuid,
         normalize_identifier,
         normalize_uuid,
         serialize_identifier_records,
@@ -540,3 +543,290 @@ def lookup_paper_ids_by_identifiers(
         identifiers=validated,
         matched_identifiers=matched_ordered,
     )
+
+
+def get_identifiers_for_paper(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+) -> tuple[NormalizedIdentifier, ...]:
+    """Fetch all caller-owned external aliases registered for an internal paper UUID (read-only)."""
+    caller_uuid, token = _validate_caller(caller)
+    if isinstance(paper_id, bool) or not isinstance(paper_id, (uuid.UUID, str)):
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.")
+    try:
+        target_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_identifiers",
+        params={
+            "select": "paper_id,owner_id,identifier_type,original_value,normalized_value,is_primary",
+            "owner_id": f"eq.{caller_uuid}",
+            "paper_id": f"eq.{target_uuid}",
+            "order": "is_primary.desc,identifier_type.asc,normalized_value.asc",
+        },
+    )
+    if not rows:
+        return ()
+
+    deduped: dict[tuple[str, str], NormalizedIdentifier] = {}
+    for row in rows:
+        raw_owner_id = row.get("owner_id")
+        if not isinstance(raw_owner_id, str):
+            raise PaperIdentityError("Supabase identifier query returned an invalid owner_id.")
+        try:
+            row_owner_uuid = normalize_uuid(raw_owner_id)
+        except InvalidIdentifierError as exc:
+            raise PaperIdentityError("Supabase identifier query returned an invalid owner_id.") from exc
+
+        raw_paper_id = row.get("paper_id")
+        if not isinstance(raw_paper_id, str):
+            raise PaperIdentityError("Supabase identifier query returned an invalid paper_id.")
+        try:
+            row_paper_uuid = normalize_uuid(raw_paper_id)
+        except InvalidIdentifierError as exc:
+            raise PaperIdentityError("Supabase identifier query returned an invalid paper_id.") from exc
+
+        row_type = row.get("identifier_type")
+        if not isinstance(row_type, str) or row_type not in SUPPORTED_IDENTIFIER_TYPES:
+            raise PaperIdentityError("Supabase identifier query returned an invalid identifier_type.")
+
+        row_orig = row.get("original_value")
+        row_norm = row.get("normalized_value")
+        if not isinstance(row_orig, str) or not row_orig.strip():
+            raise PaperIdentityError("Supabase identifier query returned an invalid original_value.")
+        if not isinstance(row_norm, str) or not row_norm.strip():
+            raise PaperIdentityError("Supabase identifier query returned an invalid normalized_value.")
+
+        if row_owner_uuid != caller_uuid:
+            continue
+        if row_paper_uuid != target_uuid:
+            raise PaperIdentityError("Supabase identifier query returned a mismatched paper_id.")
+
+        try:
+            checked = normalize_identifier(row_type, row_orig)
+        except InvalidIdentifierError as exc:
+            raise PaperIdentityError("Supabase identifier query returned a malformed identifier.") from exc
+        if checked.normalized_value != row_norm:
+            raise PaperIdentityError("Supabase identifier query returned inconsistent normalized_value.")
+
+        deduped.setdefault((checked.identifier_type, checked.normalized_value), checked)
+    return tuple(deduped.values())
+
+
+def map_provider_metadata_to_input(metadata: dict[str, Any]) -> PaperMetadataInput:
+    """Convert normalized OpenAlex/arXiv metadata into allowlisted PaperMetadataInput."""
+    raw_source = str(metadata.get("source") or metadata.get("source_provider") or "").strip().lower()
+    source_provider: SourceProvider = (
+        raw_source if raw_source in ALLOWED_SOURCE_PROVIDERS else "other"  # type: ignore[assignment]
+    )
+
+    pdf_url_raw = metadata.get("pdf_url")
+    pdf_url = pdf_url_raw.strip() if isinstance(pdf_url_raw, str) and pdf_url_raw.strip() else None
+    abstract_raw = metadata.get("abstract")
+    abstract = abstract_raw.strip() if isinstance(abstract_raw, str) and abstract_raw.strip() else None
+
+    access_type: AccessType
+    if pdf_url:
+        access_type = "open_access_pdf"
+    elif abstract:
+        access_type = "abstract_only"
+    else:
+        access_type = "metadata_only"
+
+    raw_year = metadata.get("year")
+    if raw_year is None:
+        raw_year = metadata.get("publication_year")
+    publication_year = (
+        raw_year
+        if isinstance(raw_year, int) and not isinstance(raw_year, bool) and 1000 <= raw_year <= 3000
+        else None
+    )
+
+    venue_raw = metadata.get("venue")
+    venue = venue_raw.strip() if isinstance(venue_raw, str) and venue_raw.strip() else None
+    source_url_raw = metadata.get("source_url")
+    source_url = source_url_raw.strip() if isinstance(source_url_raw, str) and source_url_raw.strip() else None
+    open_access = metadata.get("open_access") if isinstance(metadata.get("open_access"), bool) else None
+
+    # Store strictly allowlisted bibliographic fields inside papers.metadata JSONB.
+    allowlisted_meta: dict[str, Any] = {}
+    authors: list[dict[str, Any]] = []
+    if isinstance(metadata.get("authors"), list):
+        for entry in metadata["authors"]:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip():
+                author_id = entry.get("id")
+                authors.append(
+                    {
+                        "name": entry["name"].strip(),
+                        "id": author_id.strip() if isinstance(author_id, str) and author_id.strip() else None,
+                    }
+                )
+            elif isinstance(entry, str) and entry.strip():
+                authors.append({"name": entry.strip(), "id": None})
+    if authors:
+        allowlisted_meta["authors"] = authors
+
+    if isinstance(metadata.get("topics"), list):
+        topics = [item.strip() for item in metadata["topics"] if isinstance(item, str) and item.strip()]
+        if topics:
+            allowlisted_meta["topics"] = topics
+
+    doi_raw = metadata.get("doi")
+    if isinstance(doi_raw, str) and doi_raw.strip():
+        allowlisted_meta["doi"] = doi_raw.strip()
+
+    raw_ids = metadata.get("ids")
+    if isinstance(raw_ids, dict):
+        cleaned_ids = {
+            key.strip(): val.strip()
+            for key, val in raw_ids.items()
+            if isinstance(key, str) and key.strip() and isinstance(val, str) and val.strip()
+        }
+        if cleaned_ids:
+            allowlisted_meta["ids"] = cleaned_ids
+
+    ext_id = metadata.get("external_id") or metadata.get("id")
+    if isinstance(ext_id, str) and ext_id.strip():
+        allowlisted_meta["external_id"] = ext_id.strip()
+
+    title_raw = metadata.get("title")
+    title = title_raw.strip() if isinstance(title_raw, str) and title_raw.strip() else "Untitled paper"
+
+    return PaperMetadataInput(
+        title=title,
+        abstract=abstract,
+        publication_year=publication_year,
+        venue=venue,
+        source_provider=source_provider,
+        source_url=source_url,
+        pdf_url=pdf_url,
+        open_access=open_access,
+        access_type=access_type,
+        metadata=allowlisted_meta,
+    )
+
+
+_EXTERNAL_ID_PRECEDENCE: tuple[str, ...] = (
+    "openalex",
+    "arxiv",
+    "doi",
+    "pmid",
+    "pmcid",
+    "isbn",
+    "other",
+)
+_ARXIV_VERSION_SUFFIX_RE = re.compile(r"(v[1-9]\d*)(?:\.pdf)?$", re.IGNORECASE)
+
+
+def _format_external_alias_id(ident: NormalizedIdentifier) -> str | None:
+    if ident.identifier_type == "openalex":
+        return f"https://openalex.org/{ident.normalized_value}"
+    if ident.identifier_type == "arxiv":
+        version_match = _ARXIV_VERSION_SUFFIX_RE.search(ident.original_value.strip())
+        suffix = version_match.group(1).lower() if version_match else ""
+        return f"arxiv:{ident.normalized_value}{suffix}"
+    if ident.identifier_type == "doi":
+        return f"https://doi.org/{ident.normalized_value}"
+    if ident.identifier_type == "pmid":
+        return f"pmid:{ident.normalized_value}"
+    if ident.identifier_type == "pmcid":
+        return f"pmcid:{ident.normalized_value}"
+    if ident.identifier_type == "isbn":
+        return f"isbn:{ident.normalized_value}"
+    if ident.identifier_type == "other":
+        val = ident.normalized_value.strip()
+        return None if not val or is_valid_uuid(val) else val
+    return None
+
+
+def _resolve_external_indexing_id(
+    stored: StoredPaperRecord,
+    identifiers: Sequence[NormalizedIdentifier],
+    external_id_override: str | None = None,
+) -> str:
+    """Resolve an external identifier using ChromaDB/Neo4j conventions; never fall back to UUID."""
+    if external_id_override is not None:
+        cleaned = external_id_override.strip() if isinstance(external_id_override, str) else ""
+        if not cleaned or is_valid_uuid(cleaned):
+            raise IdentityValidationError("external_id_override must be a non-UUID external identifier.")
+        return cleaned
+
+    meta = stored.metadata if isinstance(stored.metadata, dict) else {}
+    raw_ext = meta.get("external_id")
+    if isinstance(raw_ext, str) and raw_ext.strip() and not is_valid_uuid(raw_ext.strip()):
+        return raw_ext.strip()
+
+    by_type: dict[str, NormalizedIdentifier] = {}
+    for ident in identifiers:
+        by_type.setdefault(ident.identifier_type, ident)
+    for id_type in _EXTERNAL_ID_PRECEDENCE:
+        chosen = by_type.get(id_type)
+        if chosen is None:
+            continue
+        formatted = _format_external_alias_id(chosen)
+        if formatted and not is_valid_uuid(formatted):
+            return formatted
+
+    if isinstance(stored.source_url, str) and stored.source_url.strip() and not is_valid_uuid(stored.source_url.strip()):
+        return stored.source_url.strip()
+
+    raise IdentityValidationError(
+        "Paper record does not have a valid external identifier for indexing or lookup."
+    )
+
+
+def stored_paper_to_metadata_dict(
+    stored: StoredPaperRecord,
+    identifiers: Sequence[NormalizedIdentifier] = (),
+    *,
+    external_id_override: str | None = None,
+) -> dict[str, Any]:
+    """Build a pipeline/API metadata dict from an owned Supabase StoredPaperRecord using an external ID."""
+    meta = dict(stored.metadata or {})
+    ext_id = _resolve_external_indexing_id(stored, identifiers, external_id_override=external_id_override)
+
+    authors = meta.get("authors") if isinstance(meta.get("authors"), list) else []
+    topics = meta.get("topics") if isinstance(meta.get("topics"), list) else []
+    doi = meta.get("doi") if isinstance(meta.get("doi"), str) and meta.get("doi").strip() else None
+    raw_ids = meta.get("ids") if isinstance(meta.get("ids"), dict) else {}
+    preserved_ids = {
+        k: v for k, v in raw_ids.items() if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+    for ident in identifiers:
+        preserved_ids.setdefault(ident.identifier_type, ident.original_value)
+    if doi is None and isinstance(preserved_ids.get("doi"), str):
+        doi = preserved_ids["doi"]
+
+    source_display = {
+        "openalex": "OpenAlex",
+        "arxiv": "arXiv",
+        "crossref": "Crossref",
+        "manual_upload": "Manual Upload",
+    }.get(stored.source_provider, stored.source_provider or "other")
+
+    return {
+        "id": ext_id,
+        "external_id": ext_id,
+        "internal_paper_id": str(stored.paper_id),
+        "title": stored.title,
+        "authors": authors,
+        "abstract": stored.abstract or "",
+        "year": stored.publication_year,
+        "doi": doi,
+        "venue": stored.venue,
+        "source": source_display,
+        "source_provider": stored.source_provider,
+        "source_url": stored.source_url,
+        "pdf_url": stored.pdf_url,
+        "open_access": stored.open_access,
+        "access_type": stored.access_type,
+        "topics": topics,
+        "ids": preserved_ids,
+        "identifiers": serialize_identifier_records(identifiers, default_provider=stored.source_provider),
+    }

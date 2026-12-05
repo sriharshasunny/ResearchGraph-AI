@@ -1,7 +1,10 @@
 """Public-paper ingestion, semantic retrieval, and evidence-backed graph services."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import ipaddress
 import json
 import os
@@ -9,10 +12,12 @@ import re
 import socket
 import sqlite3
 import tempfile
+import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 from urllib.parse import quote, urlparse
 
 import requests
@@ -60,6 +65,76 @@ class PaperNotFound(PipelineError):
     pass
 
 
+class LeaseLostError(PipelineError):
+    pass
+
+
+INGESTION_LEASE_SECONDS = 180.0
+INGESTION_HEARTBEAT_SECONDS = 30.0
+LEGACY_ACTIVE_GRACE_SECONDS = 300.0
+_ACTIVE_INGESTION_STATUSES = {"metadata_available", "downloading", "extracting", "indexing"}
+_STAGE_RANK = {
+    "queued": 1,
+    "metadata": 2,
+    "download": 3,
+    "extract": 4,
+    "embeddings": 5,
+    "knowledge_graph": 6,
+}
+
+
+def _configured_lease_seconds(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.05, float(override))
+    try:
+        return max(1.0, float(os.getenv("INGESTION_LEASE_SECONDS", str(INGESTION_LEASE_SECONDS))))
+    except ValueError:
+        return INGESTION_LEASE_SECONDS
+
+
+def _configured_heartbeat_seconds(override: float | None, lease_seconds: float) -> float:
+    if override is not None:
+        base = max(0.01, float(override))
+    else:
+        try:
+            base = max(0.5, float(os.getenv("INGESTION_HEARTBEAT_SECONDS", str(INGESTION_HEARTBEAT_SECONDS))))
+        except ValueError:
+            base = INGESTION_HEARTBEAT_SECONDS
+    return min(base, max(0.01, lease_seconds / 3.0))
+
+
+def _configured_legacy_grace_seconds(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    try:
+        return max(0.0, float(os.getenv("LEGACY_ACTIVE_GRACE_SECONDS", str(LEGACY_ACTIVE_GRACE_SECONDS))))
+    except ValueError:
+        return LEGACY_ACTIVE_GRACE_SECONDS
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _root() -> Path:
     configured = os.getenv("RESEARCHGRAPH_DATA_DIR", "./data/researchgraph")
     return Path(configured).expanduser().resolve()
@@ -71,18 +146,52 @@ def _status_db() -> Path:
     return path
 
 
-def _status_conn():
-    conn = sqlite3.connect(_status_db(), timeout=20)
-    conn.row_factory = sqlite3.Row
-    # Keep legacy ownerless rows in the old table untouched. New requests use
-    # a separate composite-key table and can never read those shared records.
+def _ensure_status_schema(conn: sqlite3.Connection) -> None:
+    # Keep legacy ownerless `papers` rows untouched. Runtime status reads and
+    # writes use only the composite-key `paper_statuses` table.
     conn.execute(
         "CREATE TABLE IF NOT EXISTS paper_statuses ("
         "owner_id TEXT NOT NULL, paper_id TEXT NOT NULL, data TEXT NOT NULL, "
         "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
         "PRIMARY KEY(owner_id, paper_id))"
     )
-    return conn
+
+
+@contextmanager
+def _readonly_status_conn():
+    db_path = _root() / "status.sqlite3"
+    if not db_path.exists():
+        yield None
+        return
+    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", timeout=20.0, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_statuses'"
+        ).fetchone()
+        yield conn if has_table else None
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _status_write_tx():
+    conn = sqlite3.connect(_status_db(), timeout=20.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 20000")
+        _ensure_status_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def _require_owner_id(owner_id: str) -> str:
@@ -100,13 +209,17 @@ def _require_paper_id(paper_id: str) -> str:
 def _save_status(owner_id: str, paper_id: str, **updates: Any) -> dict[str, Any]:
     owner_id = _require_owner_id(owner_id)
     paper_id = _require_paper_id(paper_id)
-    current = get_ingestion_status(owner_id, paper_id) or {
-        "paper_id": paper_id, "status": "discovered",
-        "vector_ready": False, "graph_ready": False,
-    }
-    current.update(updates)
-    current["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    with _status_conn() as conn:
+    with _status_write_tx() as conn:
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_id),
+        ).fetchone()
+        current = json.loads(row["data"]) if row else {
+            "paper_id": paper_id, "status": "discovered",
+            "vector_ready": False, "graph_ready": False,
+        }
+        current.update(updates)
+        current["updated_at"] = _format_utc(_utc_now())
         conn.execute(
             "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
             "VALUES(?,?,?,CURRENT_TIMESTAMP) "
@@ -117,15 +230,467 @@ def _save_status(owner_id: str, paper_id: str, **updates: Any) -> dict[str, Any]
     return current
 
 
+def _is_row_active(row_data: dict[str, Any], now_utc: datetime, legacy_grace_seconds: float) -> bool:
+    if row_data.get("status") not in _ACTIVE_INGESTION_STATUSES:
+        return False
+    lease_exp = _parse_utc(row_data.get("lease_expires_at"))
+    if lease_exp is not None:
+        return lease_exp > now_utc
+    # Pre-8C.2 legacy active rows lack lease_expires_at; honor bounded grace window from updated_at.
+    updated_at = _parse_utc(row_data.get("updated_at"))
+    if updated_at is not None:
+        return (updated_at + timedelta(seconds=legacy_grace_seconds)) > now_utc
+    return False
+
+
+def _save_status_for_job(
+    owner_id: str,
+    paper_id: str,
+    *,
+    expected_job_id: str,
+    lease_seconds: float | None = None,
+    **updates: Any,
+) -> dict[str, Any]:
+    owner_id = _require_owner_id(owner_id)
+    paper_id = _require_paper_id(paper_id)
+    if not isinstance(expected_job_id, str) or not expected_job_id.strip():
+        raise LeaseLostError("A valid expected_job_id is required for guarded status updates.")
+
+    ttl = _configured_lease_seconds(lease_seconds)
+    with _status_write_tx() as conn:
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_id),
+        ).fetchone()
+        if not row:
+            raise LeaseLostError("Ingestion status record no longer exists.")
+        current = json.loads(row["data"])
+        if current.get("job_id") != expected_job_id:
+            raise LeaseLostError("Ingestion lease was replaced by a newer job.")
+        now_utc = _utc_now()
+        lease_exp = _parse_utc(current.get("lease_expires_at"))
+        # Never allow a worker to revive its own expired lease.
+        if lease_exp is None or lease_exp <= now_utc:
+            raise LeaseLostError("Ingestion lease expired before update.")
+
+        current.update(updates)
+        now_str = _format_utc(now_utc)
+        current["heartbeat_at"] = now_str
+        current["lease_expires_at"] = _format_utc(now_utc + timedelta(seconds=ttl))
+        current["updated_at"] = now_str
+        conn.execute(
+            "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
+            "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+            "ON CONFLICT(owner_id,paper_id) DO UPDATE SET "
+            "data=excluded.data,updated_at=CURRENT_TIMESTAMP",
+            (owner_id, paper_id, json.dumps(current)),
+        )
+        return current
+
+
+def _renew_lease(
+    owner_id: str,
+    paper_id: str,
+    *,
+    expected_job_id: str,
+    lease_seconds: float | None = None,
+) -> dict[str, Any]:
+    return _save_status_for_job(
+        owner_id,
+        paper_id,
+        expected_job_id=expected_job_id,
+        lease_seconds=lease_seconds,
+    )
+
+
+def release_failed_claim(
+    owner_id: str,
+    paper_id: str,
+    *,
+    expected_job_id: str,
+    error_message: str = "Could not schedule background paper ingestion.",
+) -> dict[str, Any] | None:
+    """Atomically release a freshly claimed queued slot if task scheduling fails."""
+    owner_id = _require_owner_id(owner_id)
+    paper_id = _require_paper_id(paper_id)
+    if not isinstance(expected_job_id, str) or not expected_job_id.strip():
+        return None
+    with _status_write_tx() as conn:
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_id),
+        ).fetchone()
+        if not row:
+            return None
+        current = json.loads(row["data"])
+        if current.get("job_id") != expected_job_id:
+            return None
+        if current.get("status") not in _ACTIVE_INGESTION_STATUSES:
+            return current
+        now_str = _format_utc(_utc_now())
+        current.update({
+            "status": "failed",
+            "stage": current.get("stage", "queued"),
+            "error": error_message,
+            "retryable": True,
+            "lease_expires_at": None,
+            "updated_at": now_str,
+        })
+        conn.execute(
+            "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
+            "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+            "ON CONFLICT(owner_id,paper_id) DO UPDATE SET "
+            "data=excluded.data,updated_at=CURRENT_TIMESTAMP",
+            (owner_id, paper_id, json.dumps(current)),
+        )
+        return current
+
+
+class _LeaseHeartbeat:
+    """Daemon heartbeat keeping an active ingestion lease renewed across slow I/O."""
+
+    def __init__(
+        self,
+        owner_id: str,
+        paper_id: str,
+        job_id: str,
+        *,
+        lease_seconds: float,
+        interval_seconds: float,
+    ) -> None:
+        self._owner_id = owner_id
+        self._paper_id = paper_id
+        self._job_id = job_id
+        self._lease_seconds = lease_seconds
+        self._interval_seconds = interval_seconds
+        self._stop = threading.Event()
+        self._lost = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_seconds):
+            try:
+                _renew_lease(
+                    self._owner_id,
+                    self._paper_id,
+                    expected_job_id=self._job_id,
+                    lease_seconds=self._lease_seconds,
+                )
+            except (LeaseLostError, sqlite3.Error):
+                self._lost.set()
+                return
+
+    def ensure_valid(self) -> None:
+        if self._lost.is_set():
+            raise LeaseLostError("Ingestion lease was lost during background execution.")
+        _renew_lease(
+            self._owner_id,
+            self._paper_id,
+            expected_job_id=self._job_id,
+            lease_seconds=self._lease_seconds,
+        )
+
+    def __enter__(self) -> "_LeaseHeartbeat":
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
+def _rank_status_candidate(
+    row_key: str,
+    row_data: dict[str, Any],
+    *,
+    primary_key: str,
+    now_utc: datetime,
+    legacy_grace_seconds: float,
+    primary_row: dict[str, Any] | None = None,
+) -> tuple[int, int, int, int, int, int, float, str]:
+    status = str(row_data.get("status") or "")
+    upd_dt = _parse_utc(row_data.get("updated_at"))
+    upd_ts = upd_dt.timestamp() if upd_dt else 0.0
+    is_primary = 1 if row_key == primary_key else 0
+
+    epoch = 0
+    if isinstance(primary_row, dict) and not is_primary:
+        primary_dt = _parse_utc(primary_row.get("updated_at"))
+        primary_ts = primary_dt.timestamp() if primary_dt else 0.0
+        primary_job = primary_row.get("job_id")
+        primary_has_job = isinstance(primary_job, str) and bool(primary_job.strip())
+        primary_active = _is_row_active(primary_row, now_utc, legacy_grace_seconds)
+
+        if not primary_has_job and primary_active and upd_ts > primary_ts:
+            # Promoted pre-8C.2 active snapshot on UUID row: allow a genuinely newer
+            # legacy worker update on the external key to take precedence safely.
+            epoch = 1
+        elif primary_row.get("status") == "ready" and status == "ready" and upd_ts > primary_ts:
+            epoch = 1
+        elif primary_has_job and primary_active and upd_ts <= primary_ts:
+            # Protect an active 8C.2 upgrade job on the UUID row from older legacy rows.
+            epoch = -1
+        elif upd_ts < primary_ts and status in {"failed", "discovered"}:
+            epoch = -1
+
+    if status == "ready":
+        return (epoch, 4, 0, 0, 0, is_primary, upd_ts, row_key)
+    if status == "abstract_only":
+        return (
+            epoch,
+            3,
+            1 if row_data.get("vector_ready") else 0,
+            1 if row_data.get("graph_ready") else 0,
+            int(row_data.get("chunk_count") or 0),
+            is_primary,
+            upd_ts,
+            row_key,
+        )
+    if _is_row_active(row_data, now_utc, legacy_grace_seconds):
+        stage_rank = _STAGE_RANK.get(str(row_data.get("stage") or ""), 0)
+        return (epoch, 2, stage_rank, 0, 0, is_primary, upd_ts, row_key)
+    return (epoch, 1, 1 if status == "failed" else 0, 0, 0, is_primary, upd_ts, row_key)
+
+
+def _consolidate_owner_status_candidates(
+    candidates: list[tuple[str, dict[str, Any]]],
+    *,
+    primary_key: str,
+    now_utc: datetime,
+    legacy_grace_seconds: float,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Select deterministic winning status while merging monotonic vector/graph capabilities."""
+    primary_row = dict(candidates).get(primary_key)
+    winning_key, winning_raw = max(
+        candidates,
+        key=lambda item: _rank_status_candidate(
+            item[0],
+            item[1],
+            primary_key=primary_key,
+            now_utc=now_utc,
+            legacy_grace_seconds=legacy_grace_seconds,
+            primary_row=primary_row,
+        ),
+    )
+    consolidated = dict(winning_raw)
+    consolidated["vector_ready"] = any(bool(data.get("vector_ready")) for _, data in candidates)
+    consolidated["graph_ready"] = any(bool(data.get("graph_ready")) for _, data in candidates)
+    attempts = [
+        int(data["attempt"])
+        for _, data in candidates
+        if isinstance(data.get("attempt"), int) and not isinstance(data.get("attempt"), bool)
+    ]
+    consolidated["_max_attempt"] = max(attempts, default=0)
+    return winning_key, winning_raw, consolidated
+
+
+def _abstract_only_upgrade_needed(
+    winning_row: dict[str, Any],
+    provider_metadata: dict[str, Any] | None,
+) -> bool:
+    if winning_row.get("status") != "abstract_only":
+        return False
+    if not isinstance(provider_metadata, dict):
+        return False
+
+    existing_paper = winning_row.get("paper")
+    existing_pdf = existing_paper.get("pdf_url") if isinstance(existing_paper, dict) else None
+    existing_abstract = existing_paper.get("abstract") if isinstance(existing_paper, dict) else None
+
+    new_pdf = provider_metadata.get("pdf_url")
+    has_new_pdf = isinstance(new_pdf, str) and bool(new_pdf.strip())
+    has_existing_pdf = isinstance(existing_pdf, str) and bool(existing_pdf.strip())
+    if has_new_pdf and not has_existing_pdf:
+        return True
+
+    new_abstract = provider_metadata.get("abstract")
+    has_new_abstract = isinstance(new_abstract, str) and bool(new_abstract.strip())
+    has_existing_abstract = isinstance(existing_abstract, str) and bool(existing_abstract.strip())
+    if (
+        not has_existing_pdf
+        and not has_existing_abstract
+        and not bool(winning_row.get("vector_ready"))
+        and has_new_abstract
+    ):
+        return True
+    return False
+
+
+def _fetch_owner_candidates(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    candidate_keys: Sequence[str],
+) -> list[tuple[str, dict[str, Any]]]:
+    deduped = list(dict.fromkeys(k.strip() for k in candidate_keys if isinstance(k, str) and k.strip()))
+    if not deduped:
+        return []
+    placeholders = ",".join("?" for _ in deduped)
+    rows = conn.execute(
+        f"SELECT paper_id, data FROM paper_statuses WHERE owner_id=? AND paper_id IN ({placeholders})",
+        (owner_id, *deduped),
+    ).fetchall()
+    parsed: list[tuple[str, dict[str, Any]]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["data"])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            parsed.append((str(row["paper_id"]), payload))
+    return parsed
+
+
+def claim_ingestion_status(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    provider_metadata: dict[str, Any],
+    legacy_keys: Sequence[str] = (),
+    lease_seconds: float | None = None,
+    legacy_grace_seconds: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Atomically promote owner-scoped legacy rows and claim a durable SQLite ingestion lease."""
+    owner_id = _require_owner_id(owner_id)
+    status_paper_id = _require_paper_id(paper_uuid)
+    ttl = _configured_lease_seconds(lease_seconds)
+    grace = _configured_legacy_grace_seconds(legacy_grace_seconds)
+
+    external_id = str(provider_metadata.get("id") or provider_metadata.get("external_id") or "")
+    identifiers_meta = provider_metadata.get("identifiers") if isinstance(provider_metadata.get("identifiers"), list) else []
+    candidate_keys = [status_paper_id, external_id, *legacy_keys]
+
+    with _status_write_tx() as conn:
+        now_utc = _utc_now()
+        candidates = _fetch_owner_candidates(conn, owner_id, candidate_keys)
+        if candidates:
+            winning_key, winning_raw, consolidated = _consolidate_owner_status_candidates(
+                candidates,
+                primary_key=status_paper_id,
+                now_utc=now_utc,
+                legacy_grace_seconds=grace,
+            )
+            max_attempt = int(consolidated.pop("_max_attempt", 0))
+            winning_status = str(consolidated.get("status") or "")
+            is_active = _is_row_active(winning_raw, now_utc, grace)
+            upgrade_abstract = _abstract_only_upgrade_needed(consolidated, provider_metadata)
+
+            if (winning_status == "ready" or (winning_status == "abstract_only" and not upgrade_abstract) or is_active):
+                promoted = dict(consolidated)
+                promoted["paper_id"] = status_paper_id
+                promoted["canonical_paper_id"] = status_paper_id
+                if external_id:
+                    promoted["external_id"] = external_id
+                if identifiers_meta:
+                    promoted["identifiers"] = identifiers_meta
+                if isinstance(provider_metadata, dict) and provider_metadata.get("title"):
+                    promoted["paper"] = provider_metadata
+                elif not isinstance(promoted.get("paper"), dict):
+                    promoted["paper"] = provider_metadata
+                if is_active and "job_id" not in promoted:
+                    # Legacy pre-8C.2 in-flight row promoted cleanly with bounded remaining grace lease.
+                    updated_dt = _parse_utc(winning_raw.get("updated_at")) or now_utc
+                    promoted["lease_expires_at"] = _format_utc(updated_dt + timedelta(seconds=grace))
+                if winning_key != status_paper_id:
+                    promoted["updated_at"] = _format_utc(now_utc)
+                    conn.execute(
+                        "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
+                        "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+                        "ON CONFLICT(owner_id,paper_id) DO UPDATE SET "
+                        "data=excluded.data,updated_at=CURRENT_TIMESTAMP",
+                        (owner_id, status_paper_id, json.dumps(promoted)),
+                    )
+                return promoted, False
+
+            merged_vector_ready = bool(consolidated.get("vector_ready"))
+            merged_graph_ready = bool(consolidated.get("graph_ready"))
+        else:
+            max_attempt = 0
+            merged_vector_ready = False
+            merged_graph_ready = False
+
+        now_str = _format_utc(now_utc)
+        job_id = uuid.uuid4().hex
+        claimed: dict[str, Any] = {
+            "paper_id": status_paper_id,
+            "canonical_paper_id": status_paper_id,
+            "status": "metadata_available",
+            "stage": "queued",
+            "paper": provider_metadata,
+            "vector_ready": merged_vector_ready,
+            "graph_ready": merged_graph_ready,
+            "error": None,
+            "retryable": False,
+            "job_id": job_id,
+            "attempt": max_attempt + 1,
+            "heartbeat_at": now_str,
+            "lease_expires_at": _format_utc(now_utc + timedelta(seconds=ttl)),
+            "message": "Paper accepted for indexing.",
+            "updated_at": now_str,
+        }
+        if external_id:
+            claimed["external_id"] = external_id
+        if identifiers_meta:
+            claimed["identifiers"] = identifiers_meta
+        conn.execute(
+            "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
+            "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+            "ON CONFLICT(owner_id,paper_id) DO UPDATE SET "
+            "data=excluded.data,updated_at=CURRENT_TIMESTAMP",
+            (owner_id, status_paper_id, json.dumps(claimed)),
+        )
+        return claimed, True
+
+
 def get_ingestion_status(owner_id: str, paper_id: str) -> dict[str, Any] | None:
     owner_id = _require_owner_id(owner_id)
     paper_id = _require_paper_id(paper_id)
-    with _status_conn() as conn:
+    with _readonly_status_conn() as conn:
+        if conn is None:
+            return None
         row = conn.execute(
             "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
             (owner_id, paper_id),
         ).fetchone()
     return json.loads(row["data"]) if row else None
+
+
+def get_ingestion_status_for_caller(
+    owner_id: str,
+    *,
+    paper_uuid: str | None = None,
+    legacy_keys: Sequence[str] = (),
+    legacy_grace_seconds: float | None = None,
+) -> dict[str, Any] | None:
+    """Read-only owner-scoped status lookup reconciling UUID and legacy alias rows by timestamp."""
+    owner_id = _require_owner_id(owner_id)
+    grace = _configured_legacy_grace_seconds(legacy_grace_seconds)
+    keys = [
+        k.strip()
+        for k in legacy_keys
+        if isinstance(k, str) and k.strip() and k.strip() != paper_uuid
+    ]
+    all_keys = ([paper_uuid] if paper_uuid else []) + keys
+    if not all_keys:
+        return None
+    with _readonly_status_conn() as conn:
+        if conn is None:
+            return None
+        candidates = _fetch_owner_candidates(conn, owner_id, all_keys)
+    if not candidates:
+        return None
+    _, _, consolidated = _consolidate_owner_status_candidates(
+        candidates,
+        primary_key=paper_uuid or keys[0],
+        now_utc=_utc_now(),
+        legacy_grace_seconds=grace,
+    )
+    consolidated.pop("_max_attempt", None)
+    if paper_uuid:
+        consolidated["paper_id"] = paper_uuid
+        consolidated["canonical_paper_id"] = paper_uuid
+    return consolidated
 
 
 def _session() -> requests.Session:
@@ -546,7 +1111,14 @@ def _scoped_graph_key(owner_id: str, entity_type: str, raw_key: str) -> str:
     return hashlib.sha256(f"{owner_id}|{entity_type}|{raw_key}".encode("utf-8")).hexdigest()
 
 
-def _write_graph(owner_id: str, metadata: dict[str, Any], entities: list[dict[str, Any]], relations: list[dict[str, Any]]) -> None:
+def _write_graph(
+    owner_id: str,
+    metadata: dict[str, Any],
+    entities: list[dict[str, Any]],
+    relations: list[dict[str, Any]],
+    *,
+    heartbeat_cb: Callable[[], Any] | None = None,
+) -> None:
     owner_id = _require_owner_id(owner_id)
     paper_id = _require_paper_id(str(metadata.get("id") or ""))
     driver = _neo4j_driver()
@@ -556,12 +1128,19 @@ def _write_graph(owner_id: str, metadata: dict[str, Any], entities: list[dict[st
         for entity in entities
         if entity.get("type") in ALLOWED_ENTITY_TYPES and entity.get("type") != "Paper"
     }
+
+    def _check_lease_before_write() -> None:
+        if heartbeat_cb is not None:
+            heartbeat_cb()
+
     try:
         with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
+            _check_lease_before_write()
             session.run(
                 "CREATE CONSTRAINT researchgraph_entity_key IF NOT EXISTS "
                 "FOR (n:ResearchEntity) REQUIRE n.key IS UNIQUE"
             ).consume()
+            _check_lease_before_write()
             session.run(
                 "MERGE (p:ResearchEntity:Paper {key:$key}) "
                 "SET p.name=$name,p.paper_id=$paper_id,p.source_url=$source_url,"
@@ -575,12 +1154,14 @@ def _write_graph(owner_id: str, metadata: dict[str, Any], entities: list[dict[st
                 if entity_type not in ALLOWED_ENTITY_TYPES or entity_type == "Paper":
                     continue
                 entity_key = scoped_entity_keys[(entity_type, entity["key"])]
+                _check_lease_before_write()
                 session.run(
                     "MERGE (e:ResearchEntity {key:$key}) "
                     "SET e.name=$name,e.type=$type,e.owner_id=$owner_id",
                     key=entity_key, name=entity["name"], type=entity_type,
                     owner_id=owner_id,
                 ).consume()
+                _check_lease_before_write()
                 session.run(
                     "MATCH (e:ResearchEntity {key:$key, owner_id:$owner_id}) "
                     "SET e:`" + entity_type + "`",
@@ -606,19 +1187,27 @@ def _write_graph(owner_id: str, metadata: dict[str, Any], entities: list[dict[st
                     "SET r.owner_id=$owner_id,r.paper_id=$paper_id,r.evidence=$evidence,"
                     "r.page=$page,r.extraction_method=$method"
                 )
+                _check_lease_before_write()
                 session.run(
                     cypher, source=source_key, target=target_key,
                     evidence_id=evidence_id, owner_id=owner_id, paper_id=paper_id,
                     evidence=relation["evidence"], page=relation["page"],
                     method=relation["method"],
                 ).consume()
+    except LeaseLostError:
+        raise
     except Exception as exc:
         raise PipelineError("Neo4j graph indexing failed after vector indexing; the paper remains available for retrieval and graph retry.") from exc
     finally:
         driver.close()
 
 
-def _index_chunks(owner_id: str, chunks: list[dict[str, Any]]) -> None:
+def _index_chunks(
+    owner_id: str,
+    chunks: list[dict[str, Any]],
+    *,
+    heartbeat_cb: Callable[[], Any] | None = None,
+) -> None:
     owner_id = _require_owner_id(owner_id)
     if not chunks:
         raise PipelineError("No indexable text chunks were produced.")
@@ -635,6 +1224,8 @@ def _index_chunks(owner_id: str, chunks: list[dict[str, Any]]) -> None:
             cleaned_meta["paper_id"] = paper_id
             cleaned_meta["owner_id"] = owner_id
             metadatas.append(cleaned_meta)
+        if heartbeat_cb is not None:
+            heartbeat_cb()
         collection.upsert(
             ids=[chunk["id"] for chunk in batch],
             documents=[chunk["text"] for chunk in batch],
@@ -643,20 +1234,63 @@ def _index_chunks(owner_id: str, chunks: list[dict[str, Any]]) -> None:
         )
 
 
-def ingest_paper(owner_id: str, paper_id: str) -> None:
-    _save_status(owner_id, paper_id, status="metadata_available", stage="metadata", error=None)
-    metadata: dict[str, Any] = {}
-    temp: Path | None = None
+def _accepts_keyword_arg(func: Any, kwarg_name: str) -> bool:
     try:
-        metadata = get_paper_metadata(paper_id)
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def ingest_paper(
+    owner_id: str,
+    paper_id: str,
+    *,
+    provider_metadata: dict[str, Any] | None = None,
+    job_id: str | None = None,
+    lease_seconds: float | None = None,
+    heartbeat_interval: float | None = None,
+) -> None:
+    """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
+    ttl = _configured_lease_seconds(lease_seconds)
+    hb_interval = _configured_heartbeat_seconds(heartbeat_interval, ttl)
+    status_id = _require_paper_id(paper_id)
+    temp: Path | None = None
+    metadata: dict[str, Any] = dict(provider_metadata) if isinstance(provider_metadata, dict) else {}
+
+    def _update(target_id: str, **fields: Any) -> dict[str, Any]:
+        if job_id is not None:
+            return _save_status_for_job(
+                owner_id,
+                status_id,
+                expected_job_id=job_id,
+                lease_seconds=ttl,
+                **fields,
+            )
+        return _save_status(owner_id, target_id, **fields)
+
+    def _check_lease() -> None:
+        if job_id is not None:
+            _renew_lease(owner_id, status_id, expected_job_id=job_id, lease_seconds=ttl)
+
+    def _run_pipeline(heartbeat_ctx: _LeaseHeartbeat | None) -> None:
+        nonlocal metadata, temp
+        _update(status_id, status="metadata_available", stage="metadata", error=None)
+        if not metadata:
+            metadata = get_paper_metadata(paper_id)
         canonical = metadata["id"]
-        if canonical != paper_id:
+        target_status_id = status_id if job_id is not None else canonical
+        if job_id is None and canonical != paper_id:
             _save_status(owner_id, paper_id, canonical_paper_id=canonical)
+
         abstract_only = not metadata.get("pdf_url")
         if abstract_only:
             if not metadata.get("abstract"):
-                _save_status(
-                    owner_id, canonical, status="abstract_only", stage="metadata",
+                _update(
+                    target_status_id,
+                    status="abstract_only", stage="metadata",
                     paper=metadata,
                     message="No accessible open-access PDF or abstract was identified. Full text was not indexed.",
                     vector_ready=False, graph_ready=False,
@@ -677,50 +1311,94 @@ def ingest_paper(owner_id: str, paper_id: str) -> None:
             }]
         else:
             chunks = []
-            _save_status(owner_id, canonical, status="downloading", stage="download", paper=metadata, error=None)
+            _update(target_status_id, status="downloading", stage="download", paper=metadata, error=None)
             temp = _download_pdf(metadata["pdf_url"])
-            _save_status(owner_id, canonical, status="extracting", stage="extract", paper=metadata)
+            _update(target_status_id, status="extracting", stage="extract", paper=metadata)
             pages = _extract_pdf(temp)
             chunks = _chunks(metadata, pages, owner_id)
             if not chunks:
                 raise PipelineError("Extracted full text did not contain enough usable content to index.")
-        _save_status(owner_id, canonical, status="indexing", stage="embeddings", paper=metadata, chunk_count=len(chunks))
-        _index_chunks(owner_id, chunks)
-        _save_status(owner_id, canonical, status="indexing", stage="knowledge_graph", paper=metadata, chunk_count=len(chunks), vector_ready=True)
+
+        _update(target_status_id, status="indexing", stage="embeddings", paper=metadata, chunk_count=len(chunks))
+        _check_lease()
+        heartbeat_cb = heartbeat_ctx.ensure_valid if heartbeat_ctx is not None else None
+        if _accepts_keyword_arg(_index_chunks, "heartbeat_cb"):
+            _index_chunks(owner_id, chunks, heartbeat_cb=heartbeat_cb)
+        else:
+            _index_chunks(owner_id, chunks)
+        _update(
+            target_status_id,
+            status="indexing", stage="knowledge_graph",
+            paper=metadata, chunk_count=len(chunks), vector_ready=True,
+        )
         entities, relations = _extract_graph(metadata, chunks)
-        _write_graph(owner_id, metadata, entities, relations)
-        _save_status(
-            owner_id, canonical,
+        _check_lease()
+        if _accepts_keyword_arg(_write_graph, "heartbeat_cb"):
+            _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
+        else:
+            _write_graph(owner_id, metadata, entities, relations)
+        _update(
+            target_status_id,
             status="abstract_only" if abstract_only else "ready",
             stage="complete", paper=metadata, chunk_count=len(chunks),
             entity_count=len(entities) + 1, relationship_count=len(relations),
-            vector_ready=True, graph_ready=True, error=None,
+            vector_ready=True, graph_ready=True, error=None, retryable=False,
             message="Abstract indexed with real embeddings and metadata graph; full text was unavailable."
             if abstract_only else "Full text, semantic index, and evidence-backed graph are ready.",
         )
+
+    try:
+        if job_id is not None:
+            with _LeaseHeartbeat(
+                owner_id,
+                status_id,
+                job_id,
+                lease_seconds=ttl,
+                interval_seconds=hb_interval,
+            ) as hb:
+                _run_pipeline(hb)
+        else:
+            _run_pipeline(None)
+    except LeaseLostError:
+        return
     except PaperNotFound as exc:
-        _save_status(owner_id, paper_id, status="failed", stage="metadata", error=str(exc))
+        try:
+            err_target = status_id if job_id is not None else paper_id
+            _update(err_target, status="failed", stage="metadata", error=str(exc), retryable=True)
+        except LeaseLostError:
+            return
     except PipelineError as exc:
-        current_id = metadata.get("id", paper_id)
-        current = get_ingestion_status(owner_id, current_id) or {}
-        _save_status(
-            owner_id, current_id, status="failed",
-            stage=current.get("stage", "processing"),
-            paper=metadata or current.get("paper"),
-            vector_ready=bool(current.get("vector_ready")),
-            graph_ready=bool(current.get("graph_ready")),
-            error=str(exc), retryable=True,
-        )
+        try:
+            current_id = status_id if job_id is not None else metadata.get("id", paper_id)
+            current = get_ingestion_status(owner_id, current_id) or {}
+            _update(
+                current_id,
+                status="failed",
+                stage=current.get("stage", "processing"),
+                paper=metadata or current.get("paper"),
+                vector_ready=bool(current.get("vector_ready")),
+                graph_ready=bool(current.get("graph_ready")),
+                error=str(exc),
+                retryable=True,
+            )
+        except LeaseLostError:
+            return
     except Exception:
-        current_id = metadata.get("id", paper_id)
-        current = get_ingestion_status(owner_id, current_id) or {}
-        _save_status(
-            owner_id, current_id, status="failed",
-            stage=current.get("stage", "processing"),
-            vector_ready=bool(current.get("vector_ready")),
-            graph_ready=bool(current.get("graph_ready")),
-            error="Unexpected processing failure.", retryable=True,
-        )
+        try:
+            current_id = status_id if job_id is not None else metadata.get("id", paper_id)
+            current = get_ingestion_status(owner_id, current_id) or {}
+            _update(
+                current_id,
+                status="failed",
+                stage=current.get("stage", "processing"),
+                paper=metadata or current.get("paper"),
+                vector_ready=bool(current.get("vector_ready")),
+                graph_ready=bool(current.get("graph_ready")),
+                error="Unexpected processing failure.",
+                retryable=True,
+            )
+        except LeaseLostError:
+            return
     finally:
         if temp:
             temp.unlink(missing_ok=True)
@@ -729,18 +1407,12 @@ def ingest_paper(owner_id: str, paper_id: str) -> None:
 def start_ingestion(owner_id: str, paper_id: str) -> dict[str, Any]:
     metadata = get_paper_metadata(paper_id)
     canonical = metadata["id"]
-    existing = get_ingestion_status(owner_id, canonical)
-    if existing and existing.get("status") in {"ready", "abstract_only"}:
-        return existing
-    if existing and existing.get("status") in {"metadata_available", "downloading", "extracting", "indexing"}:
-        return existing
-    return _save_status(
-        owner_id, canonical,
-        status="metadata_available", stage="queued", paper=metadata,
-        vector_ready=bool((existing or {}).get("vector_ready")),
-        graph_ready=bool((existing or {}).get("graph_ready")),
-        message="Paper accepted for indexing.",
+    record, _should_enqueue = claim_ingestion_status(
+        owner_id,
+        canonical,
+        provider_metadata=metadata,
     )
+    return record
 
 
 def _query_chunks(owner_id: str, question: str, paper_ids: list[str], limit: int = 8) -> list[dict[str, Any]]:
