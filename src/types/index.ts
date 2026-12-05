@@ -16,6 +16,22 @@ export interface Paper {
   tldr?: string;
   keyFindings?: string[];
   bibtex?: string;
+  vectorReady?: boolean;
+  graphReady?: boolean;
+  ingestionStatus?: string;
+  localUpload?: boolean;
+  localFileName?: string;
+  extractedTextPreview?: string;
+}
+
+export interface WorkspaceItem {
+  id: string;
+  name: string;
+  description: string;
+  paperIds: string[];
+  isBackendSynced: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface ChatMessage {
@@ -31,4 +47,4 @@ export interface ChatMessage {
   relatedConcepts?: string[];
 }
 
-export type PageType = 'dashboard' | 'search' | 'graph' | 'chat' | 'details' | 'papers' | 'saved' | 'compare' | 'literature' | 'gaps' | 'history';
+export type PageType = 'dashboard' | 'workspace' | 'search' | 'graph' | 'chat' | 'details' | 'papers' | 'saved' | 'compare' | 'literature' | 'gaps' | 'history';

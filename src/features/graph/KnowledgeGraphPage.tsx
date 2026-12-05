@@ -122,7 +122,7 @@ const edgeTypes = { relation: RelationEdge };
 
 // --- GRAPH COMPONENT ---
 const GraphCanvas = () => {
-  const { setActivePage, setSelectedPaperId, setSearchQuery, uiMode } = useApp();
+  const { setActivePage, setSelectedPaperId, setSearchQuery, uiMode, activeWorkspace } = useApp();
   const { fitView } = useReactFlow();
   
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
@@ -139,15 +139,21 @@ const GraphCanvas = () => {
 
   useEffect(() => {
     let cancelled = false;
-    getResearchGraph().then(data => {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
+    const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
+    setGraphLoading(true);
+    getResearchGraph(backendWsId).then(data => {
       if (cancelled) return;
-      setGraphItems(data.nodes.map(node => ({ id: node.id, label: node.label, type: node.type, paperId: node.paperId, sourceUrl: node.sourceUrl })));
+      if (data.graph_consistent === false && data.nodes.length === 0) {
+        setGraphError(null);
+      }
+      setGraphItems(data.nodes.map(node => ({ id: node.id, label: node.label, type: node.type, paperId: node.paperId ?? undefined, sourceUrl: node.sourceUrl ?? undefined })));
       setGraphEdges(data.edges);
     }).catch(error => {
       if (!cancelled) setGraphError(error instanceof Error ? error.message : 'Knowledge graph service is unavailable.');
     }).finally(() => { if (!cancelled) setGraphLoading(false); });
     return () => { cancelled = true; };
-  }, []);
+  }, [activeWorkspace.id, activeWorkspace.isBackendSynced]);
 
   // Initialize nodes and edges with d3-force
   useEffect(() => {

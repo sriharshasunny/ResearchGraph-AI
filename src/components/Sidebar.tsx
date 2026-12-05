@@ -6,6 +6,7 @@ import {
   Bookmark,
   ChevronRight,
   Clock3,
+  FolderKanban,
   GitCompare,
   Home,
   MessageSquare,
@@ -18,6 +19,7 @@ import { ProfileModal } from './ProfileModal';
 
 const navItems = [
   { id: 'dashboard', label: 'Home', rail: 'Home', description: 'Dashboard & overview', icon: Home, accent: 'text-blue-600 dark:text-blue-400 bg-gradient-to-br from-blue-100 to-blue-200/70 dark:from-blue-950/80 dark:to-blue-900/50 shadow-xs border border-white/80 dark:border-blue-500/20' },
+  { id: 'workspace', label: 'Workspace', rail: 'Space', description: 'Multi-workspace, upload & chat', icon: FolderKanban, accent: 'text-sky-600 dark:text-sky-400 bg-gradient-to-br from-sky-100 to-cyan-200/70 dark:from-sky-950/80 dark:to-cyan-900/50 shadow-xs border border-white/80 dark:border-sky-500/20' },
   { id: 'search', label: 'Search', rail: 'Search', description: 'Find papers & authors', icon: Search, accent: 'text-fuchsia-600 dark:text-fuchsia-400 bg-gradient-to-br from-fuchsia-100 to-fuchsia-200/70 dark:from-fuchsia-950/80 dark:to-fuchsia-900/50 shadow-xs border border-white/80 dark:border-fuchsia-500/20' },
   { id: 'chat', label: 'Chat', rail: 'Chat', description: 'Ask research questions', icon: MessageSquare, accent: 'text-violet-600 dark:text-violet-400 bg-gradient-to-br from-violet-100 to-violet-200/70 dark:from-violet-950/80 dark:to-violet-900/50 shadow-xs border border-white/80 dark:border-violet-500/20' },
   { id: 'graph', label: 'Graph', rail: 'Graph', description: 'Explore knowledge graph', icon: Network, accent: 'text-emerald-600 dark:text-emerald-400 bg-gradient-to-br from-emerald-100 to-teal-200/70 dark:from-emerald-950/80 dark:to-teal-900/50 shadow-xs border border-white/80 dark:border-emerald-500/20' },
@@ -29,7 +31,7 @@ const navItems = [
 ] as const;
 
 export const Sidebar: React.FC = () => {
-  const { activePage, setActivePage, isSidebarOpen, toggleSidebar } = useApp();
+  const { activePage, setActivePage, isSidebarOpen, toggleSidebar, workspaces, activeWorkspace } = useApp();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [tooltip, setTooltip] = useState<{ label: string; top: number } | null>(null);
 
@@ -43,7 +45,14 @@ export const Sidebar: React.FC = () => {
       <nav aria-label="Primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3">
         <div className="flex flex-col gap-1 px-2">
           {navItems.map(({ id, label, rail, description, icon: Icon, accent }) => {
-            const isActive = activePage === id || (id === 'search' && (activePage === 'papers' || activePage === 'details'));
+            const isActive =
+              activePage === id ||
+              (id === 'workspace' && activePage === 'papers') ||
+              (id === 'search' && activePage === 'details');
+            const badgeText =
+              id === 'workspace'
+                ? `${workspaces.length}`
+                : undefined;
             return (
               <button
                 key={id}
@@ -66,8 +75,13 @@ export const Sidebar: React.FC = () => {
                 }`}
               >
                 <div className="flex items-center min-w-0 w-full">
-                  <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-xl transition-transform duration-150 group-hover:scale-105 ${accent} ${!isSidebarOpen ? 'mx-auto' : ''}`}>
+                  <span className={`relative grid h-8 w-8 shrink-0 place-items-center rounded-xl transition-transform duration-150 group-hover:scale-105 ${accent} ${!isSidebarOpen ? 'mx-auto' : ''}`}>
                     <Icon className="h-[18px] w-[18px] stroke-[2]" />
+                    {badgeText && !isSidebarOpen && (
+                      <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-600 px-1 text-[9px] font-bold text-white shadow-xs">
+                        {badgeText}
+                      </span>
+                    )}
                   </span>
                   <div
                     className={`min-w-0 overflow-hidden text-left transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
@@ -77,7 +91,9 @@ export const Sidebar: React.FC = () => {
                     }`}
                   >
                     <span className="block truncate text-[13px] font-semibold text-slate-800 dark:text-slate-200">{label}</span>
-                    <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">{description}</span>
+                    <span className="block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      {id === 'workspace' ? `${activeWorkspace.name} (${workspaces.length})` : description}
+                    </span>
                   </div>
                   {isSidebarOpen && (
                     <ChevronRight className="ml-auto h-4 w-4 shrink-0 text-slate-400 dark:text-slate-500 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-blue-600 dark:group-hover:text-blue-400" />

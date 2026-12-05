@@ -9,6 +9,7 @@ import {
   Clock3,
   FileSearch,
   FileText,
+  FolderKanban,
   FolderOpen,
   GitCompare,
   Layers3,
@@ -16,18 +17,21 @@ import {
   Network,
   Search,
   Sparkles,
+  Upload,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import type { PageType } from '../../types';
 import { ResearchKnowledgeCore } from '../../components/ResearchKnowledgeCore';
 
 const shortcuts: Array<{ title: string; description: string; icon: typeof Search; page: PageType; tone: string }> = [
+  { title: 'Workspaces', description: 'Manage projects, uploads & AI chat', icon: FolderKanban, page: 'workspace', tone: 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300' },
   { title: 'Search Papers', description: 'Discover relevant research', icon: FileSearch, page: 'search', tone: 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300' },
   { title: 'AI Research Assistant', description: 'Ask questions across papers', icon: MessageSquareText, page: 'chat', tone: 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300' },
   { title: 'Knowledge Graph', description: 'Explore connected ideas', icon: Network, page: 'graph', tone: 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-300' },
   { title: 'Compare Papers', description: 'Review methods side by side', icon: GitCompare, page: 'compare', tone: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300' },
   { title: 'Literature Review', description: 'Build a focused literature review', icon: BookOpen, page: 'literature', tone: 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300' },
   { title: 'Research Gaps', description: 'Find open questions and directions', icon: Sparkles, page: 'gaps', tone: 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300' },
+  { title: 'Saved Library', description: 'Review bookmarked publications', icon: Bookmark, page: 'saved', tone: 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300' },
 ];
 
 const suggestedQueries = [
@@ -50,6 +54,10 @@ export const Dashboard: React.FC = () => {
     setSelectedPaperId,
     paperReadingStatus,
     activeProject,
+    workspaces,
+    activeWorkspace,
+    activeWorkspacePapers,
+    setActiveWorkspaceId,
     comparisonPaperIds,
     toggleSavedPaper,
     toggleComparisonPaper,
@@ -60,10 +68,11 @@ export const Dashboard: React.FC = () => {
     .map(id => allPapers.find(paper => paper.id === id))
     .filter((paper): paper is (typeof allPapers)[number] => Boolean(paper))
     .slice(0, 4);
-  const readingQueue = allPapers.filter(paper =>
+  const workspaceSourcePapers = activeWorkspacePapers.length > 0 ? activeWorkspacePapers : allPapers;
+  const readingQueue = workspaceSourcePapers.filter(paper =>
     paperReadingStatus[paper.id] === 'reading' || paperReadingStatus[paper.id] === 'to_read'
   );
-  const readingNowCount = allPapers.filter(paper => paperReadingStatus[paper.id] === 'reading').length;
+  const readingNowCount = workspaceSourcePapers.filter(paper => paperReadingStatus[paper.id] === 'reading').length;
 
   const openSearch = (searchTerm = query) => {
     const trimmed = searchTerm.trim();
@@ -79,8 +88,8 @@ export const Dashboard: React.FC = () => {
 
   const stats: Array<{ label: string; value: number; icon: typeof Search; tone: string; page: PageType }> = [
     { label: 'Saved papers', value: savedPaperIds.length, icon: Bookmark, tone: 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-300', page: 'saved' },
-    { label: 'Papers in workspace', value: allPapers.length, icon: Layers3, tone: 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300', page: 'papers' },
-    { label: 'Reading now', value: readingNowCount, icon: BookOpen, tone: 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300', page: 'papers' },
+    { label: 'Papers in workspace', value: activeWorkspacePapers.length, icon: Layers3, tone: 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300', page: 'workspace' },
+    { label: 'Reading now', value: readingNowCount, icon: BookOpen, tone: 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300', page: 'workspace' },
     { label: 'Comparisons', value: comparisonPaperIds.length, icon: GitCompare, tone: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300', page: 'compare' },
   ];
 
@@ -252,8 +261,11 @@ export const Dashboard: React.FC = () => {
               <div className="flex min-h-[224px] flex-col items-center justify-center px-5 py-7 text-center">
                 <span className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400"><FileSearch className="h-6 w-6" /></span>
                 <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">Your research journey starts here.</p>
-                <p className="mt-1 max-w-[360px] text-xs text-slate-500 dark:text-slate-400">Explore academic papers and save the ones you want to revisit.</p>
-                <button type="button" onClick={() => setActivePage('search')} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700">Search Papers <ArrowRight className="h-3.5 w-3.5" /></button>
+                <p className="mt-1 max-w-[360px] text-xs text-slate-500 dark:text-slate-400">Explore academic papers or open a workspace to upload and organize studies.</p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button type="button" onClick={() => setActivePage('search')} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700">Search Papers <ArrowRight className="h-3.5 w-3.5" /></button>
+                  <button type="button" onClick={() => setActivePage('workspace')} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition hover:border-blue-300">Open Workspace</button>
+                </div>
               </div>
             )}
           </div>
@@ -263,36 +275,66 @@ export const Dashboard: React.FC = () => {
               <div className="flex items-start gap-2.5">
                 <Layers3 aria-hidden="true" className="mt-0.5 h-[18px] w-[18px] shrink-0 text-blue-600 dark:text-blue-400" />
                 <div>
-                  <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">Current project</h2>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">Your active research workspace.</p>
+                  <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">Active workspace</h2>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{workspaces.length} {workspaces.length === 1 ? 'workspace' : 'workspaces'} available.</p>
                 </div>
               </div>
-              <button type="button" onClick={() => setActivePage('papers')} className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300">View all <ArrowUpRight className="h-3.5 w-3.5" /></button>
+              <button type="button" onClick={() => setActivePage('workspace')} className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300">Manage all <ArrowUpRight className="h-3.5 w-3.5" /></button>
             </div>
             <div className="p-4 sm:p-5">
               <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-[linear-gradient(135deg,#f8fbff,#f1f6ff)] dark:bg-[linear-gradient(135deg,#131D31,#0F172A)] p-4">
                 <div className="flex items-start gap-3">
                   <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-white dark:border-slate-700 bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-400 shadow-sm"><FolderOpen className="h-7 w-7" /></span>
                   <div className="min-w-0 pt-0.5">
-                    <h3 className="truncate text-[14px] font-bold leading-5 text-slate-900 dark:text-white">{activeProject || 'Research workspace'}</h3>
-                    <p className="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">Organize papers and ideas around your current research focus.</p>
+                    <h3 className="truncate text-[14px] font-bold leading-5 text-slate-900 dark:text-white">{activeWorkspace.name || activeProject || 'Research workspace'}</h3>
+                    <p className="mt-1 line-clamp-2 text-[11px] leading-4 text-slate-500 dark:text-slate-400">{activeWorkspace.description || 'Organize papers, uploads, graph evidence, and chatbot Q&A around your current focus.'}</p>
                   </div>
                 </div>
                 <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1.5"><FileText className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />{allPapers.length} papers</span>
+                  <span className="inline-flex items-center gap-1.5"><FileText className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />{activeWorkspacePapers.length} papers</span>
                   <span className="inline-flex items-center gap-1.5"><Clock3 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />{readingQueue.length} in reading queue</span>
                 </div>
+                {workspaces.length > 1 && (
+                  <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-200/70 dark:border-slate-700/70 pt-2.5">
+                    {workspaces.slice(0, 4).map(ws => (
+                      <button
+                        key={ws.id}
+                        type="button"
+                        onClick={() => setActiveWorkspaceId(ws.id)}
+                        className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition ${
+                          ws.id === activeWorkspace.id
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-white/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {ws.name} ({ws.paperIds.length})
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              <button type="button" onClick={() => setActivePage('papers')} className="mt-3 flex w-full items-center gap-2 rounded-lg border border-blue-100 dark:border-blue-900/50 bg-blue-50/80 dark:bg-blue-950/40 px-3.5 py-2.5 text-xs font-semibold text-blue-700 dark:text-blue-300 transition hover:border-blue-200 dark:hover:border-blue-800 hover:bg-blue-100/70 dark:hover:bg-blue-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40">
-                <FolderOpen className="h-4 w-4" /> Open workspace <ArrowRight className="ml-auto h-3.5 w-3.5" />
-              </button>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button type="button" onClick={() => setActivePage('workspace')} className="col-span-2 flex w-full items-center gap-2 rounded-lg border border-blue-100 dark:border-blue-900/50 bg-blue-50/80 dark:bg-blue-950/40 px-3.5 py-2.5 text-xs font-semibold text-blue-700 dark:text-blue-300 transition hover:border-blue-200 dark:hover:border-blue-800 hover:bg-blue-100/70 dark:hover:bg-blue-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40">
+                  <FolderKanban className="h-4 w-4" /> Open workspace, upload &amp; chatbot <ArrowRight className="ml-auto h-3.5 w-3.5" />
+                </button>
+                <button type="button" onClick={() => setActivePage('workspace')} className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 px-3 py-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-300">
+                  <Upload className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" /> Upload / Add
+                </button>
+                <button type="button" onClick={() => setActivePage('compare')} className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 px-3 py-2 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-300">
+                  <GitCompare className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" /> Compare
+                </button>
+              </div>
 
               <div className="mt-4 rounded-lg border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h4 className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">Related research network</h4>
-                    <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">No linked entities yet. Open the graph to explore.</p>
+                    <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                      {activeWorkspacePapers.length > 0
+                        ? 'Inspect concepts, methods, and shared links across this workspace.'
+                        : 'Add or index papers to explore entities and relationships.'}
+                    </p>
                   </div>
                   <Network className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
                 </div>
@@ -311,7 +353,7 @@ export const Dashboard: React.FC = () => {
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">Tools to accelerate your research workflow.</p>
             </div>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             {shortcuts.map(({ title, description, icon: Icon, page, tone }) => (
               <button
                 key={title}

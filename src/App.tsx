@@ -18,6 +18,7 @@ import { ComparePage } from './features/compare/ComparePage';
 import { LiteratureReviewPage } from './features/literature/LiteratureReviewPage';
 import { ResearchGapsPage } from './features/gaps/ResearchGapsPage';
 import { HistoryPage } from './features/history/HistoryPage';
+import { WorkspacesPage } from './features/workspace/WorkspacesPage';
 
 import { executeLogout } from './features/auth/routeGuard';
 
@@ -83,9 +84,10 @@ const MainAppLayout = () => {
             }}
           >
             {activePage === 'dashboard'  && <Dashboard />}
+            {(activePage === 'workspace' || activePage === 'papers') && <WorkspacesPage />}
             {activePage === 'chat'       && <ChatPage />}
             {activePage === 'graph'      && <KnowledgeGraphPage />}
-            {(activePage === 'search' || activePage === 'papers') && <SearchPage />}
+            {activePage === 'search'     && <SearchPage />}
             {activePage === 'details'    && <PaperDetailsPage />}
             {activePage === 'saved'      && <SavedPage />}
             {activePage === 'compare'    && <ComparePage />}

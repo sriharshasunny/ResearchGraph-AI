@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
+import { generateLiteratureReview } from '../../services/api';
 import {
   createEmptyLiteratureDraft,
   loadLiteratureDraftForUser,
@@ -21,7 +22,7 @@ interface LiteratureDraftState extends LiteratureDraftData {
 }
 
 export const LiteratureReviewPage: React.FC = () => {
-  const { allPapers, setActivePage, savedPaperIds, setSelectedPaperId, workspaceVersion } = useApp();
+  const { allPapers, setActivePage, savedPaperIds, setSelectedPaperId, workspaceVersion, activeWorkspace } = useApp();
   const { user, loading: authLoading } = useAuth();
   const activeUserId = authLoading ? null : normalizeAuthenticatedUserId(user?.id);
 
@@ -135,25 +136,30 @@ export const LiteratureReviewPage: React.FC = () => {
     setSelectedPaperIds(newArr);
   };
 
-  const handleStartGeneration = () => {
+  const handleStartGeneration = async () => {
     setStep(3);
     setIsGenerating(true);
+    setGenerationStage('Querying indexed RAG passages & Knowledge Graph connections...');
 
-    const stages = [
-      'Reading selected publications...',
-      'Extracting shared themes, methodologies & datasets...',
-      'Synthesizing architectural trade-offs & empirical evidence...',
-      'Formatting citations according to ' + citationStyle.toUpperCase() + ' standard...'
-    ];
-
-    stages.forEach((stageText, idx) => {
-      setTimeout(() => {
-        setGenerationStage(stageText);
-        if (idx === stages.length - 1) {
-          setTimeout(() => setIsGenerating(false), 800);
-        }
-      }, (idx + 1) * 700);
-    });
+    try {
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
+      const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
+      const response = await generateLiteratureReview({
+        paperIds: selectedPaperIds,
+        workspaceId: backendWsId,
+        topic: topic.trim(),
+        scope,
+        structure,
+        citationStyle,
+      });
+      if (response.sections && response.sections.length > 0) {
+        setReviewSections(response.sections.map((s) => ({ title: s.title, content: s.content })));
+      }
+    } catch {
+      // Keep local draft editable if backend is unconfigured or user has not indexed selected papers yet.
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
   const handleRegenerateSection = (sectionIndex: number) => {

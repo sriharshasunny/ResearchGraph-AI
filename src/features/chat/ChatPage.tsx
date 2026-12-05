@@ -29,7 +29,10 @@ export const ChatPage: React.FC = () => {
     allPapers,
     selectedPaperId,
     comparisonPaperIds,
-    toggleComparisonPaper
+    toggleComparisonPaper,
+    workspaces,
+    activeWorkspace,
+    setActiveWorkspaceId,
   } = useApp();
 
   const [prompt, setPrompt] = useState('');
@@ -92,7 +95,9 @@ export const ChatPage: React.FC = () => {
     const controller = new AbortController();
     requestControllerRef.current = controller;
     try {
-      const response = await askResearchQuestion(content.trim(), contextPaperIds, controller.signal);
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
+      const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
+      const response = await askResearchQuestion(content.trim(), contextPaperIds, controller.signal, backendWsId);
       addChatMessage({
         id: `ai-${Date.now()}`,
         sender: 'assistant',
@@ -124,7 +129,7 @@ export const ChatPage: React.FC = () => {
       setIsTyping(false);
       setIsStreaming(false);
     }
-  }, [addChatMessage, contextPaperIds, isStreaming, prompt]);
+  }, [activeWorkspace.id, activeWorkspace.isBackendSynced, addChatMessage, contextPaperIds, isStreaming, prompt]);
 
   // Handle incoming query from other pages.
   useEffect(() => {
@@ -395,6 +400,18 @@ export const ChatPage: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
+            <select
+              aria-label="Active workspace scope"
+              value={activeWorkspace.id}
+              onChange={e => setActiveWorkspaceId(e.target.value)}
+              className="hidden md:block h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 outline-none focus:border-blue-500"
+            >
+              {workspaces.map(ws => (
+                <option key={ws.id} value={ws.id}>
+                  Workspace: {ws.name} ({ws.paperIds.length})
+                </option>
+              ))}
+            </select>
             <button
               onClick={() => setShowMobileSources(!showMobileSources)}
               className="lg:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-200 text-[11px] font-semibold"

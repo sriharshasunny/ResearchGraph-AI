@@ -1,4 +1,4 @@
-import type { ChatMessage, PageType, Paper } from '../types';
+import type { ChatMessage, PageType, Paper, WorkspaceItem } from '../types';
 import {
   normalizeAuthenticatedUserId,
   readUserStorageJson,
@@ -35,8 +35,22 @@ export interface WorkspaceState {
   paperNotes: Record<string, string>;
   comparisonPaperIds: string[];
   activeProject: string;
+  workspaces: WorkspaceItem[];
+  activeWorkspaceId: string;
   scratchpad: string;
   chatScope: string;
+}
+
+export const DEFAULT_LOCAL_WORKSPACE_ID = 'local-default';
+
+export function createDefaultLocalWorkspace(): WorkspaceItem {
+  return {
+    id: DEFAULT_LOCAL_WORKSPACE_ID,
+    name: 'Research Workspace',
+    description: 'Primary workspace for organizing papers, uploads, and AI Q&A.',
+    paperIds: [],
+    isBackendSynced: false,
+  };
 }
 
 export const DEFAULT_SCRATCHPAD = `# Working Hypothesis
@@ -78,7 +92,9 @@ export function createEmptyWorkspaceState(
     paperReadingStatus: {},
     paperNotes: {},
     comparisonPaperIds: [],
-    activeProject: 'Research workspace',
+    activeProject: 'Research Workspace',
+    workspaces: [createDefaultLocalWorkspace()],
+    activeWorkspaceId: DEFAULT_LOCAL_WORKSPACE_ID,
     scratchpad: DEFAULT_SCRATCHPAD,
     chatScope: 'all',
   };
@@ -117,6 +133,20 @@ function isStringRecord(parsed: unknown): parsed is Record<string, string> {
   );
 }
 
+function isWorkspaceArray(parsed: unknown): parsed is WorkspaceItem[] {
+  return (
+    Array.isArray(parsed) &&
+    parsed.every(
+      (item) =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as { id?: unknown }).id === 'string' &&
+        typeof (item as { name?: unknown }).name === 'string' &&
+        Array.isArray((item as { paperIds?: unknown }).paperIds),
+    )
+  );
+}
+
 export function loadWorkspaceStateForUser(
   userId: string | null | undefined,
   storage: StorageLike | null = resolveBrowserStorage(),
@@ -152,15 +182,57 @@ export function loadWorkspaceStateForUser(
     isStringRecord,
     storage,
   );
+  const storedWorkspaces = readUserStorageJson<WorkspaceItem[]>(
+    normalizedUserId,
+    'workspaces',
+    [],
+    isWorkspaceArray,
+    storage,
+  );
+  const storedActiveWorkspaceId = readUserStorageString(
+    normalizedUserId,
+    'active_workspace_id',
+    storage,
+  );
+  const savedPaperIdList = savedPapers.map((paper) => paper.id);
+  const workspaces =
+    storedWorkspaces.length > 0
+      ? storedWorkspaces
+      : [
+          {
+            ...createDefaultLocalWorkspace(),
+            paperIds: savedPaperIdList,
+          },
+        ];
+  const activeWorkspace =
+    workspaces.find((ws) => ws.id === storedActiveWorkspaceId) || workspaces[0];
 
   return {
     ...createEmptyWorkspaceState(normalizedUserId),
     allPapers: savedPapers,
-    savedPaperIds: savedPapers.map((paper) => paper.id),
+    savedPaperIds: savedPaperIdList,
+    activeProject: activeWorkspace?.name || 'Research Workspace',
+    workspaces,
+    activeWorkspaceId: activeWorkspace?.id || DEFAULT_LOCAL_WORKSPACE_ID,
     scratchpad: scratchpad !== null ? scratchpad : DEFAULT_SCRATCHPAD,
     paperReadingStatus,
     paperNotes,
   };
+}
+
+export function saveUserWorkspaces(
+  userId: string | null | undefined,
+  workspaces: WorkspaceItem[],
+  activeWorkspaceId: string,
+  storage: StorageLike | null = resolveBrowserStorage(),
+): boolean {
+  const normalizedUserId = normalizeAuthenticatedUserId(userId);
+  if (!normalizedUserId) {
+    return false;
+  }
+  const savedList = writeUserStorageJson(normalizedUserId, 'workspaces', workspaces, storage);
+  const savedActive = writeUserStorageString(normalizedUserId, 'active_workspace_id', activeWorkspaceId, storage);
+  return savedList && savedActive;
 }
 
 export function saveWorkspaceSavedPapers(
