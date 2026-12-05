@@ -272,12 +272,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     try {
       const [wsResult, papersResult] = await Promise.all([
         listWorkspaces(),
-        listOwnedPapers().catch(() => ({ papers: [] as OwnedPaperSummary[] })),
+        listOwnedPapers(),
       ]);
       const remotePapers = (papersResult.papers || []).map(toFrontendPaper);
       const remoteWsEntries = await Promise.all(
         (wsResult.workspaces || []).map(async (ws) => {
-          const idsRes = await listWorkspacePaperIds(ws.id).catch(() => ({ paper_ids: [] as string[] }));
+          const idsRes = await listWorkspacePaperIds(ws.id);
           return {
             id: ws.id,
             name: ws.name,
@@ -416,9 +416,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         await apiAddPaperToWorkspace(targetWs.id, paper.id);
       } catch (error) {
         setWorkspaceSyncError(error instanceof Error ? error.message : 'Failed to persist paper in backend workspace.');
+        await refreshRemoteWorkspaces();
       }
     }
-  }, [activeUserId, effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, updateWorkspace]);
+  }, [activeUserId, effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, refreshRemoteWorkspaces, updateWorkspace]);
 
   const removePaperFromWorkspaceState = useCallback(async (paperId: string, workspaceId?: string) => {
     const targetWorkspaceId = workspaceId || effectiveWorkspace.activeWorkspaceId;
@@ -437,9 +438,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         await apiRemovePaperFromWorkspace(targetWs.id, paperId);
       } catch (error) {
         setWorkspaceSyncError(error instanceof Error ? error.message : 'Failed to remove paper from backend workspace.');
+        await refreshRemoteWorkspaces();
       }
     }
-  }, [effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, updateWorkspace]);
+  }, [effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, refreshRemoteWorkspaces, updateWorkspace]);
 
   const setChatScope = useCallback((chatScope: string) => {
     updateWorkspace((prev) => ({ ...prev, chatScope }));
