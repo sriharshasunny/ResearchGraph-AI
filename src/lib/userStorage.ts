@@ -16,7 +16,9 @@ export type UserStorageResource =
   | 'active_project'
   | 'chat_scope'
   | 'workspaces'
-  | 'active_workspace_id';
+  | 'active_workspace_id'
+  | 'workspace_chat_history'
+  | 'workspace_scratchpads';
 
 export const USER_STORAGE_NAMESPACE = 'researchgraph';
 
