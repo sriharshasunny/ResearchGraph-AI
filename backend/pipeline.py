@@ -3956,6 +3956,7 @@ def ingest_paper(
     lease_seconds: float | None = None,
     heartbeat_interval: float | None = None,
     force_rebuild: bool = False,
+    private_pdf_path: str | None = None,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -3991,7 +3992,23 @@ def ingest_paper(
         if job_id is None and canonical != paper_id:
             _save_status(owner_id, paper_id, canonical_paper_id=canonical)
 
-        abstract_only = not metadata.get("pdf_url")
+        private_pdf: Path | None = None
+        if private_pdf_path is not None:
+            try:
+                private_pdf = Path(private_pdf_path).resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise PipelineError("The staged private PDF is unavailable for indexing.") from exc
+            if not private_pdf.is_file() or private_pdf.stat().st_size > MAX_PDF_BYTES:
+                raise PipelineError("The staged private PDF is missing or exceeds the configured size limit.")
+            with private_pdf.open("rb") as source:
+                if source.read(5) != b"%PDF-":
+                    raise PipelineError("The staged private upload is not a valid PDF document.")
+            metadata["source_provider"] = "manual_upload"
+            metadata["source_type"] = "private_upload"
+            metadata["access_type"] = "private_upload"
+            metadata["open_access"] = False
+
+        abstract_only = not metadata.get("pdf_url") and private_pdf is None
         if abstract_only:
             if not metadata.get("abstract"):
                 _update(
@@ -4018,7 +4035,10 @@ def ingest_paper(
         else:
             chunks = []
             _update(target_status_id, status="downloading", stage="download", paper=metadata, error=None)
-            temp = _download_pdf(metadata["pdf_url"])
+            if private_pdf is not None:
+                temp = private_pdf
+            else:
+                temp = _download_pdf(str(metadata["pdf_url"]))
             _update(target_status_id, status="extracting", stage="extract", paper=metadata)
             pages = _extract_pdf(temp)
             chunks = (
