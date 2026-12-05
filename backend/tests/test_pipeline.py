@@ -62,36 +62,129 @@ def test_embedding_provider_rejects_non_vector_response(monkeypatch):
         provider.embed(["synthetic"])
 
 
-def test_chroma_index_uses_upsert_with_stable_ids_and_prevents_owner_spoofing(monkeypatch):
+def _seed_published_vector_status(
+    owner_id: str,
+    paper_uuid: str,
+    generation_id: str,
+    *,
+    seq: int = 1,
+    model: str = "text-embedding-3-small",
+    dimension: int = 2,
+) -> None:
+    pipeline._save_status(
+        owner_id,
+        paper_uuid,
+        status="ready",
+        stage="complete",
+        vector_ready=True,
+        vector_generation_seq=seq,
+        vector_generation_id=generation_id,
+        embedding_model=model,
+        embedding_dimension=dimension,
+    )
+
+
+def test_chroma_index_uses_canonical_uuid_record_ids_and_prevents_owner_spoofing(monkeypatch):
     calls = []
+    paper_uuid = "10101010-1010-4101-8101-101010101010"
+    generation_id = "vgen_000001_0011223344556677"
 
     class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 2
+
         def embed(self, texts):
             return [[0.25, 0.75] for _ in texts]
 
     class FakeCollection:
+        metadata = {
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 2,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        }
+
+        def count(self):
+            return len(calls)
+
         def upsert(self, **kwargs):
             calls.append(kwargs)
 
     monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
-    monkeypatch.setattr(pipeline, "_chroma_collection", lambda: FakeCollection())
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: FakeCollection())
     chunk = {
-        "id": "stable-fixture-id",
+        "id": "ignored-legacy-chunk-id",
         "text": "Synthetic fixture passage",
-        "metadata": {"paper_id": "fixture:synthetic", "owner_id": USER_B, "page": 1, "section": None},
+        "metadata": {
+            "paper_id": paper_uuid,
+            "paper_uuid": paper_uuid,
+            "owner_id": USER_B,
+            "chunk_index": 0,
+            "page": 1,
+            "section": None,
+        },
     }
-    pipeline._index_chunks(USER_A, [chunk])
-    pipeline._index_chunks(USER_A, [chunk])
-    assert [call["ids"] for call in calls] == [["stable-fixture-id"], ["stable-fixture-id"]]
+    pipeline._index_chunks(USER_A, [chunk], paper_uuid=paper_uuid, generation_id=generation_id, generation_seq=1)
+    pipeline._index_chunks(USER_A, [chunk], paper_uuid=paper_uuid, generation_id=generation_id, generation_seq=1)
+    expected_chunk_id = pipeline.compute_chunk_id(
+        USER_A,
+        paper_uuid,
+        chunker_version=pipeline.CHUNKER_VERSION,
+        chunk_index=0,
+        content_hash=pipeline._hash_normalized_text("Synthetic fixture passage"),
+    )
+    expected_record_id = pipeline.compute_vector_record_id(USER_A, paper_uuid, generation_id, expected_chunk_id)
+    assert [call["ids"] for call in calls] == [[expected_record_id], [expected_record_id]]
     assert calls[0]["embeddings"] == [[0.25, 0.75]]
-    assert calls[0]["metadatas"][0]["owner_id"] == USER_A
-    assert "section" not in calls[0]["metadatas"][0]
+    meta = calls[0]["metadatas"][0]
+    assert meta["owner_id"] == USER_A
+    assert meta["paper_uuid"] == paper_uuid
+    assert meta["paper_id"] == paper_uuid
+    assert meta["generation_id"] == generation_id
+    assert meta["generation_seq"] == 1
+    assert meta["chunk_id"] == expected_chunk_id
+    assert meta["chunk_index"] == 0
+    assert meta["embedding_model"] == "text-embedding-3-small"
+    assert meta["embedding_dimension"] == 2
+    assert "external_id" not in meta
+    assert "section" not in meta
+
+    # External identifiers without a canonical paper_uuid must be rejected.
+    with pytest.raises(pipeline.PipelineError, match="canonical Supabase paper_uuid"):
+        pipeline._index_chunks(
+            USER_A,
+            [{"id": "x", "text": "Synthetic fixture passage", "metadata": {"paper_id": "fixture:synthetic"}}],
+            generation_id=generation_id,
+            generation_seq=1,
+        )
+
+    # Conflicting paper_uuid values within a single chunk batch must also be rejected.
+    other_paper_uuid = "20202020-2020-4202-8202-202020202020"
+    with pytest.raises(pipeline.PipelineError, match="does not match target canonical paper_uuid"):
+        pipeline._index_chunks(
+            USER_A,
+            [
+                chunk,
+                {"id": "y", "text": "Conflicting chunk paper", "metadata": {"paper_uuid": other_paper_uuid, "chunk_index": 1}},
+            ],
+            paper_uuid=paper_uuid,
+            generation_id=generation_id,
+            generation_seq=1,
+        )
 
 
-def test_chroma_query_enforces_owner_and_paper_filters_and_rejects_foreign_rows(monkeypatch):
+def test_chroma_query_enforces_owner_paper_and_generation_filters(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     query_calls = []
+    paper_uuid_1 = "11111111-1111-4111-8111-111111111101"
+    paper_uuid_2 = "11111111-1111-4111-8111-111111111102"
+    vgen_1 = "vgen_000001_aaaa1111bbbb2222"
+    _seed_published_vector_status(USER_A, paper_uuid_1, vgen_1, seq=1, dimension=2)
 
     class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 2
+
         def embed(self, texts):
             return [[0.5, 0.5] for _ in texts]
 
@@ -99,48 +192,71 @@ def test_chroma_query_enforces_owner_and_paper_filters_and_rejects_foreign_rows(
         def query(self, **kwargs):
             query_calls.append(kwargs)
             return {
-                "ids": [["c-own", "c-foreign", "c-ownerless", "c-other-paper"]],
-                "documents": [["Owner text", "Foreign text", "Legacy text", "Unrequested paper text"]],
+                "ids": [["rec-own", "rec-stale-gen", "rec-foreign", "rec-ownerless", "rec-other-paper"]],
+                "documents": [["Owner text", "Stale orphan text", "Foreign text", "Legacy text", "Unrequested paper text"]],
                 "metadatas": [[
-                    {"owner_id": USER_A, "paper_id": "p1"},
-                    {"owner_id": USER_B, "paper_id": "p1"},
-                    {"paper_id": "p1"},
-                    {"owner_id": USER_A, "paper_id": "p2"},
+                    {"owner_id": USER_A, "paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": vgen_1, "chunk_id": "c-own"},
+                    {"owner_id": USER_A, "paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": "vgen_000000_stale", "chunk_id": "c-stale"},
+                    {"owner_id": USER_B, "paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": vgen_1, "chunk_id": "c-foreign"},
+                    {"paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": vgen_1, "chunk_id": "c-legacy"},
+                    {"owner_id": USER_A, "paper_uuid": paper_uuid_2, "paper_id": paper_uuid_2, "generation_id": vgen_1, "chunk_id": "c-other"},
                 ]],
-                "distances": [[0.1, 0.1, 0.1, 0.1]],
+                "distances": [[0.1, 0.1, 0.1, 0.1, 0.1]],
             }
 
     monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
-    monkeypatch.setattr(pipeline, "_chroma_collection", lambda: FakeCollection())
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: FakeCollection())
 
-    results = pipeline._query_chunks(USER_A, "What does p1 show?", ["p1"])
+    results = pipeline._query_chunks(USER_A, "What does paper 1 show?", [paper_uuid_1])
     assert len(query_calls) == 1
-    assert query_calls[0]["where"] == {"$and": [{"owner_id": USER_A}, {"paper_id": {"$in": ["p1"]}}]}
+    assert query_calls[0]["where"] == {
+        "$and": [{"owner_id": USER_A}, {"paper_uuid": paper_uuid_1}, {"generation_id": vgen_1}]
+    }
     assert [row["chunk_id"] for row in results] == ["c-own"]
     assert results[0]["metadata"]["owner_id"] == USER_A
 
 
-def test_chroma_two_users_with_identical_external_paper_id_stay_isolated(monkeypatch):
+def test_chroma_two_users_with_identical_external_paper_id_stay_isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "2")
     store: dict[str, dict] = {}
+    uuid_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+    uuid_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
+    vgen_a = "vgen_000001_1111222233334444"
+    vgen_b = "vgen_000001_5555666677778888"
+    _seed_published_vector_status(USER_A, uuid_a, vgen_a, seq=1, dimension=2)
+    _seed_published_vector_status(USER_B, uuid_b, vgen_b, seq=1, dimension=2)
 
     class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 2
+
         def embed(self, texts):
             return [[0.25, 0.75] for _ in texts]
 
     class InMemoryCollection:
+        metadata = {
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 2,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        }
+
         def upsert(self, *, ids, documents, metadatas, embeddings):
             for idx, item_id in enumerate(ids):
                 store[item_id] = {"id": item_id, "document": documents[idx], "metadata": metadatas[idx], "embedding": embeddings[idx]}
 
         def _matches(self, meta, where):
-            clauses = where.get("$and", [])
-            for clause in clauses:
-                for key, expected in clause.items():
-                    if isinstance(expected, dict) and "$in" in expected:
-                        if meta.get(key) not in expected["$in"]:
-                            return False
-                    elif meta.get(key) != expected:
+            if "$and" in where:
+                return all(self._matches(meta, sub) for sub in where["$and"])
+            if "$or" in where:
+                return any(self._matches(meta, sub) for sub in where["$or"])
+            for key, expected in where.items():
+                if isinstance(expected, dict) and "$in" in expected:
+                    if meta.get(key) not in expected["$in"]:
                         return False
+                elif meta.get(key) != expected:
+                    return False
             return True
 
         def query(self, *, query_embeddings, n_results, where, include):
@@ -152,61 +268,69 @@ def test_chroma_two_users_with_identical_external_paper_id_stay_isolated(monkeyp
                 "distances": [[0.05 for _ in matched]],
             }
 
-        def get(self, *, where, limit, include):
-            matched = [row for row in store.values() if self._matches(row["metadata"], where)][:limit]
+        def get(self, *, where, limit, include, offset=0):
+            matched = [row for row in store.values() if self._matches(row["metadata"], where)][offset:offset + limit]
             return {
                 "ids": [row["id"] for row in matched],
                 "documents": [row["document"] for row in matched],
                 "metadatas": [row["metadata"] for row in matched],
             }
 
-    # Add an ownerless legacy vector for the exact same external paper_id
-    store["legacy-ownerless-id"] = {"id": "legacy-ownerless-id", "document": "Legacy public passage", "metadata": {"paper_id": "fixture:shared"}, "embedding": [0.25, 0.75]}
+    # Add an ownerless legacy vector with identical external_id
+    store["legacy-ownerless-id"] = {"id": "legacy-ownerless-id", "document": "Legacy public passage", "metadata": {"paper_id": "fixture:shared", "external_id": "https://openalex.org/W_SHARED"}, "embedding": [0.25, 0.75]}
 
     monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
-    monkeypatch.setattr(pipeline, "_chroma_collection", lambda: InMemoryCollection())
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: InMemoryCollection())
 
-    meta = {"id": "fixture:shared", "title": "Shared External Paper", "source": "Test", "source_url": "https://example.org/shared", "doi": None}
+    meta = {"id": "https://openalex.org/W_SHARED", "title": "Shared External Paper", "source": "Test", "source_url": "https://openalex.org/W_SHARED", "doi": None}
     page = {"page": 1, "section": "Results", "text": ("Synthetic empirical sentence about shared paper evaluation. " * 10)}
-    chunks_a = pipeline._chunks(meta, [page], USER_A)
-    chunks_b = pipeline._chunks(meta, [page], USER_B)
+    chunks_a = pipeline._chunks(meta, [page], USER_A, paper_uuid=uuid_a)
+    chunks_b = pipeline._chunks(meta, [page], USER_B, paper_uuid=uuid_b)
 
-    pipeline._index_chunks(USER_A, chunks_a)
-    pipeline._index_chunks(USER_B, chunks_b)
+    pipeline._index_chunks(USER_A, chunks_a, paper_uuid=uuid_a, generation_id=vgen_a, generation_seq=1)
+    pipeline._index_chunks(USER_B, chunks_b, paper_uuid=uuid_b, generation_id=vgen_b, generation_seq=1)
 
-    res_a = pipeline._query_chunks(USER_A, "shared paper evaluation", ["fixture:shared"])
-    res_b = pipeline._query_chunks(USER_B, "shared paper evaluation", ["fixture:shared"])
-    assert res_a and all(row["metadata"]["owner_id"] == USER_A for row in res_a)
-    assert res_b and all(row["metadata"]["owner_id"] == USER_B for row in res_b)
+    res_a = pipeline._query_chunks(USER_A, "shared paper evaluation", [uuid_a])
+    res_b = pipeline._query_chunks(USER_B, "shared paper evaluation", [uuid_b])
+    assert res_a and all(row["metadata"]["owner_id"] == USER_A and row["metadata"]["paper_uuid"] == uuid_a and row["metadata"]["external_id"] == "https://openalex.org/W_SHARED" for row in res_a)
+    assert res_b and all(row["metadata"]["owner_id"] == USER_B and row["metadata"]["paper_uuid"] == uuid_b and row["metadata"]["external_id"] == "https://openalex.org/W_SHARED" for row in res_b)
     assert {row["chunk_id"] for row in res_a}.isdisjoint({row["chunk_id"] for row in res_b})
     assert "legacy-ownerless-id" not in {row["chunk_id"] for row in res_a}
 
-    get_a = pipeline.get_paper_chunks(USER_A, "fixture:shared")
-    get_b = pipeline.get_paper_chunks(USER_B, "fixture:shared")
-    assert all(row["metadata"]["owner_id"] == USER_A for row in get_a)
-    assert all(row["metadata"]["owner_id"] == USER_B for row in get_b)
+    get_a = pipeline.get_paper_chunks(USER_A, uuid_a)
+    get_b = pipeline.get_paper_chunks(USER_B, uuid_b)
+    assert get_a and all(row["metadata"]["owner_id"] == USER_A and row["metadata"]["paper_uuid"] == uuid_a for row in get_a)
+    assert get_b and all(row["metadata"]["owner_id"] == USER_B and row["metadata"]["paper_uuid"] == uuid_b for row in get_b)
 
 
-def test_chroma_get_paper_chunks_rejects_foreign_and_ownerless_rows(monkeypatch):
+def test_chroma_get_paper_chunks_rejects_foreign_ownerless_and_stale_generation_rows(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     get_calls = []
+    paper_uuid_1 = "12121212-1212-4121-8121-121212121201"
+    paper_uuid_2 = "12121212-1212-4121-8121-121212121202"
+    vgen_cur = "vgen_000002_curgen0000000000"
+    _seed_published_vector_status(USER_A, paper_uuid_1, vgen_cur, seq=2)
 
     class FakeCollection:
         def get(self, **kwargs):
             get_calls.append(kwargs)
             return {
-                "ids": ["c-own", "c-foreign", "c-legacy", "c-wrong-paper"],
-                "documents": ["Own", "Foreign", "Legacy", "Other"],
+                "ids": ["rec-own", "rec-old-gen", "rec-foreign", "rec-legacy", "rec-wrong-paper"],
+                "documents": ["Own", "Old gen", "Foreign", "Legacy", "Other"],
                 "metadatas": [
-                    {"owner_id": USER_A, "paper_id": "p1"},
-                    {"owner_id": USER_B, "paper_id": "p1"},
-                    {"paper_id": "p1"},
-                    {"owner_id": USER_A, "paper_id": "p2"},
+                    {"owner_id": USER_A, "paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": vgen_cur, "chunk_id": "c-own", "chunk_index": 0},
+                    {"owner_id": USER_A, "paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": "vgen_000001_old", "chunk_id": "c-old", "chunk_index": 0},
+                    {"owner_id": USER_B, "paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": vgen_cur, "chunk_id": "c-foreign", "chunk_index": 0},
+                    {"paper_uuid": paper_uuid_1, "paper_id": paper_uuid_1, "generation_id": vgen_cur, "chunk_id": "c-legacy", "chunk_index": 0},
+                    {"owner_id": USER_A, "paper_uuid": paper_uuid_2, "paper_id": paper_uuid_2, "generation_id": vgen_cur, "chunk_id": "c-other", "chunk_index": 0},
                 ],
             }
 
-    monkeypatch.setattr(pipeline, "_chroma_collection", lambda: FakeCollection())
-    rows = pipeline.get_paper_chunks(USER_A, "p1", limit=25)
-    assert get_calls[0]["where"] == {"$and": [{"owner_id": USER_A}, {"paper_id": "p1"}]}
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: FakeCollection())
+    rows = pipeline.get_paper_chunks(USER_A, paper_uuid_1, limit=25)
+    assert get_calls[0]["where"] == {
+        "$and": [{"owner_id": USER_A}, {"paper_uuid": paper_uuid_1}, {"generation_id": vgen_cur}]
+    }
     assert [row["chunk_id"] for row in rows] == ["c-own"]
 
 
@@ -215,7 +339,7 @@ def test_chroma_empty_selection_never_calls_embeddings_or_chroma(monkeypatch):
         def embed(self, _texts):
             raise AssertionError("EmbeddingProvider must not run on empty paper_ids.")
 
-    def forbidden_chroma():
+    def forbidden_chroma(**_kw):
         raise AssertionError("_chroma_collection must not be initialized on empty paper_ids.")
 
     monkeypatch.setattr(pipeline, "EmbeddingProvider", ForbiddenProvider)
@@ -229,7 +353,19 @@ def test_chroma_cloud_client_uses_server_environment(monkeypatch):
     from types import SimpleNamespace
 
     calls = []
-    collection = object()
+
+    class FakeCollection:
+        metadata = {
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 1536,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        }
+
+        def count(self):
+            return 0
+
+    collection = FakeCollection()
 
     class FakeClient:
         def get_or_create_collection(self, **kwargs):
@@ -246,11 +382,24 @@ def test_chroma_cloud_client_uses_server_environment(monkeypatch):
     monkeypatch.setenv("CHROMA_TENANT", "test-tenant")
     monkeypatch.setenv("CHROMA_DATABASE", "test-database")
     monkeypatch.delenv("CHROMA_HOST", raising=False)
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_DIMENSION", raising=False)
 
     assert pipeline._chroma_collection() is collection
     assert calls == [
         ("client", {"api_key": "test-cloud-key", "tenant": "test-tenant", "database": "test-database"}),
-        ("collection", {"name": "researchgraph_public", "metadata": {"hnsw:space": "cosine"}}),
+        (
+            "collection",
+            {
+                "name": "researchgraph_public",
+                "metadata": {
+                    "hnsw:space": "cosine",
+                    "rg:embedding_model": "text-embedding-3-small",
+                    "rg:embedding_dimension": 1536,
+                    "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+                },
+            },
+        ),
     ]
 
 
@@ -325,8 +474,37 @@ def test_neo4j_scoped_keys_and_write_provenance(monkeypatch):
     assert all("FORBIDDEN_REL" not in q and "InjectedLabel" not in q for q, _p in statements)
 
 
-def test_neo4j_reads_enforce_owner_filters_and_reject_foreign_or_ownerless_records(monkeypatch):
+def _seed_published_graph_status(
+    owner_id: str,
+    paper_id: str,
+    vector_gen_id: str,
+    graph_gen_id: str,
+    *,
+    source_vector_gen_id: str | None = None,
+    vseq: int = 1,
+    gseq: int = 1,
+) -> None:
+    pipeline._save_status(
+        owner_id,
+        paper_id,
+        status="ready",
+        stage="complete",
+        vector_ready=True,
+        vector_generation_seq=vseq,
+        vector_generation_id=vector_gen_id,
+        graph_ready=True,
+        graph_generation_seq=gseq,
+        graph_generation_id=graph_gen_id,
+        source_vector_generation_id=source_vector_gen_id if source_vector_gen_id is not None else vector_gen_id,
+    )
+
+
+def test_neo4j_reads_enforce_owner_filters_and_reject_foreign_or_ownerless_records(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     executed_queries = []
+    vgen = "vgen_000001_aaaaaaaaaaaa0001"
+    ggen = "ggen_000001_bbbbbbbbbbbb0001"
+    _seed_published_graph_status(USER_A, "p1", vgen, ggen)
 
     class FakeRecord:
         def __init__(self, mapping):
@@ -340,11 +518,6 @@ def test_neo4j_reads_enforce_owner_filters_and_reject_foreign_or_ownerless_recor
 
         def __getitem__(self, key):
             return self._mapping[key]
-
-    class FakeRel(dict):
-        def __init__(self, rel_type, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.type = rel_type
 
     class FakeSession:
         def __init__(self, rows):
@@ -370,48 +543,51 @@ def test_neo4j_reads_enforce_owner_filters_and_reject_foreign_or_ownerless_recor
         def close(self):
             return None
 
-    # 1. _query_graph filters & post-validation
+    # 1. _query_graph filters by owner, generation_id, and post-validation
     query_rows = [
-        FakeRecord({"paper_id": "p1", "paper_title": "Owned", "relation": "USES_METHOD", "entity": "GraphRAG", "entity_type": "Method", "evidence": "ok", "page": 1, "p_owner_id": USER_A, "n_owner_id": USER_A, "r_owner_id": USER_A}),
-        FakeRecord({"paper_id": "p1", "paper_title": "ForeignNode", "relation": "USES_METHOD", "entity": "Leak", "entity_type": "Method", "evidence": "no", "page": 1, "p_owner_id": USER_A, "n_owner_id": USER_B, "r_owner_id": USER_A}),
-        FakeRecord({"paper_id": "p1", "paper_title": "Legacy", "relation": "USES_METHOD", "entity": "LegacyEntity", "entity_type": "Method", "evidence": "no", "page": 1, "p_owner_id": None, "n_owner_id": USER_A, "r_owner_id": USER_A}),
+        FakeRecord({"paper_id": "p1", "paper_title": "Owned", "relation": "USES_METHOD", "entity": "GraphRAG", "entity_type": "Method", "evidence": "ok", "chunk_id": "c1", "generation_id": ggen, "p_owner_id": USER_A, "n_owner_id": USER_A, "r_owner_id": USER_A}),
+        FakeRecord({"paper_id": "p1", "paper_title": "StaleGen", "relation": "USES_METHOD", "entity": "StaleLeak", "entity_type": "Method", "evidence": "no", "chunk_id": "c0", "generation_id": "ggen_000000_stale", "p_owner_id": USER_A, "n_owner_id": USER_A, "r_owner_id": USER_A}),
+        FakeRecord({"paper_id": "p1", "paper_title": "ForeignNode", "relation": "USES_METHOD", "entity": "Leak", "entity_type": "Method", "evidence": "no", "chunk_id": "c1", "generation_id": ggen, "p_owner_id": USER_A, "n_owner_id": USER_B, "r_owner_id": USER_A}),
+        FakeRecord({"paper_id": "p1", "paper_title": "Legacy", "relation": "USES_METHOD", "entity": "LegacyEntity", "entity_type": "Method", "evidence": "no", "chunk_id": "c1", "generation_id": ggen, "p_owner_id": None, "n_owner_id": USER_A, "r_owner_id": USER_A}),
     ]
     monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: FakeDriver(query_rows))
     q_res = pipeline._query_graph(USER_A, ["p1"], ["GraphRAG"])
     assert len(q_res) == 1 and q_res[0]["entity"] == "GraphRAG"
     assert "p.owner_id=$owner_id" in executed_queries[-1][0]
-    assert "r.owner_id=$owner_id" in executed_queries[-1][0]
+    assert "ev.generation_id IN $generation_ids" in executed_queries[-1][0]
     assert executed_queries[-1][1]["owner_id"] == USER_A
 
-    # 2. get_graph_for_paper filters & post-validation
+    # 2. get_graph_for_paper enforces owner, generation_id, and post-validation
+    owned_p = {"paper_node_key": "pk-a", "title": "Owned Paper", "paper_uuid": "p1", "source_url": "https://example.org/p1", "owner_id": USER_A}
+    owned_e = {"entity_key": "ek-a", "canonical_name": "GraphRAG", "entity_type": "Method", "owner_id": USER_A}
+    foreign_e = {"entity_key": "ek-b", "canonical_name": "Foreign Entity", "entity_type": "Method", "owner_id": USER_B}
     paper_rows = [
-        FakeRecord({"p": {"key": "pk-a", "name": "Owned Paper", "paper_id": "p1", "source_url": "https://example.org/p1", "owner_id": USER_A}, "n": {"key": "ek-a", "name": "GraphRAG", "type": "Method", "owner_id": USER_A}, "relation": "USES_METHOD", "evidence": "e1", "page": 2, "r_owner_id": USER_A}),
-        FakeRecord({"p": {"key": "pk-a", "name": "Owned Paper", "paper_id": "p1", "source_url": "https://example.org/p1", "owner_id": USER_A}, "n": {"key": "ek-b", "name": "Foreign Entity", "type": "Method", "owner_id": USER_B}, "relation": "USES_METHOD", "evidence": "e2", "page": 2, "r_owner_id": USER_B}),
+        FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev1", "owner_id": USER_A, "paper_uuid": "p1", "generation_id": ggen, "predicate": "USES_METHOD", "evidence_text": "e1"}, "s": owned_p, "o": owned_e}),
+        FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev2", "owner_id": USER_A, "paper_uuid": "p1", "generation_id": "ggen_000000_stale", "predicate": "USES_METHOD", "evidence_text": "stale"}, "s": owned_p, "o": owned_e}),
+        FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev3", "owner_id": USER_B, "paper_uuid": "p1", "generation_id": ggen, "predicate": "USES_METHOD", "evidence_text": "e2"}, "s": owned_p, "o": foreign_e}),
     ]
     monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: FakeDriver(paper_rows))
     paper_graph = pipeline.get_graph_for_paper(USER_A, "p1")
+    assert paper_graph["graph_consistent"] is True
     assert [node["id"] for node in paper_graph["nodes"]] == ["pk-a", "ek-a"]
     assert len(paper_graph["edges"]) == 1
 
-    # 3. get_graph filters & post-validation
-    full_rows = [
-        FakeRecord({"a": {"key": "pk-a", "name": "Owned", "type": "Paper", "paper_id": "p1", "owner_id": USER_A}, "r": FakeRel("USES_METHOD", owner_id=USER_A, evidence="ev1", page=1, evidence_id="evid1"), "b": {"key": "ek-a", "name": "GraphRAG", "type": "Method", "owner_id": USER_A}}),
-        FakeRecord({"a": {"key": "pk-a", "name": "Owned", "type": "Paper", "paper_id": "p1", "owner_id": USER_A}, "r": FakeRel("USES_METHOD", owner_id=None, evidence="legacy", page=1, evidence_id="evid2"), "b": {"key": "ek-legacy", "name": "Legacy", "type": "Method"}}),
-    ]
-    monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: FakeDriver(full_rows))
+    # 3. get_graph enforces owner, generation_id, and post-validation
+    monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: FakeDriver(paper_rows))
     full_graph = pipeline.get_graph(USER_A)
+    assert full_graph["graph_consistent"] is True
     assert [node["id"] for node in full_graph["nodes"]] == ["pk-a", "ek-a"]
     assert len(full_graph["edges"]) == 1
 
-    # 4. get_graph_search filters & post-validation
+    # 4. get_graph_search enforces owner, generation_id, and post-validation
     search_rows = [
-        FakeRecord({"id": "ek-a", "label": "GraphRAG", "type": "Method", "paperId": None, "sourceUrl": None, "owner_id": USER_A}),
-        FakeRecord({"id": "ek-b", "label": "ForeignRAG", "type": "Method", "paperId": None, "sourceUrl": None, "owner_id": USER_B}),
-        FakeRecord({"id": "ek-legacy", "label": "LegacyRAG", "type": "Method", "paperId": None, "sourceUrl": None, "owner_id": None}),
+        FakeRecord({"id": "ek-a", "label": "GraphRAG", "type": "Method", "paperId": "p1", "sourceUrl": None, "generation_id": ggen, "owner_id": USER_A, "p_owner_id": USER_A, "ev_owner_id": USER_A}),
+        FakeRecord({"id": "ek-stale", "label": "StaleRAG", "type": "Method", "paperId": "p1", "sourceUrl": None, "generation_id": "ggen_000000_stale", "owner_id": USER_A, "p_owner_id": USER_A, "ev_owner_id": USER_A}),
+        FakeRecord({"id": "ek-b", "label": "ForeignRAG", "type": "Method", "paperId": "p1", "sourceUrl": None, "generation_id": ggen, "owner_id": USER_B, "p_owner_id": USER_B, "ev_owner_id": USER_B}),
     ]
     monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: FakeDriver(search_rows))
     search_res = pipeline.get_graph_search(USER_A, "RAG")
-    assert search_res == [{"id": "ek-a", "label": "GraphRAG", "type": "Method", "paperId": None, "sourceUrl": None}]
+    assert search_res == [{"id": "ek-a", "label": "GraphRAG", "type": "Method", "paperId": "p1", "sourceUrl": None}]
 
 
 def test_neo4j_empty_selection_never_opens_driver(monkeypatch):
@@ -423,7 +599,10 @@ def test_neo4j_empty_selection_never_opens_driver(monkeypatch):
     assert pipeline._query_graph(USER_A, ["  "], ["attention", "graph"]) == []
 
 
-def test_neo4j_query_normalizes_terms_and_skips_driver_when_empty(monkeypatch):
+def test_neo4j_query_normalizes_terms_and_skips_driver_when_empty(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    _seed_published_graph_status(USER_A, "p1", "vgen_000001_v01", "ggen_000001_g01")
+
     def forbidden_driver():
         raise AssertionError("_neo4j_driver must not be opened when normalized terms are empty.")
 
@@ -454,6 +633,8 @@ def test_neo4j_query_normalizes_terms_and_skips_driver_when_empty(monkeypatch):
 
     monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: FakeDriver())
     pipeline._query_graph(USER_A, [" p1 ", "p1"], ["  GraphRAG ", "GraphRAG", "", "   ", 123, "Transformer\t"])
+    assert captured_params[-1]["paper_ids"] == ["p1"]
+    assert captured_params[-1]["terms"] == ["GraphRAG", "Transformer"]
     assert captured_params[0]["paper_ids"] == ["p1"]
     assert captured_params[0]["terms"] == ["GraphRAG", "Transformer"]
 
@@ -1109,12 +1290,12 @@ def test_uuid_worker_keys_sqlite_on_uuid_while_chroma_and_neo4j_keep_external_id
         "_extract_pdf",
         lambda _path: [{"page": 1, "section": "Methods", "text": "Synthetic content " * 25}],
     )
-    seen_vector_paper_ids: list[str] = []
+    seen_vector_records: list[dict[str, object]] = []
     seen_graph_paper_ids: list[str] = []
     monkeypatch.setattr(
         pipeline,
         "_index_chunks",
-        lambda _owner, chunks, **_kw: seen_vector_paper_ids.extend(c["metadata"]["paper_id"] for c in chunks),
+        lambda _owner, chunks, **_kw: seen_vector_records.extend(c["metadata"] for c in chunks),
     )
     monkeypatch.setattr(
         pipeline,
@@ -1132,7 +1313,8 @@ def test_uuid_worker_keys_sqlite_on_uuid_while_chroma_and_neo4j_keep_external_id
     assert stored["status"] == "ready"
     assert stored["canonical_paper_id"] == paper_uuid
     assert pipeline.get_ingestion_status(USER_A, ext_id) is None
-    assert seen_vector_paper_ids and all(pid == ext_id for pid in seen_vector_paper_ids)
+    assert seen_vector_records
+    assert all(m["paper_id"] == paper_uuid and m["paper_uuid"] == paper_uuid and m["external_id"] == ext_id for m in seen_vector_records)
     assert seen_graph_paper_ids == [ext_id]
 
 
@@ -1512,3 +1694,1170 @@ def test_legacy_inflight_status_reconciliation_and_timestamp_ordering(monkeypatc
     assert res_newer is not None
     assert res_newer["status"] == "ready"
     assert res_newer["job_id"] == "newer-job"
+
+
+class _MockChromaCollection:
+    """Thread-safe in-memory ChromaDB Collection simulator supporting pagination, $and/$or/$in, and call logs."""
+
+    def __init__(self, metadata: dict[str, object] | None = None, *, shuffle_get: bool = False):
+        self.metadata = dict(metadata) if metadata is not None else {
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 4,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        }
+        self.records: dict[str, dict[str, object]] = {}
+        self.shuffle_get = shuffle_get
+        self.upsert_calls: list[dict[str, object]] = []
+        self.delete_calls: list[dict[str, object]] = []
+        self.get_calls: list[dict[str, object]] = []
+
+    def count(self) -> int:
+        return len(self.records)
+
+    def peek(self, *_args, **_kwargs):
+        raise AssertionError("peek(limit=1) must never be called for compatibility verification.")
+
+    def modify(self, *_args, **_kwargs):
+        raise AssertionError("Collection.modify() must never be called to mutate compatibility metadata.")
+
+    @classmethod
+    def _matches(cls, meta: dict[str, object], where: dict[str, object] | None) -> bool:
+        if not where:
+            return True
+        if "$and" in where:
+            return all(cls._matches(meta, clause) for clause in where["$and"])  # type: ignore[arg-type]
+        if "$or" in where:
+            return any(cls._matches(meta, clause) for clause in where["$or"])  # type: ignore[arg-type]
+        for key, expected in where.items():
+            if isinstance(expected, dict) and "$in" in expected:
+                if meta.get(key) not in expected["$in"]:
+                    return False
+            elif meta.get(key) != expected:
+                return False
+        return True
+
+    def upsert(self, *, ids, documents, metadatas, embeddings):
+        self.upsert_calls.append({
+            "ids": list(ids),
+            "documents": list(documents),
+            "metadatas": [dict(m) for m in metadatas],
+            "embeddings": [list(v) for v in embeddings],
+        })
+        for idx, rec_id in enumerate(ids):
+            self.records[rec_id] = {
+                "id": rec_id,
+                "document": documents[idx],
+                "metadata": dict(metadatas[idx]),
+                "embedding": list(embeddings[idx]),
+            }
+
+    def get(self, *, where=None, limit=100, offset=0, include=None):
+        self.get_calls.append({"where": where, "limit": limit, "offset": offset, "include": list(include or [])})
+        matched = [row for row in self.records.values() if self._matches(row["metadata"], where)]
+        if self.shuffle_get:
+            matched = list(reversed(matched))
+        sliced = matched[offset:offset + limit]
+        payload: dict[str, object] = {"ids": [row["id"] for row in sliced]}
+        inc = set(include or [])
+        if "documents" in inc:
+            payload["documents"] = [row["document"] for row in sliced]
+        if "metadatas" in inc:
+            payload["metadatas"] = [dict(row["metadata"]) for row in sliced]
+        if "embeddings" in inc:
+            payload["embeddings"] = [list(row["embedding"]) for row in sliced]
+        return payload
+
+    def query(self, *, query_embeddings, n_results=8, where=None, include=None):
+        matched = [row for row in self.records.values() if self._matches(row["metadata"], where)][:n_results]
+        return {
+            "ids": [[row["id"] for row in matched]],
+            "documents": [[row["document"] for row in matched]],
+            "metadatas": [[dict(row["metadata"]) for row in matched]],
+            "distances": [[0.05 for _ in matched]],
+        }
+
+    def delete(self, *, where=None, ids=None):
+        self.delete_calls.append({"where": where, "ids": ids})
+        if ids is not None:
+            for rec_id in ids:
+                self.records.pop(rec_id, None)
+        if where is not None:
+            to_remove = [
+                rec_id
+                for rec_id, row in self.records.items()
+                if self._matches(row["metadata"], where)
+            ]
+            for rec_id in to_remove:
+                self.records.pop(rec_id, None)
+
+
+def test_canonical_optional_external_id_never_substitutes_uuid_or_placeholder(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    paper_uuid = "e0e0e0e0-e0e0-4e0e-8e0e-e0e0e0e0e001"
+    coll = _MockChromaCollection()
+
+    class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
+
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
+    monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
+    monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
+
+    # Private upload with UUID in metadata["id"] and missing external_id: must NOT copy UUID or placeholder.
+    private_meta = {
+        "id": paper_uuid,
+        "external_id": None,
+        "title": "Private Upload Without External ID",
+        "source_provider": "manual_upload",
+        "source": "Manual Upload",
+        "source_url": None,
+        "abstract": "Private uploaded research notes with reproducible experimental metrics.",
+        "pdf_url": None,
+        "access_type": "private_upload",
+        "authors": [],
+        "topics": [],
+    }
+    claimed, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=private_meta)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=private_meta, job_id=claimed["job_id"])
+
+    assert len(coll.records) == 1
+    stored_meta = next(iter(coll.records.values()))["metadata"]
+    assert stored_meta["paper_uuid"] == paper_uuid
+    assert stored_meta["paper_id"] == paper_uuid
+    assert "external_id" not in stored_meta
+    assert stored_meta["source_type"] == "private_upload"
+    assert stored_meta["content_fingerprint"]
+    assert stored_meta["text_fingerprint"]
+    assert stored_meta["metadata_fingerprint"]
+    assert stored_meta["generation_seq"] == 1
+
+
+def test_monotonic_vector_seq_aba_non_reuse_and_pre_write_sql_allocation(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    paper_uuid = "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e001"
+    coll = _MockChromaCollection()
+    allocation_order: list[tuple[str, int, str]] = []
+    orig_upsert = coll.upsert
+
+    def spy_upsert(**kwargs):
+        status_now = pipeline.get_ingestion_status(USER_A, paper_uuid)
+        assert status_now is not None
+        assert status_now["active_pending_vector_generation_id"] is not None
+        assert status_now["vector_generation_seq"] == kwargs["metadatas"][0]["generation_seq"]
+        allocation_order.append((
+            status_now["active_pending_vector_generation_id"],
+            status_now["vector_generation_seq"],
+            kwargs["metadatas"][0]["generation_id"],
+        ))
+        return orig_upsert(**kwargs)
+
+    coll.upsert = spy_upsert  # type: ignore[method-assign]
+
+    class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            return [[0.2, 0.4, 0.6, 0.8] for _ in texts]
+
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
+    monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
+    monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
+    monkeypatch.setattr(pipeline, "_download_pdf", lambda _url: tmp_path / "doc.pdf")
+
+    content_a = "Content A sentence for monotonic ABA immunity verification. " * 10
+    content_b = "Completely distinct Content B passage for replacement generation. " * 10
+    active_text = {"val": content_a}
+    monkeypatch.setattr(
+        pipeline,
+        "_extract_pdf",
+        lambda _p: [{"page": 1, "section": "Body", "text": active_text["val"]}],
+    )
+    meta = {
+        "id": "https://openalex.org/W_ABA",
+        "external_id": "https://openalex.org/W_ABA",
+        "title": "ABA Non-Reuse Paper",
+        "source": "OpenAlex",
+        "source_url": "https://openalex.org/W_ABA",
+        "pdf_url": "https://example.org/aba.pdf",
+        "authors": [],
+        "topics": [],
+    }
+
+    # 1. Publish Content A -> generation A1 (seq=1)
+    c1, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta, job_id=c1["job_id"])
+    s1 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s1 is not None
+    gen_a1 = s1["vector_generation_id"]
+    assert s1["vector_generation_seq"] == 1
+    fp_a1 = s1["vector_content_fingerprint"]
+
+    # 2. Publish Content B -> generation B1 (seq=2), preserving seq=1 across failure retry
+    active_text["val"] = content_b
+    pipeline._save_status(
+        USER_A, paper_uuid, status="failed", stage="embeddings", retryable=True
+    )
+    c2_claim, enq2 = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta)
+    assert enq2 is True
+    assert c2_claim["vector_generation_seq"] == 1
+    assert c2_claim["vector_generation_id"] == gen_a1
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta, job_id=c2_claim["job_id"])
+    s2 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s2 is not None
+    gen_b1 = s2["vector_generation_id"]
+    assert s2["vector_generation_seq"] == 2
+    assert gen_b1 != gen_a1
+
+    # Simulate delayed deletion targeting A1 explicitly
+    pipeline._delete_vector_generation_in_chroma(coll, USER_A, paper_uuid, gen_a1)
+
+    # 4. Re-ingest exact Content A (force_rebuild or failed retry) -> allocates seq=3 (A2 != A1)!
+    active_text["val"] = content_a
+    pipeline._save_status(USER_A, paper_uuid, status="failed", stage="embeddings", retryable=True)
+    c3_claim, enq3 = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta)
+    assert enq3 is True
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta, job_id=c3_claim["job_id"], force_rebuild=True)
+    s3 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s3 is not None
+    gen_a2 = s3["vector_generation_id"]
+    assert s3["vector_generation_seq"] == 3
+    assert s3["vector_content_fingerprint"] == fp_a1
+    assert gen_a2 != gen_a1
+
+    # Late delayed delete strictly targeting A1 leaves A2 queryable and untouched!
+    pipeline._delete_vector_generation_in_chroma(coll, USER_A, paper_uuid, gen_a1)
+    live_rows = pipeline.get_paper_chunks(USER_A, paper_uuid)
+    assert len(live_rows) == 1
+    assert live_rows[0]["metadata"]["generation_id"] == gen_a2
+    assert len(allocation_order) == 3
+    assert [seq for _, seq, _ in allocation_order] == [1, 2, 3]
+    assert all(active_pending == upsert_gid for active_pending, _, upsert_gid in allocation_order)
+
+    # Consolidation never decrements vector_generation_seq across candidate rows
+    _, _, consolidated = pipeline._consolidate_owner_status_candidates(
+        [(paper_uuid, s3), ("legacy:alias", {"status": "failed", "vector_generation_seq": 0})],
+        primary_key=paper_uuid,
+        now_utc=pipeline._utc_now(),
+        legacy_grace_seconds=60.0,
+    )
+    assert consolidated["vector_generation_seq"] == 3
+
+
+def test_permanent_expired_lease_fencing_and_takeover_non_adoption(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    paper_uuid = "e2e2e2e2-e2e2-4e2e-8e2e-e2e2e2e2e001"
+    coll = _MockChromaCollection()
+    meta = {"id": "https://openalex.org/W_LEASE", "title": "Lease Terminal Paper", "abstract": "Valid long text " * 10}
+
+    class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
+    monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
+    monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
+
+    # Worker A claims lease and allocates pending generation A1 (seq=1), then lease expires.
+    claim_a, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta, lease_seconds=5.0)
+    job_a = claim_a["job_id"]
+    gen_a1, seq_a1, _ = pipeline._allocate_pending_vector_generation(
+        USER_A, paper_uuid, expected_job_id=job_a, lease_seconds=0.05
+    )
+    assert seq_a1 == 1
+
+    import time
+    time.sleep(0.08)
+
+    # 1. Expired Worker A CANNOT renew, heartbeat, or update status even BEFORE any Worker B claims it!
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._renew_lease(USER_A, paper_uuid, expected_job_id=job_a, lease_seconds=30.0)
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._save_status_for_job(USER_A, paper_uuid, expected_job_id=job_a, stage="knowledge_graph")
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._allocate_pending_vector_generation(USER_A, paper_uuid, expected_job_id=job_a)
+
+    # Worker A performs a delayed Chroma upsert into A1 after expiration.
+    chunks = [
+        pipeline._build_chunk_record(
+            USER_A, meta, paper_uuid=paper_uuid, chunk_index=0, text=meta["abstract"],
+            page=None, section="Abstract", access_type="abstract_only", chunker_version=pipeline.CHUNKER_VERSION,
+        )
+    ]
+    ordered = pipeline._prepare_ordered_vector_chunks(
+        USER_A, paper_uuid, chunks, chunker_version=pipeline.CHUNKER_VERSION, provider_metadata=meta
+    )
+    fps = pipeline.compute_vector_fingerprints(
+        USER_A, paper_uuid, ordered, provider_metadata=meta,
+        chunker_version=pipeline.CHUNKER_VERSION, embedding_model="text-embedding-3-small", embedding_dimension=4,
+    )
+    pipeline._index_chunks(
+        USER_A, ordered, paper_uuid=paper_uuid, generation_id=gen_a1, generation_seq=seq_a1,
+        fingerprints=fps, provider_metadata=meta, collection=coll,
+    )
+
+    # 2. Worker B claims new job_id -> must NOT adopt or publish Worker A's A1.
+    claim_b, enq_b = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta, lease_seconds=30.0)
+    assert enq_b is True
+    job_b = claim_b["job_id"]
+    assert job_b != job_a
+    assert claim_b["active_pending_vector_generation_id"] is None
+    assert claim_b["vector_generation_seq"] == 1
+    assert any(p["generation_id"] == gen_a1 and p["job_id"] == job_a for p in claim_b["pending_vector_generations"])
+
+    # Worker B cannot publish Worker A's pending A1!
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._publish_vector_generation(
+            USER_A, paper_uuid, expected_job_id=job_b, generation_id=gen_a1, generation_seq=seq_a1,
+            fingerprints=fps, embedding_model="text-embedding-3-small", embedding_dimension=4,
+            chunker_version=pipeline.CHUNKER_VERSION, chunk_count=1,
+        )
+
+    # 3. Expired Worker A CANNOT publish A1 after Worker B took over.
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._publish_vector_generation(
+            USER_A, paper_uuid, expected_job_id=job_a, generation_id=gen_a1, generation_seq=seq_a1,
+            fingerprints=fps, embedding_model="text-embedding-3-small", embedding_dimension=4,
+            chunker_version=pipeline.CHUNKER_VERSION, chunk_count=1,
+        )
+
+    # 4. Replacement Worker B allocates seq=2 (B1), publishes cleanly, and transitions to ready!
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta, job_id=job_b, lease_seconds=30.0)
+    final_status = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert final_status is not None
+    assert final_status["status"] == "abstract_only"
+    assert final_status["lease_expires_at"] is None
+    assert final_status["vector_ready"] is True
+    assert final_status["vector_generation_seq"] == 2
+    assert final_status["vector_generation_id"] != gen_a1
+
+    # Terminal completed status rejects any late heartbeat/renewal from Worker B's finished job_b too!
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._renew_lease(USER_A, paper_uuid, expected_job_id=job_b, lease_seconds=30.0)
+
+    # Delayed A1 write never surfaced on retrieval and is reclaimed if still present in Chroma.
+    summary = pipeline.reconcile_vector_generations(USER_A, paper_uuid, collection=coll, grace_seconds=0.0)
+    assert final_status["vector_generation_id"] in summary["protected_generations"]
+    assert gen_a1 not in summary["remaining_generations"]
+
+
+def test_chroma_four_key_and_schema_version_compatibility_enforcement(monkeypatch):
+    from types import SimpleNamespace
+    import sys
+
+    def _run_with_fake_metadata(meta_dict, count_val=5):
+        class FakeColl:
+            metadata = meta_dict
+
+            def count(self):
+                return count_val
+
+            def peek(self, *_a, **_kw):
+                raise AssertionError("peek() must not be called")
+
+            def modify(self, *_a, **_kw):
+                raise AssertionError("modify() must not be called")
+
+        class FakeClient:
+            def get_or_create_collection(self, **_kwargs):
+                return FakeColl()
+
+            def delete_collection(self, *_a, **_kw):
+                raise AssertionError("delete_collection() must not be called")
+
+        monkeypatch.setitem(sys.modules, "chromadb", SimpleNamespace(CloudClient=lambda **_kw: FakeClient()))
+        monkeypatch.setenv("CHROMA_API_KEY", "k")
+        monkeypatch.setenv("CHROMA_TENANT", "t")
+        monkeypatch.setenv("CHROMA_DATABASE", "d")
+        monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-small")
+        monkeypatch.setenv("EMBEDDING_DIMENSION", "1536")
+        return pipeline._chroma_collection()
+
+    # Exact 4-key match succeeds cleanly.
+    ok_coll = _run_with_fake_metadata({
+        "hnsw:space": "cosine",
+        "rg:embedding_model": "text-embedding-3-small",
+        "rg:embedding_dimension": 1536,
+        "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+    })
+    assert ok_coll.count() == 5
+
+    # Matching model, dimension, and distance metric with MISSING schema_version must raise PipelineError!
+    with pytest.raises(pipeline.PipelineError, match="schema version"):
+        _run_with_fake_metadata({
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 1536,
+        }, count_val=10)
+
+    # Matching model, dimension, and distance metric with OUTDATED schema_version must raise PipelineError!
+    with pytest.raises(pipeline.PipelineError, match="schema version"):
+        _run_with_fake_metadata({
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 1536,
+            "rg:schema_version": "8c2.legacy",
+        }, count_val=10)
+
+    # Mismatched distance metric, model, or dimension must each raise PipelineError!
+    with pytest.raises(pipeline.PipelineError, match="distance metric"):
+        _run_with_fake_metadata({
+            "hnsw:space": "l2",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 1536,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        })
+    with pytest.raises(pipeline.PipelineError, match="embedding model"):
+        _run_with_fake_metadata({
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-large",
+            "rg:embedding_dimension": 1536,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        })
+    with pytest.raises(pipeline.PipelineError, match="embedding dimension"):
+        _run_with_fake_metadata({
+            "hnsw:space": "cosine",
+            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_dimension": 768,
+            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+        })
+
+
+def test_metadata_only_cow_copy_paginated_shuffled_zero_embed_and_all_fallbacks(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    paper_uuid = "e3e3e3e3-e3e3-4e3e-8e3e-e3e3e3e3e001"
+    coll = _MockChromaCollection(shuffle_get=True)
+    embed_calls: list[list[str]] = []
+
+    class CountingProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            embed_calls.append(list(texts))
+            return [[float(i + 1), 0.25, 0.5, 0.75] for i, _ in enumerate(texts)]
+
+    pages = [
+        {"page": i + 1, "section": f"Sec {i}", "text": (f"Paginated chunk number {i} for metadata CoW verification. " * 4)}
+        for i in range(5)
+    ]
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", CountingProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
+    monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
+    monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
+    monkeypatch.setattr(pipeline, "_download_pdf", lambda _url: tmp_path / "cow.pdf")
+    monkeypatch.setattr(pipeline, "_extract_pdf", lambda _p: pages)
+
+    # Test real small-page pagination by setting default page_size=2 on helper
+    orig_extract = pipeline._try_extract_verified_cow_vectors
+    monkeypatch.setattr(
+        pipeline,
+        "_try_extract_verified_cow_vectors",
+        lambda *args, **kwargs: orig_extract(*args, **{**kwargs, "page_size": 2}),
+    )
+
+    meta_v1 = {
+        "id": "https://openalex.org/W_COW",
+        "external_id": "https://openalex.org/W_COW",
+        "title": "Initial Title v1",
+        "doi": "10.1000/cow-v1",
+        "source": "OpenAlex",
+        "source_url": "https://openalex.org/W_COW",
+        "pdf_url": "https://example.org/cow.pdf",
+        "authors": [],
+        "topics": [],
+    }
+    c1, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=c1["job_id"])
+    assert len(embed_calls) == 1
+    s1 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s1 is not None
+    v1 = s1["vector_generation_id"]
+    orig_vectors_by_chunk = {
+        row["metadata"]["chunk_index"]: row["embedding"]
+        for row in coll.records.values()
+        if row["metadata"]["generation_id"] == v1
+    }
+    assert len(orig_vectors_by_chunk) == 5
+
+    # Updated citation metadata ONLY (title & doi changed, normalized chunk text identical) -> 0 embed calls!
+    embed_calls.clear()
+    coll.get_calls.clear()
+    meta_v2 = dict(meta_v1, title="Updated Citation Title v2", doi="10.1000/cow-v2")
+    pipeline._save_status(USER_A, paper_uuid, status="failed", stage="knowledge_graph", retryable=True)
+    c2, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v2)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v2, job_id=c2["job_id"])
+
+    assert embed_calls == []
+    # Confirm paginated gets ran (3 pages for 5 chunks with page_size=2)
+    cow_gets = [g for g in coll.get_calls if g["where"] == {"$and": [{"owner_id": USER_A}, {"paper_uuid": paper_uuid}, {"generation_id": v1}]}]
+    assert len(cow_gets) == 3
+    s2 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s2 is not None
+    v2 = s2["vector_generation_id"]
+    assert s2["vector_generation_seq"] == 2
+    assert v2 != v1
+    new_rows = pipeline.get_paper_chunks(USER_A, paper_uuid)
+    assert len(new_rows) == 5
+    assert all(r["metadata"]["title"] == "Updated Citation Title v2" and r["metadata"]["doi"] == "10.1000/cow-v2" for r in new_rows)
+    # Exact vector alignment preserved across shuffled pagination!
+    for rec in coll.records.values():
+        if rec["metadata"]["generation_id"] == v2:
+            assert rec["embedding"] == orig_vectors_by_chunk[rec["metadata"]["chunk_index"]]
+
+    # Test every integrity fault triggers clean CoW abort and full re-embed fallback:
+    fault_cases = ["missing_chunk", "duplicate_index", "corrupt_doc", "bad_chunk_id", "bad_dim", "bad_model"]
+    for fault in fault_cases:
+        cur_status = pipeline.get_ingestion_status(USER_A, paper_uuid)
+        assert cur_status is not None
+        cur_gen = cur_status["vector_generation_id"]
+        target_rec_ids = [
+            rid for rid, rec in coll.records.items() if rec["metadata"]["generation_id"] == cur_gen
+        ]
+        target_rec_ids.sort(key=lambda rid: coll.records[rid]["metadata"]["chunk_index"])
+        victim = coll.records[target_rec_ids[0]]
+
+        if fault == "missing_chunk":
+            del coll.records[target_rec_ids[-1]]
+        elif fault == "duplicate_index":
+            victim["metadata"]["chunk_index"] = 1
+        elif fault == "corrupt_doc":
+            victim["document"] = "Tampered text failing sha256 content_hash verification"
+        elif fault == "bad_chunk_id":
+            victim["metadata"]["chunk_id"] = "tampered-chunk-id"
+        elif fault == "bad_dim":
+            victim["embedding"] = [0.1, 0.2]
+        elif fault == "bad_model":
+            victim["metadata"]["embedding_model"] = "other-embedding-model"
+
+        embed_calls.clear()
+        fault_meta = dict(meta_v2, title=f"Fallback Title {fault}")
+        pipeline._save_status(USER_A, paper_uuid, status="failed", stage="knowledge_graph", retryable=True)
+        cf, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=fault_meta)
+        pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=fault_meta, job_id=cf["job_id"])
+        assert len(embed_calls) == 1, f"Expected full re-embed fallback on fault={fault}"
+        after_fault = pipeline.get_ingestion_status(USER_A, paper_uuid)
+        assert after_fault is not None
+        assert after_fault["vector_generation_id"] != cur_gen
+
+
+def test_reconcile_vector_generations_ownership_concurrency_resurrection_and_idempotency(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    paper_uuid = "e4e4e4e4-e4e4-4e4e-8e4e-e4e4e4e4e001"
+    coll = _MockChromaCollection()
+    meta = {"id": "https://openalex.org/W_RECON", "title": "Reconciler Paper", "abstract": "Reconciler abstract content " * 5}
+
+    class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            return [[0.3, 0.3, 0.3, 0.3] for _ in texts]
+
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
+    monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
+    monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
+
+    chunks = [
+        pipeline._build_chunk_record(
+            USER_A, meta, paper_uuid=paper_uuid, chunk_index=0, text=meta["abstract"],
+            page=None, section="Abstract", access_type="abstract_only", chunker_version=pipeline.CHUNKER_VERSION,
+        )
+    ]
+
+    # 1. Abandoned seq == snapshot_seq reclamation (expired Worker A with published=None, seq=1)
+    claim_a, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta, lease_seconds=5.0)
+    gen_a1, seq_a1, _ = pipeline._allocate_pending_vector_generation(
+        USER_A, paper_uuid, expected_job_id=claim_a["job_id"], lease_seconds=0.05
+    )
+    assert seq_a1 == 1
+    pipeline._index_chunks(USER_A, chunks, paper_uuid=paper_uuid, generation_id=gen_a1, generation_seq=seq_a1, provider_metadata=meta, collection=coll)
+
+    import time
+    time.sleep(0.08)
+
+    # Inject a higher-sequence remote record (seq=99 > snapshot_seq=1) -> must stay protected!
+    gen_post_snap = "vgen_000099_postsnapshot001"
+    pipeline._index_chunks(
+        USER_A, chunks, paper_uuid=paper_uuid, generation_id=gen_post_snap, generation_seq=99,
+        provider_metadata=meta, collection=coll,
+    )
+
+    # Also test active pending protection + concurrent takeover during pre-delete recheck!
+    hook_state = {"ran": False, "gen_b1": None, "job_b": None}
+
+    def takeover_before_delete(target_gen: str) -> None:
+        if hook_state["ran"]:
+            return
+        hook_state["ran"] = True
+        assert target_gen == gen_a1
+        # Worker B claims takeover right between initial scan and pre-delete SQLite re-check!
+        claim_b, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta, lease_seconds=30.0)
+        gen_b1, seq_b1, _ = pipeline._allocate_pending_vector_generation(USER_A, paper_uuid, expected_job_id=claim_b["job_id"])
+        assert seq_b1 == 2
+        pipeline._index_chunks(USER_A, chunks, paper_uuid=paper_uuid, generation_id=gen_b1, generation_seq=seq_b1, provider_metadata=meta, collection=coll)
+        hook_state["gen_b1"] = gen_b1
+        hook_state["job_b"] = claim_b["job_id"]
+
+    recon_1 = pipeline.reconcile_vector_generations(
+        USER_A, paper_uuid, collection=coll, grace_seconds=0.0, before_delete_cb=takeover_before_delete
+    )
+    gen_b1 = hook_state["gen_b1"]
+    assert gen_b1 is not None
+    # A1 deleted cleanly while active B1 (allocated after snapshot with valid matching job_id/lease)
+    # and post-snapshot seq=99 > snapshot_seq=1 stay protected!
+    assert recon_1["deleted_generations"] == [gen_a1]
+    assert gen_post_snap in recon_1["protected_generations"]
+    assert any(r["metadata"]["generation_id"] == gen_post_snap for r in coll.records.values())
+    assert gen_b1 not in recon_1["deleted_generations"]
+    assert any(r["metadata"]["generation_id"] == gen_b1 for r in coll.records.values())
+    assert not any(r["metadata"]["generation_id"] == gen_a1 for r in coll.records.values())
+    pipeline._delete_vector_generation_in_chroma(coll, USER_A, paper_uuid, gen_post_snap)
+
+    # 2. Pre-delete recheck ABORT test: if target becomes protected in SQLite before delete, abort remote delete!
+    claim_c_row = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert claim_c_row is not None
+    # Publish B1 cleanly via Worker B
+    ordered = pipeline._prepare_ordered_vector_chunks(USER_A, paper_uuid, chunks, chunker_version=pipeline.CHUNKER_VERSION, provider_metadata=meta)
+    fps = pipeline.compute_vector_fingerprints(
+        USER_A, paper_uuid, ordered, provider_metadata=meta,
+        chunker_version=pipeline.CHUNKER_VERSION, embedding_model="text-embedding-3-small", embedding_dimension=4,
+    )
+    pipeline._publish_vector_generation(
+        USER_A, paper_uuid, expected_job_id=hook_state["job_b"], generation_id=gen_b1, generation_seq=2,
+        fingerprints=fps, embedding_model="text-embedding-3-small", embedding_dimension=4,
+        chunker_version=pipeline.CHUNKER_VERSION, chunk_count=1,
+    )
+    # Create an unprotected seq=1 synthetic generation that gains protection inside before_delete_cb -> must abort delete!
+    gen_protected_race = "vgen_000001_raceprotect0001"
+    pipeline._index_chunks(USER_A, chunks, paper_uuid=paper_uuid, generation_id=gen_protected_race, generation_seq=1, provider_metadata=meta, collection=coll)
+
+    def promote_during_recheck(target_gen: str) -> None:
+        if target_gen == gen_protected_race:
+            pipeline._save_status(USER_A, paper_uuid, vector_generation_id=gen_protected_race)
+
+    recon_abort = pipeline.reconcile_vector_generations(
+        USER_A, paper_uuid, collection=coll, grace_seconds=0.0, before_delete_cb=promote_during_recheck
+    )
+    assert gen_protected_race in recon_abort["skipped_generations"]
+    assert any(r["metadata"]["generation_id"] == gen_protected_race for r in coll.records.values())
+    # Restore published B1 cleanly and clear gen_protected_race
+    pipeline._save_status(USER_A, paper_uuid, vector_generation_id=gen_b1)
+    pipeline.reconcile_vector_generations(USER_A, paper_uuid, collection=coll, grace_seconds=0.0)
+
+    # 3. Late Chroma upsert resurrects A1 AFTER initial cleanup AND AFTER SQLite retirement entry was pruned!
+    status_before_resurrection = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert status_before_resurrection is not None
+    assert gen_a1 not in [item["generation_id"] for item in status_before_resurrection.get("reclaimable_vector_generations", [])]
+
+    pipeline._index_chunks(USER_A, chunks, paper_uuid=paper_uuid, generation_id=gen_a1, generation_seq=1, provider_metadata=meta, collection=coll)
+    # Retrieval ignores resurrected A1 completely!
+    retrieved = pipeline.get_paper_chunks(USER_A, paper_uuid)
+    assert [r["metadata"]["generation_id"] for r in retrieved] == [gen_b1]
+
+    # Subsequent sweep discovers and reclaims resurrected A1, while B1 stays untouched!
+    recon_resurrect = pipeline.reconcile_vector_generations(USER_A, paper_uuid, collection=coll, grace_seconds=0.0)
+    assert gen_a1 in recon_resurrect["deleted_generations"]
+    assert recon_resurrect["remaining_generations"] == [gen_b1]
+
+    # 4. Repeated sweeps are 100% idempotent
+    recon_idem = pipeline.reconcile_vector_generations(USER_A, paper_uuid, collection=coll, grace_seconds=0.0)
+    assert recon_idem["deleted_generations"] == []
+    assert recon_idem["remaining_generations"] == [gen_b1]
+
+    # 5. Abandoned seq == snapshot_seq with NO published generation (standalone abandoned paper)
+    abandoned_paper_uuid = "e5e5e5e5-e5e5-4e5e-8e5e-e5e5e5e5e001"
+    abandoned_chunks = [
+        pipeline._build_chunk_record(
+            USER_A, meta, paper_uuid=abandoned_paper_uuid, chunk_index=0, text=meta["abstract"],
+            page=None, section="Abstract", access_type="abstract_only", chunker_version=pipeline.CHUNKER_VERSION,
+        )
+    ]
+    claim_ab, _ = pipeline.claim_ingestion_status(USER_A, abandoned_paper_uuid, provider_metadata=meta, lease_seconds=5.0)
+    gen_ab, seq_ab, _ = pipeline._allocate_pending_vector_generation(
+        USER_A, abandoned_paper_uuid, expected_job_id=claim_ab["job_id"], lease_seconds=0.05
+    )
+    assert seq_ab == 1
+    pipeline._index_chunks(USER_A, abandoned_chunks, paper_uuid=abandoned_paper_uuid, generation_id=gen_ab, generation_seq=seq_ab, provider_metadata=meta, collection=coll)
+    time.sleep(0.08)
+    recon_ab = pipeline.reconcile_vector_generations(USER_A, abandoned_paper_uuid, collection=coll, grace_seconds=0.0)
+    assert recon_ab["snapshot_seq"] == 1
+    assert recon_ab["deleted_generations"] == [gen_ab]
+    assert recon_ab["remaining_generations"] == []
+
+    # 6. Malformed/unparseable generation_id with missing/invalid generation_seq is reclaimed when status exists,
+    #    but remains protected when no SQLite status snapshot exists.
+    corrupt_gid = "legacy_corrupt_gen_without_seq"
+    coll.upsert(
+        ids=["corrupt-rec-1"],
+        documents=[chunks[0]["text"]],
+        metadatas=[{"owner_id": USER_A, "paper_uuid": abandoned_paper_uuid, "paper_id": abandoned_paper_uuid, "generation_id": corrupt_gid, "chunk_id": "c-corrupt"}],
+        embeddings=[[0.3, 0.3, 0.3, 0.3]],
+    )
+    recon_corrupt = pipeline.reconcile_vector_generations(USER_A, abandoned_paper_uuid, collection=coll, grace_seconds=0.0)
+    assert corrupt_gid in recon_corrupt["deleted_generations"]
+    assert recon_corrupt["remaining_generations"] == []
+
+    orphan_no_sql_uuid = "e7e7e7e7-e7e7-4e7e-8e7e-e7e7e7e7e001"
+    coll.upsert(
+        ids=["no-sql-rec-1"],
+        documents=[chunks[0]["text"]],
+        metadatas=[{"owner_id": USER_A, "paper_uuid": orphan_no_sql_uuid, "paper_id": orphan_no_sql_uuid, "generation_id": corrupt_gid, "chunk_id": "c-nosql"}],
+        embeddings=[[0.3, 0.3, 0.3, 0.3]],
+    )
+    recon_no_sql = pipeline.reconcile_vector_generations(USER_A, orphan_no_sql_uuid, collection=coll, grace_seconds=0.0)
+    assert recon_no_sql["deleted_generations"] == []
+    assert corrupt_gid in recon_no_sql["protected_generations"]
+    assert corrupt_gid in recon_no_sql["remaining_generations"]
+
+
+def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypatch, tmp_path):
+    """End-to-end test against actual installed chromadb PersistentClient inside isolated tmp_path."""
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CHROMA_COLLECTION", "test_8c3a_real_collection")
+    monkeypatch.delenv("CHROMA_API_KEY", raising=False)
+    monkeypatch.delenv("CHROMA_HOST", raising=False)
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("CHROMA_SCHEMA_VERSION", "8c3.v1")
+
+    embed_calls: list[int] = []
+
+    class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            embed_calls.append(len(texts))
+            return [[0.9, 0.1, 0.2, 0.3] for _ in texts]
+
+    paper_uuid = "e6e6e6e6-e6e6-4e6e-8e6e-e6e6e6e6e001"
+    meta_v1 = {
+        "id": "https://openalex.org/W_REAL",
+        "external_id": "https://openalex.org/W_REAL",
+        "title": "Real Chroma Persistent CoW Title v1",
+        "doi": "10.1000/real-v1",
+        "source": "OpenAlex",
+        "source_url": "https://openalex.org/W_REAL",
+        "pdf_url": "https://example.org/real.pdf",
+        "authors": [],
+        "topics": [],
+    }
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_download_pdf", lambda _u: tmp_path / "real.pdf")
+    monkeypatch.setattr(
+        pipeline,
+        "_extract_pdf",
+        lambda _p: [{"page": 1, "section": "Intro", "text": "Real Chroma persistent numpy embedding check passage. " * 6}],
+    )
+    monkeypatch.setattr(pipeline, "_extract_graph", lambda *_a: ([], []))
+    monkeypatch.setattr(pipeline, "_write_graph", lambda *_a, **_kw: None)
+
+    c1, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=c1["job_id"])
+    assert embed_calls == [1]
+
+    # Exact reuse -> 0 embed calls
+    s1 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s1 is not None
+    v1 = s1["vector_generation_id"]
+    embed_calls.clear()
+    pipeline._save_status(USER_A, paper_uuid, status="failed", stage="knowledge_graph", retryable=True)
+    c_reuse, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=c_reuse["job_id"])
+    assert embed_calls == []
+    assert pipeline.get_ingestion_status(USER_A, paper_uuid)["vector_generation_id"] == v1
+
+    # Metadata-only CoW against real numpy arrays returned by chromadb 1.5.9 -> 0 embed calls
+    meta_v2 = dict(meta_v1, title="Real Chroma Persistent CoW Title v2")
+    pipeline._save_status(USER_A, paper_uuid, status="failed", stage="knowledge_graph", retryable=True)
+    c_cow, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v2)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v2, job_id=c_cow["job_id"])
+    assert embed_calls == []
+    s2 = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert s2 is not None and s2["vector_generation_seq"] == 2 and s2["vector_generation_id"] != v1
+    chunks = pipeline.get_paper_chunks(USER_A, paper_uuid)
+    assert len(chunks) == 1 and chunks[0]["metadata"]["title"] == "Real Chroma Persistent CoW Title v2"
+
+    # Changing CHROMA_SCHEMA_VERSION fails closed on populated PersistentClient collection
+    monkeypatch.setenv("CHROMA_SCHEMA_VERSION", "8c3.v2")
+    with pytest.raises(pipeline.PipelineError, match="schema version"):
+        pipeline._chroma_collection(expected_model="text-embedding-3-small", expected_dimension=4)
+
+
+class _InMemoryNeo4jGraphSimulator:
+    """In-memory Neo4j simulator supporting canonical 4-node writes, 2-stmt deletes, and queries."""
+
+    def __init__(self, edition: str = "community") -> None:
+        self.edition = edition
+        self.ddl_executed: list[str] = []
+        self.papers: dict[tuple[str, str], dict] = {}
+        self.chunks: dict[str, dict] = {}
+        self.entities: dict[str, dict] = {}
+        self.evidences: dict[str, dict] = {}
+        self.has_chunk: set[tuple[str, str]] = set()
+        self.has_evidence: set[tuple[str, str]] = set()
+        self.ev_subject: dict[str, tuple[str, str]] = {}
+        self.ev_object: dict[str, tuple[str, str]] = {}
+        self.ev_supported_by: set[tuple[str, str]] = set()
+
+    def session(self, **_kwargs):
+        sim = self
+
+        class FakeRes:
+            def __init__(self, rows=None):
+                self._rows = rows or []
+
+            def __iter__(self):
+                return iter(self._rows)
+
+            def consume(self):
+                return None
+
+        class FakeRow:
+            def __init__(self, mapping):
+                self._m = mapping
+
+            def data(self):
+                return dict(self._m)
+
+            def __getitem__(self, key):
+                return self._m[key]
+
+        class FakeSession:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute_write(self, fn):
+                return fn(self)
+
+            def run(self, cypher: str, **params):
+                if cypher.startswith("CREATE CONSTRAINT") or cypher.startswith("CREATE INDEX"):
+                    sim.ddl_executed.append(cypher)
+                    return FakeRes()
+                if "CALL dbms.components()" in cypher:
+                    return FakeRes([FakeRow({"edition": sim.edition})])
+                if "MERGE (p:Paper" in cypher:
+                    sim.papers[(params["owner_id"], params["paper_uuid"])] = dict(params)
+                    return FakeRes()
+                if "MERGE (c:Chunk" in cypher:
+                    ckey = params["chunk_node_key"]
+                    sim.chunks[ckey] = dict(params)
+                    sim.has_chunk.add((params["paper_uuid"], ckey))
+                    return FakeRes()
+                if "MERGE (e:Entity" in cypher:
+                    ekey = params["entity_key"]
+                    sim.entities[ekey] = dict(params)
+                    return FakeRes()
+                if "MERGE (ev:Evidence" in cypher:
+                    evid = params["evidence_id"]
+                    sim.evidences[evid] = dict(params)
+                    sim.has_evidence.add((params["paper_uuid"], evid))
+                    return FakeRes()
+                if "MERGE (ev)-[:SUBJECT]->(s)" in cypher:
+                    if "paper_uuid:$paper_uuid" in cypher:
+                        sim.ev_subject[params["evidence_id"]] = ("Paper", params["paper_uuid"])
+                    else:
+                        sim.ev_subject[params["evidence_id"]] = ("Entity", params["subject_key"])
+                    return FakeRes()
+                if "MERGE (ev)-[:OBJECT]->(o)" in cypher:
+                    if "paper_uuid:$paper_uuid" in cypher:
+                        sim.ev_object[params["evidence_id"]] = ("Paper", params["paper_uuid"])
+                    else:
+                        sim.ev_object[params["evidence_id"]] = ("Entity", params["object_key"])
+                    return FakeRes()
+                if "MERGE (ev)-[:SUPPORTED_BY]->(c)" in cypher:
+                    sim.ev_supported_by.add((params["evidence_id"], params["chunk_node_key"]))
+                    return FakeRes()
+                if "DETACH DELETE ev" in cypher:
+                    for eid in [
+                        k for k, v in list(sim.evidences.items())
+                        if v.get("owner_id") == params["owner_id"]
+                        and v.get("paper_uuid") == params["paper_uuid"]
+                        and v.get("generation_id") == params["obsolete_gen"]
+                    ]:
+                        sim.evidences.pop(eid, None)
+                        sim.ev_subject.pop(eid, None)
+                        sim.ev_object.pop(eid, None)
+                    return FakeRes()
+                if "DETACH DELETE c" in cypher:
+                    for ckey in [
+                        k for k, v in list(sim.chunks.items())
+                        if v.get("owner_id") == params["owner_id"]
+                        and v.get("paper_uuid") == params["paper_uuid"]
+                        and v.get("generation_id") == params["obsolete_gen"]
+                    ]:
+                        sim.chunks.pop(ckey, None)
+                    return FakeRes()
+                if "RETURN DISTINCT n.generation_id AS gid" in cypher:
+                    found: dict[str, int | None] = {}
+                    for coll in (sim.chunks.values(), sim.evidences.values()):
+                        for rec in coll:
+                            if rec.get("owner_id") == params["owner_id"] and rec.get("paper_uuid") == params["paper_uuid"]:
+                                found[rec["generation_id"]] = rec.get("generation_seq")
+                    return FakeRes([FakeRow({"gid": gid, "gseq": gseq}) for gid, gseq in found.items()])
+                if "RETURN count(n) AS cnt" in cypher:
+                    cnt = sum(
+                        1 for rec in [*sim.chunks.values(), *sim.evidences.values()]
+                        if rec.get("owner_id") == params["owner_id"]
+                        and rec.get("paper_uuid") == params["paper_uuid"]
+                        and rec.get("generation_id") == params["generation_id"]
+                    )
+                    return FakeRes([FakeRow({"cnt": cnt})])
+                if "RETURN p, ev, s, o" in cypher:
+                    rows = []
+                    for eid, ev in sim.evidences.items():
+                        if (
+                            ev.get("owner_id") != params["owner_id"]
+                            or ev.get("paper_uuid") not in params["paper_ids"]
+                            or ev.get("generation_id") not in params["generation_ids"]
+                        ):
+                            continue
+                        p = sim.papers.get((params["owner_id"], ev["paper_uuid"]))
+                        st, sk = sim.ev_subject.get(eid, ("", ""))
+                        ot, ok = sim.ev_object.get(eid, ("", ""))
+                        s_node = p if st == "Paper" else sim.entities.get(sk)
+                        o_node = p if ot == "Paper" else sim.entities.get(ok)
+                        if p and s_node and o_node:
+                            rows.append(FakeRow({"p": p, "ev": ev, "s": s_node, "o": o_node}))
+                    return FakeRes(rows[:params.get("limit", 500)])
+                return FakeRes()
+
+        return FakeSession()
+
+    def close(self) -> None:
+        return None
+
+
+def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    paper_uuid = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f001"
+    meta = {
+        "id": "https://openalex.org/W_GRAPH",
+        "external_id": "https://openalex.org/W_GRAPH",
+        "title": "Canonical Graph Verification Paper",
+        "source": "OpenAlex",
+        "authors": [],
+        "topics": [],
+    }
+    chunk_id = pipeline.compute_chunk_id(USER_A, paper_uuid, chunker_version="v1", chunk_index=0, content_hash="abc123")
+    chunks = [{"id": chunk_id, "text": "Synthetic text body", "metadata": {"chunk_id": chunk_id, "chunk_index": 0, "content_hash": "abc123", "paper_uuid": paper_uuid}}]
+
+    # 1. Community vs Enterprise DDL verification: composite IS UNIQUE executes unconditionally on Community
+    sim_comm = _InMemoryNeo4jGraphSimulator(edition="community")
+    pipeline._write_canonical_graph(
+        USER_A, paper_uuid, meta, chunks, [], [],
+        generation_id="ggen_000001_comm000000000001", generation_seq=1,
+        source_vector_generation_id="vgen_000001_vec01", driver=sim_comm,
+    )
+    assert any("rg_paper_owner_uuid_unique" in q and "IS UNIQUE" in q for q in sim_comm.ddl_executed)
+    assert not any("IS NODE KEY" in q for q in sim_comm.ddl_executed)
+    # 0-Evidence generation still created Chunk nodes; two-statement cleanup removes obsolete Chunks cleanly!
+    assert len(sim_comm.chunks) == 1 and len(sim_comm.evidences) == 0
+    pipeline._delete_graph_generation_in_neo4j(sim_comm, USER_A, paper_uuid, "ggen_000001_comm000000000001")
+    assert len(sim_comm.chunks) == 0 and (USER_A, paper_uuid) in sim_comm.papers
+
+    sim_ent = _InMemoryNeo4jGraphSimulator(edition="enterprise")
+    pipeline._write_canonical_graph(
+        USER_A, paper_uuid, meta, chunks, [], [],
+        generation_id="ggen_000001_ent0000000000001", generation_seq=1,
+        source_vector_generation_id="vgen_000001_vec01", driver=sim_ent,
+    )
+    assert any("rg_paper_owner_uuid_unique" in q for q in sim_ent.ddl_executed)
+    assert any("IS NODE KEY" in q for q in sim_ent.ddl_executed)
+
+    # 2. Graph pending ownership, pre-delete takeover & delayed Bolt write reconciliation
+    sim = _InMemoryNeo4jGraphSimulator(edition="community")
+    claim_a, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta, lease_seconds=5.0)
+    gen_a1, seq_a1, _ = pipeline._allocate_pending_graph_generation(
+        USER_A, paper_uuid, expected_job_id=claim_a["job_id"],
+        source_vector_generation_id="vgen_000001_vec01", lease_seconds=0.05,
+    )
+    assert seq_a1 == 1
+    pipeline._write_canonical_graph(
+        USER_A, paper_uuid, meta, chunks, [], [],
+        generation_id=gen_a1, generation_seq=seq_a1,
+        source_vector_generation_id="vgen_000001_vec01", driver=sim,
+    )
+    import time
+    time.sleep(0.08)
+
+    hook_state = {"ran": False, "gen_b1": None, "job_b": None}
+
+    def takeover_before_graph_delete(target_gen: str) -> None:
+        if hook_state["ran"]:
+            return
+        hook_state["ran"] = True
+        assert target_gen == gen_a1
+        claim_b, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta, lease_seconds=30.0)
+        assert claim_b["active_pending_graph_generation_id"] is None
+        gen_b1, seq_b1, _ = pipeline._allocate_pending_graph_generation(
+            USER_A, paper_uuid, expected_job_id=claim_b["job_id"],
+            source_vector_generation_id="vgen_000001_vec01",
+        )
+        assert seq_b1 == 2
+        pipeline._write_canonical_graph(
+            USER_A, paper_uuid, meta, chunks, [], [],
+            generation_id=gen_b1, generation_seq=seq_b1,
+            source_vector_generation_id="vgen_000001_vec01", driver=sim,
+        )
+        hook_state["gen_b1"] = gen_b1
+        hook_state["job_b"] = claim_b["job_id"]
+
+    recon = pipeline.reconcile_graph_generations(
+        USER_A, paper_uuid, driver=sim, grace_seconds=0.0, before_delete_cb=takeover_before_graph_delete
+    )
+    gen_b1 = hook_state["gen_b1"]
+    assert gen_b1 is not None
+    assert recon["deleted_generations"] == [gen_a1]
+    assert recon["remaining_generations"] == [gen_b1]
+
+    # Expired Worker A cannot publish A1
+    with pytest.raises(pipeline.LeaseLostError):
+        pipeline._publish_graph_generation(
+            USER_A, paper_uuid, expected_job_id=claim_a["job_id"],
+            generation_id=gen_a1, generation_seq=1,
+            source_vector_generation_id="vgen_000001_vec01",
+            graph_content_fingerprint="fp-a1", extraction_version="v1", graph_schema_version="8c3.v1",
+            entity_count=0, relationship_count=0,
+        )
+
+    # Worker B publishes B1; delayed Bolt write resurrects A1; subsequent sweep reclaims A1 cleanly
+    pipeline._publish_graph_generation(
+        USER_A, paper_uuid, expected_job_id=hook_state["job_b"],
+        generation_id=gen_b1, generation_seq=2,
+        source_vector_generation_id="vgen_000001_vec01",
+        graph_content_fingerprint="fp-b1", extraction_version="v1", graph_schema_version="8c3.v1",
+        entity_count=0, relationship_count=0,
+    )
+    pipeline._write_canonical_graph(
+        USER_A, paper_uuid, meta, chunks, [], [],
+        generation_id=gen_a1, generation_seq=1,
+        source_vector_generation_id="vgen_000001_vec01", driver=sim,
+    )
+    recon2 = pipeline.reconcile_graph_generations(USER_A, paper_uuid, driver=sim, grace_seconds=0.0)
+    assert gen_a1 in recon2["deleted_generations"]
+    assert recon2["remaining_generations"] == [gen_b1]
+
+
+def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_graph_compare(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    coll = _MockChromaCollection()
+    sim = _InMemoryNeo4jGraphSimulator()
+    embed_calls: list[int] = []
+
+    class FakeProvider:
+        model = "text-embedding-3-small"
+        dimension = 4
+
+        def embed(self, texts):
+            embed_calls.append(len(texts))
+            return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
+    monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: sim)
+
+    # 1. Strict 3-condition graph-only gating matrix across all 4 states
+    paper_mat = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f001"
+    # (a) vector_generation_id is None (even if graph_generation_id set) -> inconsistent
+    pipeline._save_status(USER_A, paper_mat, graph_ready=True, graph_generation_id="ggen_000001_x", vector_generation_id=None, source_vector_generation_id="vgen_000001_x")
+    assert pipeline.get_graph_for_paper(USER_A, paper_mat)["graph_consistent"] is False
+    # (b) source_vector_generation_id is None -> inconsistent
+    pipeline._save_status(USER_A, paper_mat, graph_ready=True, graph_generation_id="ggen_000001_x", vector_generation_id="vgen_000001_x", source_vector_generation_id=None)
+    assert pipeline.get_graph_for_paper(USER_A, paper_mat)["graph_consistent"] is False
+    # (c) mismatch (V2 != V1) -> inconsistent
+    pipeline._save_status(USER_A, paper_mat, graph_ready=True, graph_generation_id="ggen_000001_x", vector_generation_id="vgen_000002_y", source_vector_generation_id="vgen_000001_x")
+    assert pipeline.get_graph_for_paper(USER_A, paper_mat)["graph_consistent"] is False
+
+    # 2. Vector V2 succeeds while Neo4j fails -> retry preserves vector_generation_seq, 0 re-embed, heals G2!
+    paper_1 = "f3f3f3f3-f3f3-4f3f-8f3f-f3f3f3f3f001"
+    paper_2 = "f3f3f3f3-f3f3-4f3f-8f3f-f3f3f3f3f002"
+    meta_1 = {
+        "id": "https://openalex.org/W_CMP1",
+        "external_id": "https://openalex.org/W_CMP1",
+        "title": "DINOv2 Representation Study",
+        "abstract": "Self-distillation on ImageNet-1K produces strong frozen visual features. " * 4,
+        "year": 2023,
+        "venue": "TMLR",
+        "source": "OpenAlex",
+        "authors": [{"name": "Maxime Oquab", "id": None}],
+        "topics": ["Self-Supervised Learning", "Vision Transformers"],
+    }
+    meta_2 = {
+        "id": "https://openalex.org/W_CMP2",
+        "external_id": "https://openalex.org/W_CMP2",
+        "title": "MAE Masked Autoencoders Study",
+        "abstract": "Masked autoencoding on ImageNet-1K achieves scalable Vision Transformers pre-training. " * 4,
+        "year": 2022,
+        "venue": "CVPR",
+        "source": "OpenAlex",
+        "authors": [{"name": "Kaiming He", "id": None}],
+        "topics": ["Vision Transformers", "Masked Image Modeling"],
+    }
+
+    # Fail Neo4j on first ingest of paper_1
+    def failing_neo4j():
+        raise pipeline.PipelineError("Simulated Neo4j transient outage")
+
+    monkeypatch.setattr(pipeline, "_neo4j_driver", failing_neo4j)
+    c_fail, _ = pipeline.claim_ingestion_status(USER_A, paper_1, provider_metadata=meta_1)
+    pipeline.ingest_paper(USER_A, paper_1, provider_metadata=meta_1, job_id=c_fail["job_id"])
+    st_partial = pipeline.get_ingestion_status(USER_A, paper_1)
+    assert st_partial is not None
+    assert st_partial["status"] == "failed"
+    assert st_partial["vector_ready"] is True and st_partial["graph_ready"] is False
+    v1_saved = st_partial["vector_generation_id"]
+    assert pipeline.get_graph_for_paper(USER_A, paper_1)["graph_consistent"] is False
+
+    # Restore Neo4j & retry -> 0 embed calls, vector_generation_seq stays 1, graph publishes cleanly!
+    monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: sim)
+    embed_calls.clear()
+    c_retry, _ = pipeline.claim_ingestion_status(USER_A, paper_1, provider_metadata=meta_1)
+    pipeline.ingest_paper(USER_A, paper_1, provider_metadata=meta_1, job_id=c_retry["job_id"])
+    assert embed_calls == []
+    st_ok1 = pipeline.get_ingestion_status(USER_A, paper_1)
+    assert st_ok1 is not None and st_ok1["vector_generation_id"] == v1_saved
+    assert st_ok1["source_vector_generation_id"] == v1_saved
+    assert pipeline.get_graph_for_paper(USER_A, paper_1)["graph_consistent"] is True
+
+    # Ingest paper_2 sharing "Vision Transformers" concept in Neo4j + RAG chunks in ChromaDB
+    c_p2, _ = pipeline.claim_ingestion_status(USER_A, paper_2, provider_metadata=meta_2)
+    pipeline.ingest_paper(USER_A, paper_2, provider_metadata=meta_2, job_id=c_p2["job_id"])
+
+    # Compare both papers using RAG + Knowledge Graph connections!
+    cmp = pipeline.compare_papers(USER_A, [paper_1, paper_2])
+    assert cmp["paper_ids"] == [paper_1, paper_2]
+    assert len(cmp["citations"]) >= 2
+    assert cmp["connections_graph"]["graph_consistent"] is True
+    assert any(conn["entity"] == "Vision Transformers" and set(conn["paper_ids"]) == {paper_1, paper_2} for conn in cmp["shared_connections"])
+    assert any(n.get("shared") and n["label"] == "Vision Transformers" for n in cmp["connections_graph"]["nodes"])
+
+    # Literature review uses RAG + shared graph connections cleanly
+    rev = pipeline.generate_literature_review(USER_A, [paper_1, paper_2], topic="Vision Transformers")
+    assert rev["topic"] == "Vision Transformers"
+    assert len(rev["sections"]) >= 2
+    assert any(c["entity"] == "Vision Transformers" for c in rev["shared_connections"])

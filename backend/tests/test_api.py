@@ -37,7 +37,11 @@ def signed_in_user():
     main.app.dependency_overrides.pop(main.get_current_user, None)
 
 
-def test_public_endpoints_remain_accessible_without_authentication(monkeypatch):
+def test_public_endpoints_remain_accessible_without_authentication(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CHROMA_API_KEY", raising=False)
+    monkeypatch.delenv("CHROMA_HOST", raising=False)
+
     root_res = client.get("/")
     assert root_res.status_code == 200
     assert root_res.json()["health"] == "/api/health"
@@ -46,6 +50,7 @@ def test_public_endpoints_remain_accessible_without_authentication(monkeypatch):
     assert health_res.status_code == 200
     assert health_res.json()["private_uploads"] is False
     assert "chromadb" in health_res.json()["services"]
+    assert health_res.json()["services"]["chromadb"]["available"] is True
     assert "neo4j" in health_res.json()["services"]
 
     monkeypatch.setattr(main, "search_openalex", lambda query, limit: [{"id": "fixture:synthetic"}])
@@ -130,6 +135,33 @@ def test_authenticated_access_reaches_all_private_handlers_and_placeholders(monk
     monkeypatch.setattr(main, "get_graph", lambda owner_id, limit: {"nodes": [], "edges": [], "indexed": True})
     monkeypatch.setattr(main, "query_research", lambda owner_id, question, paper_ids: {"answer": "ok", "answer_type": "insufficient_context", "citations": [], "graph_evidence": []})
 
+    monkeypatch.setattr(
+        main,
+        "run_compare_papers",
+        lambda owner_id, paper_ids, **_kwargs: {
+            "answer_type": "retrieval_only",
+            "paper_ids": paper_ids,
+            "papers": [],
+            "matrix": {},
+            "summary": {"recommendation": "ok", "key_conflicts": "", "connections_narrative": ""},
+            "shared_connections": [],
+            "connections_graph": {"nodes": [], "edges": [], "indexed": False, "graph_consistent": False},
+            "citations": [],
+            "graph_evidence": [],
+        },
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_literature_review",
+        lambda owner_id, paper_ids, **_kwargs: {
+            "answer_type": "retrieval_only",
+            "topic": "Synthesis",
+            "sections": [{"title": "Intro", "content": "Grounded review."}],
+            "citations": [],
+            "shared_connections": [],
+        },
+    )
+
     assert client.get("/api/paper?id=https://openalex.org/W2741809807").status_code == 200
     assert client.get("/api/paper-status?paper_id=arXiv:1706.03762").status_code == 200
     assert client.post("/api/papers/ingest", json={"paper_id": "10.48550/arXiv.1706.03762"}).status_code == 202
@@ -143,11 +175,13 @@ def test_authenticated_access_reaches_all_private_handlers_and_placeholders(monk
     assert client.get("/api/papers/https://openalex.org/W2741809807").status_code == 200
     assert client.post("/api/chat?query=Summarize%20attention").status_code == 200
 
-    lit_res = client.post("/api/literature-review", json={})
-    assert lit_res.status_code == 501
+    lit_res = client.post("/api/literature-review", json={"paper_ids": ["fixture:synthetic"], "topic": "Transformers"})
+    assert lit_res.status_code == 200
+    assert lit_res.json()["sections"][0]["title"] == "Intro"
 
-    compare_res = client.post("/api/compare", json={})
-    assert compare_res.status_code == 501
+    compare_res = client.post("/api/compare", json={"paper_ids": ["fixture:a", "fixture:b"]})
+    assert compare_res.status_code == 200
+    assert compare_res.json()["paper_ids"] == ["fixture:a", "fixture:b"]
 
 
 def test_identity_spoofing_in_query_body_and_headers_is_ignored(monkeypatch, signed_in_user):
@@ -1137,3 +1171,75 @@ def test_uuid_status_get_falls_back_to_legacy_aliases_read_only(monkeypatch, sig
             "SELECT owner_id, paper_id, data, updated_at FROM paper_statuses ORDER BY owner_id, paper_id"
         ).fetchall()
     assert after_rows == before_rows
+
+
+def test_workspace_authorization_and_rag_graph_compare_endpoints(monkeypatch, signed_in_user, tmp_path):
+    import uuid
+    from backend import paper_identity, pipeline
+
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    ws_uuid = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    foreign_ws_uuid = uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    p1_uuid = uuid.UUID("11111111-1111-4111-8111-111111111111")
+    p2_uuid = uuid.UUID("22222222-2222-4222-8222-222222222222")
+    foreign_paper_uuid = uuid.UUID("99999999-9999-4999-8999-999999999999")
+
+    ws_rec = paper_identity.WorkspaceRecord(
+        workspace_id=ws_uuid, owner_id=uuid.UUID(TEST_USER_ID), name="Vision RAG", description="Active"
+    )
+    monkeypatch.setattr(main, "list_owned_workspaces", lambda caller: [ws_rec])
+    monkeypatch.setattr(main, "create_owned_workspace", lambda caller, *, name, description="": ws_rec)
+    monkeypatch.setattr(
+        main,
+        "resolve_authorized_paper_uuids",
+        lambda caller, *, workspace_id=None, paper_ids=None: (
+            (_ for _ in ()).throw(paper_identity.WorkspaceNotFoundError("Workspace not found."))
+            if str(workspace_id) == str(foreign_ws_uuid)
+            else (str(p1_uuid), str(p2_uuid))
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "get_owned_paper",
+        lambda caller, pid: None if str(pid) == str(foreign_paper_uuid) else paper_identity.StoredPaperRecord(
+            paper_id=uuid.UUID(str(pid)), owner_id=uuid.UUID(TEST_USER_ID), title="Owned Paper"
+        ),
+    )
+
+    assert client.get("/api/workspaces").status_code == 200
+    assert client.post("/api/workspaces", json={"name": "Vision RAG"}).json()["id"] == str(ws_uuid)
+
+    # Foreign workspace and foreign paper UUIDs fail closed with 404
+    assert client.post("/api/rag/query", json={"question": "What connects these?", "workspace_id": str(foreign_ws_uuid)}).status_code == 404
+    assert client.get(f"/api/graph?workspace_id={foreign_ws_uuid}").status_code == 404
+    assert client.get(f"/api/papers/{foreign_paper_uuid}/chunks").status_code == 404
+    assert client.get(f"/api/graph/paper/{foreign_paper_uuid}").status_code == 404
+
+    # Compare validates >= 2 papers
+    assert client.post("/api/compare", json={"paper_ids": [str(p1_uuid)]}).status_code == 422
+
+    # Compare succeeds with workspace_id resolving authorized papers
+    monkeypatch.setattr(
+        main,
+        "run_compare_papers",
+        lambda owner_id, pids, focus_question=None: {
+            "answer_type": "retrieval_only",
+            "paper_ids": list(pids),
+            "papers": [],
+            "matrix": {},
+            "summary": {"recommendation": "ok", "key_conflicts": "", "connections_narrative": "Shared Method"},
+            "shared_connections": [{"entity": "GraphRAG", "entity_type": "Method", "paper_ids": list(pids)}],
+            "connections_graph": {"nodes": [], "edges": [], "indexed": False, "graph_consistent": True},
+            "citations": [],
+            "graph_evidence": [],
+        },
+    )
+    cmp_res = client.post("/api/compare", json={"workspace_id": str(ws_uuid)})
+    assert cmp_res.status_code == 200
+    assert cmp_res.json()["paper_ids"] == [str(p1_uuid), str(p2_uuid)]
+    assert cmp_res.json()["shared_connections"][0]["entity"] == "GraphRAG"
+
+    # Health check returns reconciler telemetry
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: (_ for _ in ()).throw(pipeline.PipelineError("offline")))
+    h = client.get("/api/health")
+    assert h.status_code == 200 and "reconciler" in h.json()

@@ -24,6 +24,7 @@ try:
         is_valid_uuid,
         normalize_identifier,
         normalize_uuid,
+        parse_external_identifier,
         serialize_identifier_records,
     )
 except ImportError:  # Supports backend-root execution: uvicorn main:app
@@ -35,6 +36,7 @@ except ImportError:  # Supports backend-root execution: uvicorn main:app
         is_valid_uuid,
         normalize_identifier,
         normalize_uuid,
+        parse_external_identifier,
         serialize_identifier_records,
     )
 
@@ -44,11 +46,7 @@ PaperIdentifier = NormalizedIdentifier
 
 ALLOWED_ACCESS_TYPES = {"open_access_pdf", "abstract_only", "metadata_only", "private_upload", "unknown"}
 _LOOKUP_BATCH_SIZE = 20
-_PAPERS_SELECT_COLUMNS = (
-    "id,owner_id,title,abstract,publication_year,venue,"
-    "source_provider,source_url,pdf_url,open_access,access_type,"
-    "metadata,created_at,updated_at"
-)
+_WORKSPACES_SELECT_COLUMNS = "id,owner_id,name,description,archived_at,created_at,updated_at"
 
 
 class PaperIdentityError(RuntimeError):
@@ -77,6 +75,10 @@ class AliasConflictError(PaperIdentityError):
 
 class IdentityServiceUnavailable(PaperIdentityError):
     """Supabase PostgREST RPC endpoint could not be reached or failed transiently."""
+
+
+class WorkspaceNotFoundError(PaperIdentityError):
+    """Requested workspace does not exist or is not owned by the caller."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +125,17 @@ class PaperLookupResult:
     paper_id: uuid.UUID
     identifiers: tuple[NormalizedIdentifier, ...]
     matched_identifiers: tuple[NormalizedIdentifier, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceRecord:
+    workspace_id: uuid.UUID
+    owner_id: uuid.UUID
+    name: str
+    description: str = ""
+    archived_at: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
 
 
 def _supabase_rpc_config() -> tuple[str, str]:
@@ -206,25 +219,51 @@ def _parse_json_dict(response: requests.Response) -> dict[str, Any]:
         return {}
 
 
-def _postgrest_get(
+_PAPERS_SELECT_COLUMNS = (
+    "id,owner_id,title,abstract,publication_year,venue,"
+    "source_provider,source_url,pdf_url,open_access,access_type,"
+    "metadata,created_at,updated_at"
+)
+
+
+def _postgrest_request(
+    method: str,
     *,
     project_url: str,
     publishable_key: str,
     access_token: str,
     resource: str,
-    params: dict[str, str],
+    params: dict[str, str] | None = None,
+    json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
+    prefer: str | None = None,
 ) -> list[dict[str, Any]]:
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+    if prefer:
+        headers["Prefer"] = prefer
     try:
-        response = requests.get(
-            f"{project_url}/rest/v1/{resource}",
-            params=params,
-            headers={
-                "apikey": publishable_key,
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-            },
-            timeout=(3, 10),
-        )
+        url = f"{project_url}/rest/v1/{resource}"
+        upper_method = method.upper()
+        if upper_method == "GET":
+            response = requests.get(url, params=params, headers=headers, timeout=(3, 10))
+        elif upper_method == "POST":
+            response = requests.post(url, params=params, json=json_body, headers=headers, timeout=(3, 10))
+        elif upper_method == "DELETE":
+            response = requests.delete(url, params=params, headers=headers, timeout=(3, 10))
+        else:
+            response = requests.request(
+                upper_method,
+                url,
+                params=params,
+                json=json_body,
+                headers=headers,
+                timeout=(3, 10),
+            )
     except requests.RequestException as exc:
         raise IdentityServiceUnavailable("Could not reach Supabase identity service.") from exc
 
@@ -234,18 +273,41 @@ def _postgrest_get(
         err_body = _parse_json_dict(response)
         if str(err_body.get("code") or "") == "PGRST116":
             return []
-        raise PaperIdentityError("Supabase read endpoint was not found.")
+        raise PaperIdentityError("Supabase endpoint was not found.")
     if response.status_code >= 400:
         raise _map_rpc_error(response.status_code, _parse_json_dict(response))
-
+    if response.status_code == 204:
+        return []
+    raw_text = getattr(response, "text", None)
+    if isinstance(raw_text, str) and not raw_text.strip():
+        return []
     try:
         payload = response.json()
     except ValueError as exc:
         raise PaperIdentityError("Supabase query returned malformed JSON.") from exc
-
+    if isinstance(payload, dict):
+        return [payload]
     if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
         raise PaperIdentityError("Supabase query returned an unexpected response structure.")
     return payload
+
+
+def _postgrest_get(
+    *,
+    project_url: str,
+    publishable_key: str,
+    access_token: str,
+    resource: str,
+    params: dict[str, str],
+) -> list[dict[str, Any]]:
+    return _postgrest_request(
+        "GET",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=access_token,
+        resource=resource,
+        params=params,
+    )
 
 
 def _build_paper_payload(paper: PaperMetadataInput | None) -> dict[str, Any]:
@@ -384,36 +446,12 @@ def resolve_or_create_paper(
     )
 
 
-def get_owned_paper(
-    caller: AuthenticatedCaller,
-    paper_id: uuid.UUID | str,
+def _parse_stored_paper_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    expected_paper_uuid: str | None = None,
 ) -> StoredPaperRecord | None:
-    """Fetch a single owner-scoped paper record from Supabase without creating or mutating rows."""
-    caller_uuid, token = _validate_caller(caller)
-    if isinstance(paper_id, bool) or not isinstance(paper_id, (uuid.UUID, str)):
-        raise IdentityValidationError("paper_id must be a valid canonical UUID.")
-    try:
-        target_uuid = normalize_uuid(str(paper_id))
-    except InvalidIdentifierError as exc:
-        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
-
-    project_url, publishable_key = _supabase_rpc_config()
-    rows = _postgrest_get(
-        project_url=project_url,
-        publishable_key=publishable_key,
-        access_token=token,
-        resource="papers",
-        params={
-            "select": _PAPERS_SELECT_COLUMNS,
-            "id": f"eq.{target_uuid}",
-            "owner_id": f"eq.{caller_uuid}",
-            "limit": "1",
-        },
-    )
-    if not rows:
-        return None
-
-    row = rows[0]
     try:
         row_paper_uuid = normalize_uuid(str(row.get("id") or ""))
         row_owner_uuid = normalize_uuid(str(row.get("owner_id") or ""))
@@ -423,7 +461,7 @@ def get_owned_paper(
     # Defense-in-depth owner guard alongside RLS: never disclose another owner's row.
     if row_owner_uuid != caller_uuid:
         return None
-    if row_paper_uuid != target_uuid:
+    if expected_paper_uuid is not None and row_paper_uuid != expected_paper_uuid:
         raise PaperIdentityError("Supabase papers query returned a mismatched paper ID.")
 
     title = row.get("title")
@@ -459,6 +497,65 @@ def get_owned_paper(
         created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
         updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
     )
+
+
+def get_owned_paper(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+) -> StoredPaperRecord | None:
+    """Fetch a single owner-scoped paper record from Supabase without creating or mutating rows."""
+    caller_uuid, token = _validate_caller(caller)
+    if isinstance(paper_id, bool) or not isinstance(paper_id, (uuid.UUID, str)):
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.")
+    try:
+        target_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="papers",
+        params={
+            "select": _PAPERS_SELECT_COLUMNS,
+            "id": f"eq.{target_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        return None
+    return _parse_stored_paper_row(rows[0], caller_uuid=caller_uuid, expected_paper_uuid=target_uuid)
+
+
+def list_owned_papers(
+    caller: AuthenticatedCaller,
+    *,
+    limit: int = 100,
+) -> list[StoredPaperRecord]:
+    """List owner-scoped papers from Supabase under caller RLS."""
+    caller_uuid, token = _validate_caller(caller)
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="papers",
+        params={
+            "select": _PAPERS_SELECT_COLUMNS,
+            "owner_id": f"eq.{caller_uuid}",
+            "order": "updated_at.desc",
+            "limit": str(max(1, min(500, int(limit)))),
+        },
+    )
+    records: list[StoredPaperRecord] = []
+    for row in rows:
+        parsed = _parse_stored_paper_row(row, caller_uuid=caller_uuid)
+        if parsed is not None:
+            records.append(parsed)
+    return records
 
 
 def lookup_paper_ids_by_identifiers(
@@ -830,3 +927,268 @@ def stored_paper_to_metadata_dict(
         "ids": preserved_ids,
         "identifiers": serialize_identifier_records(identifiers, default_provider=stored.source_provider),
     }
+
+
+def _parse_workspace_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    expected_workspace_uuid: str | None = None,
+) -> WorkspaceRecord | None:
+    try:
+        row_ws_uuid = normalize_uuid(str(row.get("id") or ""))
+        row_owner_uuid = normalize_uuid(str(row.get("owner_id") or ""))
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase workspaces query returned an invalid UUID.") from exc
+
+    if row_owner_uuid != caller_uuid:
+        return None
+    if expected_workspace_uuid is not None and row_ws_uuid != expected_workspace_uuid:
+        raise PaperIdentityError("Supabase workspaces query returned a mismatched workspace ID.")
+    name = row.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise PaperIdentityError("Supabase workspaces query returned a record without a valid name.")
+    return WorkspaceRecord(
+        workspace_id=uuid.UUID(row_ws_uuid),
+        owner_id=uuid.UUID(row_owner_uuid),
+        name=name.strip(),
+        description=str(row.get("description") or "") if isinstance(row.get("description"), str) else "",
+        archived_at=row.get("archived_at") if isinstance(row.get("archived_at"), str) else None,
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def get_owned_workspace(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> WorkspaceRecord | None:
+    """Fetch a single owner-scoped workspace from Supabase read-only under RLS."""
+    caller_uuid, token = _validate_caller(caller)
+    if isinstance(workspace_id, bool) or not isinstance(workspace_id, (uuid.UUID, str)):
+        raise IdentityValidationError("workspace_id must be a valid canonical UUID.")
+    try:
+        target_uuid = normalize_uuid(str(workspace_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("workspace_id must be a valid canonical UUID.") from exc
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspaces",
+        params={
+            "select": _WORKSPACES_SELECT_COLUMNS,
+            "id": f"eq.{target_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        return None
+    return _parse_workspace_row(rows[0], caller_uuid=caller_uuid, expected_workspace_uuid=target_uuid)
+
+
+def list_owned_workspaces(caller: AuthenticatedCaller) -> list[WorkspaceRecord]:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspaces",
+        params={
+            "select": _WORKSPACES_SELECT_COLUMNS,
+            "owner_id": f"eq.{caller_uuid}",
+            "archived_at": "is.null",
+            "order": "updated_at.desc",
+        },
+    )
+    results: list[WorkspaceRecord] = []
+    for row in rows:
+        parsed = _parse_workspace_row(row, caller_uuid=caller_uuid)
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def create_owned_workspace(
+    caller: AuthenticatedCaller,
+    *,
+    name: str,
+    description: str = "",
+) -> WorkspaceRecord:
+    caller_uuid, token = _validate_caller(caller)
+    cleaned_name = name.strip() if isinstance(name, str) else ""
+    if not cleaned_name or len(cleaned_name) > 120:
+        raise IdentityValidationError("Workspace name must be between 1 and 120 characters.")
+    cleaned_desc = description.strip() if isinstance(description, str) else ""
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspaces",
+        json_body={
+            "owner_id": caller_uuid,
+            "name": cleaned_name,
+            "description": cleaned_desc,
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to return created workspace.")
+    parsed = _parse_workspace_row(rows[0], caller_uuid=caller_uuid)
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized workspace record.")
+    return parsed
+
+
+def list_workspace_paper_uuids(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> tuple[str, ...]:
+    """Return ordered paper_uuids belonging to an owned workspace (read-only RLS)."""
+    caller_uuid, token = _validate_caller(caller)
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_papers",
+        params={
+            "select": "owner_id,workspace_id,paper_id,added_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "order": "added_at.desc",
+        },
+    )
+    paper_uuids: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        try:
+            row_owner = normalize_uuid(str(row.get("owner_id") or ""))
+            row_ws = normalize_uuid(str(row.get("workspace_id") or ""))
+            row_paper = normalize_uuid(str(row.get("paper_id") or ""))
+        except InvalidIdentifierError as exc:
+            raise PaperIdentityError("Supabase workspace_papers query returned an invalid UUID.") from exc
+        if row_owner != caller_uuid or row_ws != str(ws.workspace_id):
+            continue
+        if row_paper not in seen:
+            seen.add(row_paper)
+            paper_uuids.append(row_paper)
+    return tuple(paper_uuids)
+
+
+def add_paper_to_workspace(
+    caller: AuthenticatedCaller,
+    *,
+    workspace_id: uuid.UUID | str,
+    paper_id: uuid.UUID | str,
+) -> str:
+    caller_uuid, token = _validate_caller(caller)
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    stored = get_owned_paper(caller, paper_id)
+    if stored is None:
+        raise PaperIdentityError("Paper not found.")
+    project_url, publishable_key = _supabase_rpc_config()
+    _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_papers",
+        params={"on_conflict": "workspace_id,paper_id"},
+        json_body={
+            "owner_id": caller_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "paper_id": str(stored.paper_id),
+        },
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
+    return str(stored.paper_id)
+
+
+def remove_paper_from_workspace(
+    caller: AuthenticatedCaller,
+    *,
+    workspace_id: uuid.UUID | str,
+    paper_id: uuid.UUID | str,
+) -> None:
+    caller_uuid, token = _validate_caller(caller)
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+    project_url, publishable_key = _supabase_rpc_config()
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_papers",
+        params={
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "paper_id": f"eq.{paper_uuid}",
+        },
+        prefer="return=minimal",
+    )
+
+
+def resolve_authorized_paper_uuids(
+    caller: AuthenticatedCaller,
+    *,
+    workspace_id: uuid.UUID | str | None = None,
+    paper_ids: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve and verify owner-authorized canonical paper UUIDs across workspace & explicit selection."""
+    _validate_caller(caller)
+    ws_papers: list[str] | None = None
+    if workspace_id is not None and str(workspace_id).strip():
+        ws_papers = list(list_workspace_paper_uuids(caller, workspace_id))
+        if not ws_papers:
+            return ()
+
+    explicit_list = [
+        pid.strip()
+        for pid in (paper_ids or ())
+        if isinstance(pid, str) and pid.strip()
+    ]
+    if not explicit_list:
+        return tuple(ws_papers) if ws_papers is not None else ()
+
+    resolved_explicit: list[str] = []
+    for raw_pid in explicit_list:
+        try:
+            parsed = parse_external_identifier(raw_pid)
+        except InvalidIdentifierError:
+            parsed = None
+        if parsed is not None and parsed.kind == "internal_uuid" and parsed.uuid_value is not None:
+            owned = get_owned_paper(caller, parsed.uuid_value)
+            if owned is not None:
+                resolved_explicit.append(str(owned.paper_id))
+        elif parsed is not None and parsed.identifier is not None:
+            lookup = lookup_paper_ids_by_identifiers(caller, [parsed.identifier])
+            if lookup is not None:
+                resolved_explicit.append(str(lookup.paper_id))
+        else:
+            # Preserve unrecognized legacy keys only when no workspace restriction applies
+            if ws_papers is None:
+                resolved_explicit.append(raw_pid)
+
+    deduped = list(dict.fromkeys(resolved_explicit))
+    if ws_papers is not None:
+        ws_set = set(ws_papers)
+        return tuple(pid for pid in deduped if pid in ws_set)
+    return tuple(deduped)

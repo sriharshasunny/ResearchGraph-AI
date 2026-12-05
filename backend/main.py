@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 import os
 from typing import Any, NoReturn, Sequence
@@ -51,10 +52,19 @@ try:
         IdentityValidationError,
         PaperIdentityError,
         StoredPaperRecord,
+        WorkspaceNotFoundError,
+        add_paper_to_workspace,
+        create_owned_workspace,
         get_identifiers_for_paper,
         get_owned_paper,
+        get_owned_workspace,
+        list_owned_papers,
+        list_owned_workspaces,
+        list_workspace_paper_uuids,
         lookup_paper_ids_by_identifiers,
         map_provider_metadata_to_input,
+        remove_paper_from_workspace,
+        resolve_authorized_paper_uuids,
         resolve_or_create_paper,
         stored_paper_to_metadata_dict,
     )
@@ -67,10 +77,19 @@ except ImportError:  # Supports Render's backend-root execution: uvicorn main:ap
         IdentityValidationError,
         PaperIdentityError,
         StoredPaperRecord,
+        WorkspaceNotFoundError,
+        add_paper_to_workspace,
+        create_owned_workspace,
         get_identifiers_for_paper,
         get_owned_paper,
+        get_owned_workspace,
+        list_owned_papers,
+        list_owned_workspaces,
+        list_workspace_paper_uuids,
         lookup_paper_ids_by_identifiers,
         map_provider_metadata_to_input,
+        remove_paper_from_workspace,
+        resolve_authorized_paper_uuids,
         resolve_or_create_paper,
         stored_paper_to_metadata_dict,
     )
@@ -80,7 +99,9 @@ try:
         PaperNotFound,
         PipelineError,
         claim_ingestion_status,
+        compare_papers as run_compare_papers,
         extract_paper_identifiers,
+        generate_literature_review,
         get_graph_for_paper,
         get_graph,
         get_graph_search,
@@ -94,12 +115,15 @@ try:
         release_failed_claim,
         search_openalex,
     )
+    from .reconciler import ReconciliationRunner
 except ImportError:  # Supports Render's backend-root command: uvicorn main:app
     from pipeline import (
         PaperNotFound,
         PipelineError,
         claim_ingestion_status,
+        compare_papers as run_compare_papers,
         extract_paper_identifiers,
+        generate_literature_review,
         get_graph_for_paper,
         get_graph,
         get_graph_search,
@@ -113,10 +137,26 @@ except ImportError:  # Supports Render's backend-root command: uvicorn main:app
         release_failed_claim,
         search_openalex,
     )
+    from reconciler import ReconciliationRunner
 
 logger = logging.getLogger("researchgraph.api")
+_RECONCILER_RUNNER: ReconciliationRunner | None = None
 
-app = FastAPI(title="ResearchGraph AI Backend", version="2.1.0")
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    global _RECONCILER_RUNNER
+    runner = ReconciliationRunner()
+    _RECONCILER_RUNNER = runner
+    await runner.start()
+    try:
+        yield
+    finally:
+        await runner.stop()
+        _RECONCILER_RUNNER = None
+
+
+app = FastAPI(title="ResearchGraph AI Backend", version="2.2.0", lifespan=_app_lifespan)
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -164,6 +204,8 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 def _raise_identity_http_error(exc: Exception) -> NoReturn:
     if isinstance(exc, AliasConflictError):
         raise exc from exc
+    if isinstance(exc, WorkspaceNotFoundError):
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
     if isinstance(exc, IdentityAuthenticationError):
         raise HTTPException(
             status_code=401,
@@ -320,6 +362,7 @@ class IngestRequest(BaseModel):
 class RagRequest(BaseModel):
     question: str = Field(min_length=3, max_length=4000)
     paper_ids: list[str] = Field(default_factory=list, max_length=50)
+    workspace_id: str | None = Field(default=None, max_length=100)
 
     @field_validator("question")
     @classmethod
@@ -339,6 +382,114 @@ class RagRequest(BaseModel):
                 raise ValueError("Each paper_id must be between 1 and 500 non-whitespace characters.")
             cleaned.append(stripped)
         return cleaned
+
+
+class CompareRequest(BaseModel):
+    paper_ids: list[str] = Field(default_factory=list, max_length=10)
+    workspace_id: str | None = Field(default=None, max_length=100)
+    focus_question: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("paper_ids")
+    @classmethod
+    def validate_compare_paper_ids(cls, values: list[str]) -> list[str]:
+        return RagRequest.validate_paper_ids(values)
+
+
+class LiteratureReviewRequest(BaseModel):
+    paper_ids: list[str] = Field(default_factory=list, max_length=50)
+    workspace_id: str | None = Field(default=None, max_length=100)
+    topic: str = Field(default="", max_length=500)
+    scope: str = Field(default="comparative", max_length=50)
+    structure: str = Field(default="thematic", max_length=50)
+    citation_style: str = Field(default="apa", max_length=50)
+
+    @field_validator("paper_ids")
+    @classmethod
+    def validate_review_paper_ids(cls, values: list[str]) -> list[str]:
+        return RagRequest.validate_paper_ids(values)
+
+
+class WorkspaceCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
+
+
+class WorkspacePaperRequest(BaseModel):
+    paper_id: str = Field(min_length=1, max_length=500)
+
+
+def _resolve_single_paper_for_caller(caller: AuthenticatedCaller, raw_paper_id: str) -> str:
+    try:
+        parsed = parse_external_identifier(raw_paper_id)
+    except InvalidIdentifierError:
+        parsed = None
+    if parsed is not None and parsed.kind == "internal_uuid" and parsed.uuid_value is not None:
+        try:
+            stored = get_owned_paper(caller, parsed.uuid_value)
+        except PaperIdentityError as exc:
+            _raise_identity_http_error(exc)
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Paper not found.")
+        return str(stored.paper_id)
+    if parsed is not None and parsed.identifier is not None:
+        try:
+            lookup = lookup_paper_ids_by_identifiers(caller, [parsed.identifier])
+            if lookup is not None:
+                return str(lookup.paper_id)
+            return raw_paper_id
+        except IdentityConfigurationError:
+            return raw_paper_id
+        except PaperIdentityError as exc:
+            _raise_identity_http_error(exc)
+    return raw_paper_id
+
+
+def _resolve_scope_paper_ids_for_caller(
+    caller: AuthenticatedCaller,
+    *,
+    workspace_id: str | None = None,
+    paper_ids: Sequence[str] | None = None,
+) -> list[str]:
+    if workspace_id is not None and workspace_id.strip():
+        try:
+            return list(
+                resolve_authorized_paper_uuids(
+                    caller,
+                    workspace_id=workspace_id.strip(),
+                    paper_ids=paper_ids,
+                )
+            )
+        except PaperIdentityError as exc:
+            _raise_identity_http_error(exc)
+
+    explicit = [pid.strip() for pid in (paper_ids or ()) if isinstance(pid, str) and pid.strip()]
+    if not explicit:
+        return []
+    resolved: list[str] = []
+    for raw_pid in explicit:
+        try:
+            parsed = parse_external_identifier(raw_pid)
+        except InvalidIdentifierError:
+            parsed = None
+        if parsed is not None and parsed.kind == "internal_uuid" and parsed.uuid_value is not None:
+            try:
+                stored = get_owned_paper(caller, parsed.uuid_value)
+            except PaperIdentityError as exc:
+                _raise_identity_http_error(exc)
+            if stored is None:
+                continue
+            resolved.append(str(stored.paper_id))
+        elif parsed is not None and parsed.identifier is not None:
+            try:
+                lookup = lookup_paper_ids_by_identifiers(caller, [parsed.identifier])
+                resolved.append(str(lookup.paper_id) if lookup is not None else raw_pid)
+            except IdentityConfigurationError:
+                resolved.append(raw_pid)
+            except PaperIdentityError as exc:
+                _raise_identity_http_error(exc)
+        else:
+            resolved.append(raw_pid)
+    return list(dict.fromkeys(resolved))
 
 
 @app.get("/")
@@ -630,15 +781,127 @@ def paper_status(
     return _lookup_paper_status_response(caller, cleaned_paper_id)
 
 
+@app.get("/api/papers")
+def owned_papers_list(
+    limit: int = Query(100, ge=1, le=500),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    try:
+        stored_list = list_owned_papers(caller, limit=limit)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    items: list[dict[str, Any]] = []
+    for stored in stored_list:
+        uid = str(stored.paper_id)
+        status_row = get_ingestion_status(caller.user_id, uid)
+        items.append({
+            "id": uid,
+            "external_id": (stored.metadata or {}).get("external_id") if isinstance(stored.metadata, dict) else None,
+            "title": stored.title,
+            "authors": (stored.metadata or {}).get("authors", []) if isinstance(stored.metadata, dict) else [],
+            "year": stored.publication_year,
+            "venue": stored.venue,
+            "abstract": stored.abstract or "",
+            "doi": (stored.metadata or {}).get("doi") if isinstance(stored.metadata, dict) else None,
+            "source_url": stored.source_url,
+            "pdf_url": stored.pdf_url,
+            "open_access": stored.open_access,
+            "access_type": stored.access_type,
+            "ingestion_status": status_row.get("status") if isinstance(status_row, dict) else "discovered",
+            "vector_ready": bool(status_row.get("vector_ready")) if isinstance(status_row, dict) else False,
+            "graph_ready": bool(status_row.get("graph_ready")) if isinstance(status_row, dict) else False,
+        })
+    return {"papers": items}
+
+
+@app.get("/api/workspaces")
+def workspaces_list(caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    try:
+        items = list_owned_workspaces(caller)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {
+        "workspaces": [
+            {
+                "id": str(ws.workspace_id),
+                "name": ws.name,
+                "description": ws.description,
+                "created_at": ws.created_at,
+                "updated_at": ws.updated_at,
+            }
+            for ws in items
+        ]
+    }
+
+
+@app.post("/api/workspaces", status_code=201)
+def workspaces_create(
+    request: WorkspaceCreateRequest,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    try:
+        ws = create_owned_workspace(caller, name=request.name, description=request.description)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {
+        "id": str(ws.workspace_id),
+        "name": ws.name,
+        "description": ws.description,
+        "created_at": ws.created_at,
+        "updated_at": ws.updated_at,
+    }
+
+
+@app.get("/api/workspaces/{workspace_id}/papers")
+def workspace_papers_list(
+    workspace_id: str = Path(..., min_length=1, max_length=100),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    try:
+        paper_uuids = list_workspace_paper_uuids(caller, workspace_id)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {"workspace_id": workspace_id, "paper_ids": list(paper_uuids)}
+
+
+@app.post("/api/workspaces/{workspace_id}/papers", status_code=201)
+def workspace_papers_add(
+    request: WorkspacePaperRequest,
+    workspace_id: str = Path(..., min_length=1, max_length=100),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    resolved_paper_id = _resolve_single_paper_for_caller(caller, _clean_text(request.paper_id, "paper_id"))
+    try:
+        added_uuid = add_paper_to_workspace(caller, workspace_id=workspace_id, paper_id=resolved_paper_id)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {"workspace_id": workspace_id, "paper_id": added_uuid}
+
+
+@app.delete("/api/workspaces/{workspace_id}/papers/{paper_id}")
+def workspace_papers_remove(
+    workspace_id: str = Path(..., min_length=1, max_length=100),
+    paper_id: str = Path(..., min_length=1, max_length=500),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    resolved_paper_id = _resolve_single_paper_for_caller(caller, _clean_text(paper_id, "paper_id"))
+    try:
+        remove_paper_from_workspace(caller, workspace_id=workspace_id, paper_id=resolved_paper_id)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {"workspace_id": workspace_id, "paper_id": resolved_paper_id, "removed": True}
+
+
 @app.get("/api/papers/{paper_id:path}/chunks")
 def paper_chunks(
     paper_id: str = Path(..., min_length=1, max_length=500),
     limit: int = Query(100, ge=1, le=500),
-    user_id: str = Depends(get_current_user),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     cleaned_paper_id = _clean_text(paper_id, "paper_id", min_len=1, max_len=500)
+    resolved_id = _resolve_single_paper_for_caller(caller, cleaned_paper_id)
     try:
-        return {"paper_id": cleaned_paper_id, "chunks": get_paper_chunks(user_id, cleaned_paper_id, limit)}
+        return {"paper_id": resolved_id, "chunks": get_paper_chunks(caller.user_id, resolved_id, limit)}
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -646,11 +909,12 @@ def paper_chunks(
 @app.get("/api/graph/paper/{paper_id:path}")
 def graph_for_paper(
     paper_id: str = Path(..., min_length=1, max_length=500),
-    user_id: str = Depends(get_current_user),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     cleaned_paper_id = _clean_text(paper_id, "paper_id", min_len=1, max_len=500)
+    resolved_id = _resolve_single_paper_for_caller(caller, cleaned_paper_id)
     try:
-        return get_graph_for_paper(user_id, cleaned_paper_id)
+        return get_graph_for_paper(caller.user_id, resolved_id)
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -659,11 +923,22 @@ def graph_for_paper(
 def graph_search(
     q: str = Query(..., min_length=1, max_length=200),
     limit: int = Query(20, ge=1, le=100),
-    user_id: str = Depends(get_current_user),
+    workspace_id: str | None = Query(default=None, max_length=100),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     cleaned_query = _clean_text(q, "q", min_len=1, max_len=200)
+    paper_scope: list[str] | None = None
+    if workspace_id is not None and workspace_id.strip():
+        paper_scope = _resolve_scope_paper_ids_for_caller(caller, workspace_id=workspace_id.strip())
+        if not paper_scope:
+            return {"results": []}
     try:
-        return {"results": get_graph_search(user_id, cleaned_query, limit)}
+        results = (
+            get_graph_search(caller.user_id, cleaned_query, limit, paper_ids=paper_scope)
+            if paper_scope is not None
+            else get_graph_search(caller.user_id, cleaned_query, limit)
+        )
+        return {"results": results}
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -671,10 +946,18 @@ def graph_search(
 @app.get("/api/graph")
 def graph_all(
     limit: int = Query(500, ge=1, le=2000),
-    user_id: str = Depends(get_current_user),
+    workspace_id: str | None = Query(default=None, max_length=100),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
+    paper_scope: list[str] | None = None
+    if workspace_id is not None and workspace_id.strip():
+        paper_scope = _resolve_scope_paper_ids_for_caller(caller, workspace_id=workspace_id.strip())
+        if not paper_scope:
+            return {"nodes": [], "edges": [], "indexed": False, "graph_consistent": False}
     try:
-        return get_graph(user_id, limit)
+        if paper_scope is not None:
+            return get_graph(caller.user_id, limit, paper_ids=paper_scope)
+        return get_graph(caller.user_id, limit)
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -682,19 +965,25 @@ def graph_all(
 @app.get("/api/graph/paper")
 def graph_for_paper_by_id(
     paper_id: str = Query(..., min_length=1, max_length=500),
-    user_id: str = Depends(get_current_user),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     cleaned_paper_id = _clean_text(paper_id, "paper_id", min_len=1, max_len=500)
+    resolved_id = _resolve_single_paper_for_caller(caller, cleaned_paper_id)
     try:
-        return get_graph_for_paper(user_id, cleaned_paper_id)
+        return get_graph_for_paper(caller.user_id, resolved_id)
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/rag/query")
-def rag(request: RagRequest, user_id: str = Depends(get_current_user)):
+def rag(request: RagRequest, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    authorized_ids = _resolve_scope_paper_ids_for_caller(
+        caller,
+        workspace_id=request.workspace_id,
+        paper_ids=request.paper_ids,
+    )
     try:
-        return query_research(user_id, request.question, request.paper_ids)
+        return query_research(caller.user_id, request.question, authorized_ids)
     except PaperNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PipelineError as exc:
@@ -716,12 +1005,18 @@ def paper_details(
 def legacy_chat(
     query: str = Query(..., min_length=3, max_length=4000),
     paper_ids: list[str] = Query(default=[], max_length=50),
-    user_id: str = Depends(get_current_user),
+    workspace_id: str | None = Query(default=None, max_length=100),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     cleaned_query = _clean_text(query, "query", min_len=3, max_len=4000)
     cleaned_paper_ids = _clean_paper_id_list(paper_ids)
+    authorized_ids = _resolve_scope_paper_ids_for_caller(
+        caller,
+        workspace_id=workspace_id,
+        paper_ids=cleaned_paper_ids,
+    )
     try:
-        return query_research(user_id, cleaned_query, cleaned_paper_ids)
+        return query_research(caller.user_id, cleaned_query, authorized_ids)
     except PaperNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PipelineError as exc:
@@ -729,10 +1024,53 @@ def legacy_chat(
 
 
 @app.post("/api/literature-review")
-def literature_review(_user_id: str = Depends(get_current_user)):
-    raise HTTPException(status_code=501, detail="Literature review generation is not yet connected to indexed evidence.")
+def literature_review(
+    request: LiteratureReviewRequest,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    authorized_ids = _resolve_scope_paper_ids_for_caller(
+        caller,
+        workspace_id=request.workspace_id,
+        paper_ids=request.paper_ids,
+    )
+    if not authorized_ids:
+        raise HTTPException(
+            status_code=422,
+            detail="Select at least one authorized paper or workspace to generate a literature review.",
+        )
+    try:
+        return generate_literature_review(
+            caller.user_id,
+            authorized_ids,
+            topic=request.topic,
+            scope=request.scope,
+            structure=request.structure,
+            citation_style=request.citation_style,
+        )
+    except PipelineError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/compare")
-def compare_papers(_user_id: str = Depends(get_current_user)):
-    raise HTTPException(status_code=501, detail="Paper comparison generation is not yet connected to indexed evidence.")
+def compare_papers(
+    request: CompareRequest,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    authorized_ids = _resolve_scope_paper_ids_for_caller(
+        caller,
+        workspace_id=request.workspace_id,
+        paper_ids=request.paper_ids,
+    )
+    if len(authorized_ids) < 2 or len(authorized_ids) > 10:
+        raise HTTPException(
+            status_code=422,
+            detail="Select between 2 and 10 authorized papers to compare using RAG and Knowledge Graph.",
+        )
+    try:
+        return run_compare_papers(
+            caller.user_id,
+            authorized_ids,
+            focus_question=request.focus_question,
+        )
+    except PipelineError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc

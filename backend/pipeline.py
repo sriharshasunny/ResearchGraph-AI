@@ -7,6 +7,8 @@ import hashlib
 import inspect
 import ipaddress
 import json
+import math
+import numbers
 import os
 import re
 import socket
@@ -29,6 +31,7 @@ try:
         extract_identifiers_from_arxiv,
         extract_identifiers_from_openalex,
         extract_metadata_identifiers,
+        is_valid_uuid,
         parse_external_identifier,
         serialize_identifier_records,
     )
@@ -39,6 +42,7 @@ except ImportError:  # Supports backend-root execution: uvicorn main:app
         extract_identifiers_from_arxiv,
         extract_identifiers_from_openalex,
         extract_metadata_identifiers,
+        is_valid_uuid,
         parse_external_identifier,
         serialize_identifier_records,
     )
@@ -49,6 +53,17 @@ USER_AGENT = "ResearchGraphAI/1.0 (academic paper indexing; contact: configure O
 MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(40 * 1024 * 1024)))
 CHUNK_SIZE = int(os.getenv("RAG_CHUNK_CHARS", "1800"))
 CHUNK_OVERLAP = int(os.getenv("RAG_CHUNK_OVERLAP_CHARS", "240"))
+CHUNKER_VERSION = os.getenv("RAG_CHUNKER_VERSION", "v1")
+CHROMA_SCHEMA_VERSION = os.getenv("CHROMA_SCHEMA_VERSION", "8c3.v1")
+GRAPH_SCHEMA_VERSION = os.getenv("GRAPH_SCHEMA_VERSION", "8c3.v1")
+GRAPH_EXTRACTION_VERSION = os.getenv("GRAPH_EXTRACTION_VERSION", "v1")
+LATE_WRITE_RECLAIM_GRACE_SECONDS = 120.0
+_DEFAULT_EMBEDDING_DIMENSIONS = {
+    "text-embedding-3-small": 1536,
+    "text-embedding-3-large": 3072,
+    "text-embedding-ada-002": 1536,
+}
+_PLACEHOLDER_EXTERNAL_IDS = {"none", "null", "n/a", "na", "unknown", "placeholder"}
 ALLOWED_RELATIONS = {
     "AUTHORED_BY", "USES_METHOD", "USES_MODEL", "USES_DATASET", "USES_ALGORITHM",
     "ADDRESSES_TASK", "RELATED_TO", "CITES", "HAS_TOPIC",
@@ -110,6 +125,56 @@ def _configured_legacy_grace_seconds(override: float | None = None) -> float:
         return max(0.0, float(os.getenv("LEGACY_ACTIVE_GRACE_SECONDS", str(LEGACY_ACTIVE_GRACE_SECONDS))))
     except ValueError:
         return LEGACY_ACTIVE_GRACE_SECONDS
+
+
+def _configured_reclaim_grace_seconds(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    try:
+        return max(0.0, float(os.getenv("LATE_WRITE_RECLAIM_GRACE_SECONDS", str(LATE_WRITE_RECLAIM_GRACE_SECONDS))))
+    except ValueError:
+        return LATE_WRITE_RECLAIM_GRACE_SECONDS
+
+
+def _configured_embedding_dimension(
+    model: str | None = None,
+    override: int | None = None,
+) -> int:
+    if override is not None:
+        if isinstance(override, bool) or not isinstance(override, int) or override <= 0:
+            raise PipelineError("Embedding dimension must be a positive integer.")
+        return override
+    raw_env = os.getenv("EMBEDDING_DIMENSION", "").strip()
+    if raw_env:
+        try:
+            parsed = int(raw_env)
+        except ValueError as exc:
+            raise PipelineError("EMBEDDING_DIMENSION must be a positive integer.") from exc
+        if parsed <= 0:
+            raise PipelineError("EMBEDDING_DIMENSION must be a positive integer.")
+        return parsed
+    active_model = (model or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    return _DEFAULT_EMBEDDING_DIMENSIONS.get(active_model, 1536)
+
+
+def _configured_chunker_version(override: str | None = None) -> str:
+    val = (override or os.getenv("RAG_CHUNKER_VERSION", CHUNKER_VERSION) or "v1").strip()
+    return val or "v1"
+
+
+def _configured_chroma_schema_version(override: str | None = None) -> str:
+    val = (override or os.getenv("CHROMA_SCHEMA_VERSION", CHROMA_SCHEMA_VERSION) or "8c3.v1").strip()
+    return val or "8c3.v1"
+
+
+def _configured_graph_schema_version(override: str | None = None) -> str:
+    val = (override or os.getenv("GRAPH_SCHEMA_VERSION", GRAPH_SCHEMA_VERSION) or "8c3.v1").strip()
+    return val or "8c3.v1"
+
+
+def _configured_graph_extraction_version(override: str | None = None) -> str:
+    val = (override or os.getenv("GRAPH_EXTRACTION_VERSION", GRAPH_EXTRACTION_VERSION) or "v1").strip()
+    return val or "v1"
 
 
 def _utc_now() -> datetime:
@@ -257,6 +322,7 @@ def _save_status_for_job(
         raise LeaseLostError("A valid expected_job_id is required for guarded status updates.")
 
     ttl = _configured_lease_seconds(lease_seconds)
+    grace = _configured_legacy_grace_seconds()
     with _status_write_tx() as conn:
         row = conn.execute(
             "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
@@ -269,14 +335,24 @@ def _save_status_for_job(
             raise LeaseLostError("Ingestion lease was replaced by a newer job.")
         now_utc = _utc_now()
         lease_exp = _parse_utc(current.get("lease_expires_at"))
-        # Never allow a worker to revive its own expired lease.
+        # An expired lease is permanently terminal for expected_job_id, even prior to takeover.
         if lease_exp is None or lease_exp <= now_utc:
             raise LeaseLostError("Ingestion lease expired before update.")
+        # Worker must still hold an active claim according to _is_row_active and active states.
+        if current.get("status") not in _ACTIVE_INGESTION_STATUSES or not _is_row_active(current, now_utc, grace):
+            raise LeaseLostError("Ingestion lease is no longer active.")
 
         current.update(updates)
         now_str = _format_utc(now_utc)
         current["heartbeat_at"] = now_str
-        current["lease_expires_at"] = _format_utc(now_utc + timedelta(seconds=ttl))
+        next_status = str(current.get("status") or "")
+        if next_status in _ACTIVE_INGESTION_STATUSES:
+            current["lease_expires_at"] = _format_utc(now_utc + timedelta(seconds=ttl))
+        else:
+            current["lease_expires_at"] = None
+            if next_status == "failed":
+                current["active_pending_vector_generation_id"] = None
+                current["active_pending_graph_generation_id"] = None
         current["updated_at"] = now_str
         conn.execute(
             "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
@@ -334,6 +410,8 @@ def release_failed_claim(
             "error": error_message,
             "retryable": True,
             "lease_expires_at": None,
+            "active_pending_vector_generation_id": None,
+            "active_pending_graph_generation_id": None,
             "updated_at": now_str,
         })
         conn.execute(
@@ -454,6 +532,113 @@ def _rank_status_candidate(
     return (epoch, 1, 1 if status == "failed" else 0, 0, 0, is_primary, upd_ts, row_key)
 
 
+def _parse_generation_seq(generation_id: Any) -> int | None:
+    if not isinstance(generation_id, str):
+        return None
+    parts = generation_id.strip().split("_")
+    if len(parts) < 3 or parts[0] not in {"vgen", "ggen"}:
+        return None
+    try:
+        seq = int(parts[1])
+    except ValueError:
+        return None
+    return seq if seq >= 1 else None
+
+
+def _coerce_seq_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
+_GENERATION_DOMAIN_CONFIG: dict[str, dict[str, str]] = {
+    "vector": {
+        "prefix": "vgen",
+        "seq_field": "vector_generation_seq",
+        "pub_id_field": "vector_generation_id",
+        "active_pending_field": "active_pending_vector_generation_id",
+        "pending_list_field": "pending_vector_generations",
+        "reclaimable_list_field": "reclaimable_vector_generations",
+    },
+    "graph": {
+        "prefix": "ggen",
+        "seq_field": "graph_generation_seq",
+        "pub_id_field": "graph_generation_id",
+        "active_pending_field": "active_pending_graph_generation_id",
+        "pending_list_field": "pending_graph_generations",
+        "reclaimable_list_field": "reclaimable_graph_generations",
+    },
+}
+
+
+def _extract_generation_snapshot_seq(row_data: dict[str, Any] | None, domain: str) -> int:
+    if not isinstance(row_data, dict):
+        return 0
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    max_seq = _coerce_seq_int(row_data.get(cfg["seq_field"]))
+    pub_seq = _parse_generation_seq(row_data.get(cfg["pub_id_field"]))
+    if pub_seq:
+        max_seq = max(max_seq, pub_seq)
+    for key in (cfg["pending_list_field"], cfg["reclaimable_list_field"]):
+        entries = row_data.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            max_seq = max(max_seq, _coerce_seq_int(entry.get("seq")))
+            parsed_seq = _parse_generation_seq(entry.get("generation_id"))
+            if parsed_seq:
+                max_seq = max(max_seq, parsed_seq)
+    return max_seq
+
+
+def _extract_vector_snapshot_seq(row_data: dict[str, Any] | None) -> int:
+    return _extract_generation_snapshot_seq(row_data, "vector")
+
+
+def _extract_graph_snapshot_seq(row_data: dict[str, Any] | None) -> int:
+    return _extract_generation_snapshot_seq(row_data, "graph")
+
+
+def _merge_generation_entries(
+    candidates: Sequence[tuple[str, dict[str, Any]]],
+    field_name: str,
+    *,
+    is_reclaimable: bool,
+) -> list[dict[str, Any]]:
+    by_gid: dict[str, dict[str, Any]] = {}
+    for _, data in candidates:
+        raw_list = data.get(field_name)
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            gid = item.get("generation_id")
+            if not isinstance(gid, str) or not gid.strip():
+                continue
+            gid = gid.strip()
+            seq = _coerce_seq_int(item.get("seq")) or (_parse_generation_seq(gid) or 0)
+            existing = by_gid.get(gid)
+            if existing is None:
+                merged = dict(item)
+                merged["generation_id"] = gid
+                if seq > 0:
+                    merged["seq"] = seq
+                by_gid[gid] = merged
+            else:
+                if seq > _coerce_seq_int(existing.get("seq")):
+                    existing["seq"] = seq
+                if is_reclaimable:
+                    existing_passes = _coerce_seq_int(existing.get("verified_empty_passes"))
+                    incoming_passes = _coerce_seq_int(item.get("verified_empty_passes"))
+                    existing["verified_empty_passes"] = max(existing_passes, incoming_passes)
+                    if not existing.get("retired_at") and item.get("retired_at"):
+                        existing["retired_at"] = item["retired_at"]
+    return sorted(by_gid.values(), key=lambda entry: (_coerce_seq_int(entry.get("seq")), str(entry.get("generation_id") or "")))
+
+
 def _consolidate_owner_status_candidates(
     candidates: list[tuple[str, dict[str, Any]]],
     *,
@@ -477,6 +662,73 @@ def _consolidate_owner_status_candidates(
     consolidated = dict(winning_raw)
     consolidated["vector_ready"] = any(bool(data.get("vector_ready")) for _, data in candidates)
     consolidated["graph_ready"] = any(bool(data.get("graph_ready")) for _, data in candidates)
+
+    # Preserve monotonic vector and graph counters, published pointers, and generation logs.
+    consolidated["vector_generation_seq"] = max(
+        (_extract_vector_snapshot_seq(data) for _, data in candidates),
+        default=0,
+    )
+    consolidated["pending_vector_generations"] = _merge_generation_entries(
+        candidates, "pending_vector_generations", is_reclaimable=False
+    )
+    consolidated["reclaimable_vector_generations"] = _merge_generation_entries(
+        candidates, "reclaimable_vector_generations", is_reclaimable=True
+    )
+    consolidated["graph_generation_seq"] = max(
+        (_extract_graph_snapshot_seq(data) for _, data in candidates),
+        default=0,
+    )
+    consolidated["pending_graph_generations"] = _merge_generation_entries(
+        candidates, "pending_graph_generations", is_reclaimable=False
+    )
+    consolidated["reclaimable_graph_generations"] = _merge_generation_entries(
+        candidates, "reclaimable_graph_generations", is_reclaimable=True
+    )
+
+    published_source = None
+    if consolidated.get("vector_generation_id"):
+        published_source = consolidated
+    else:
+        published_candidates = [
+            data for _, data in candidates
+            if isinstance(data.get("vector_generation_id"), str) and data.get("vector_generation_id", "").strip()
+        ]
+        if published_candidates:
+            published_source = max(published_candidates, key=_extract_vector_snapshot_seq)
+    if published_source is not None:
+        for pointer_key in (
+            "vector_generation_id",
+            "vector_text_fingerprint",
+            "vector_metadata_fingerprint",
+            "vector_content_fingerprint",
+            "embedding_model",
+            "embedding_dimension",
+            "chunker_version",
+        ):
+            if pointer_key in published_source:
+                consolidated[pointer_key] = published_source[pointer_key]
+
+    graph_pub_source = None
+    if consolidated.get("graph_generation_id"):
+        graph_pub_source = consolidated
+    else:
+        graph_pub_candidates = [
+            data for _, data in candidates
+            if isinstance(data.get("graph_generation_id"), str) and data.get("graph_generation_id", "").strip()
+        ]
+        if graph_pub_candidates:
+            graph_pub_source = max(graph_pub_candidates, key=_extract_graph_snapshot_seq)
+    if graph_pub_source is not None:
+        for pointer_key in (
+            "graph_generation_id",
+            "source_vector_generation_id",
+            "graph_content_fingerprint",
+            "graph_extraction_version",
+            "graph_schema_version",
+        ):
+            if pointer_key in graph_pub_source:
+                consolidated[pointer_key] = graph_pub_source[pointer_key]
+
     attempts = [
         int(data["attempt"])
         for _, data in candidates
@@ -605,10 +857,46 @@ def claim_ingestion_status(
 
             merged_vector_ready = bool(consolidated.get("vector_ready"))
             merged_graph_ready = bool(consolidated.get("graph_ready"))
+            carried_vector_seq = _extract_vector_snapshot_seq(consolidated)
+            carried_vector_gen_id = consolidated.get("vector_generation_id")
+            carried_text_fp = consolidated.get("vector_text_fingerprint")
+            carried_meta_fp = consolidated.get("vector_metadata_fingerprint")
+            carried_content_fp = consolidated.get("vector_content_fingerprint")
+            carried_embed_model = consolidated.get("embedding_model")
+            carried_embed_dim = consolidated.get("embedding_dimension")
+            carried_chunker_ver = consolidated.get("chunker_version")
+            carried_pending_vectors = list(consolidated.get("pending_vector_generations") or [])
+            carried_reclaimable_vectors = list(consolidated.get("reclaimable_vector_generations") or [])
+            carried_graph_seq = _extract_graph_snapshot_seq(consolidated)
+            carried_graph_gen_id = consolidated.get("graph_generation_id")
+            carried_source_vgen_id = consolidated.get("source_vector_generation_id")
+            carried_graph_fp = consolidated.get("graph_content_fingerprint")
+            carried_graph_ext_ver = consolidated.get("graph_extraction_version")
+            carried_graph_schema_ver = consolidated.get("graph_schema_version")
+            carried_pending_graphs = list(consolidated.get("pending_graph_generations") or [])
+            carried_reclaimable_graphs = list(consolidated.get("reclaimable_graph_generations") or [])
         else:
             max_attempt = 0
             merged_vector_ready = False
             merged_graph_ready = False
+            carried_vector_seq = 0
+            carried_vector_gen_id = None
+            carried_text_fp = None
+            carried_meta_fp = None
+            carried_content_fp = None
+            carried_embed_model = None
+            carried_embed_dim = None
+            carried_chunker_ver = None
+            carried_pending_vectors = []
+            carried_reclaimable_vectors = []
+            carried_graph_seq = 0
+            carried_graph_gen_id = None
+            carried_source_vgen_id = None
+            carried_graph_fp = None
+            carried_graph_ext_ver = None
+            carried_graph_schema_ver = None
+            carried_pending_graphs = []
+            carried_reclaimable_graphs = []
 
         now_str = _format_utc(now_utc)
         job_id = uuid.uuid4().hex
@@ -620,6 +908,27 @@ def claim_ingestion_status(
             "paper": provider_metadata,
             "vector_ready": merged_vector_ready,
             "graph_ready": merged_graph_ready,
+            "vector_generation_seq": carried_vector_seq,
+            "vector_generation_id": carried_vector_gen_id,
+            "vector_text_fingerprint": carried_text_fp,
+            "vector_metadata_fingerprint": carried_meta_fp,
+            "vector_content_fingerprint": carried_content_fp,
+            "embedding_model": carried_embed_model,
+            "embedding_dimension": carried_embed_dim,
+            "chunker_version": carried_chunker_ver,
+            # Replacement workers must never adopt or publish a previous worker's pending generation.
+            "active_pending_vector_generation_id": None,
+            "pending_vector_generations": carried_pending_vectors,
+            "reclaimable_vector_generations": carried_reclaimable_vectors,
+            "graph_generation_seq": carried_graph_seq,
+            "graph_generation_id": carried_graph_gen_id,
+            "source_vector_generation_id": carried_source_vgen_id,
+            "graph_content_fingerprint": carried_graph_fp,
+            "graph_extraction_version": carried_graph_ext_ver,
+            "graph_schema_version": carried_graph_schema_ver,
+            "active_pending_graph_generation_id": None,
+            "pending_graph_generations": carried_pending_graphs,
+            "reclaimable_graph_generations": carried_reclaimable_graphs,
             "error": None,
             "retryable": False,
             "job_id": job_id,
@@ -945,10 +1254,195 @@ def _extract_pdf(path: Path) -> list[dict[str, Any]]:
         raise PipelineError("PDF text extraction failed. The file may be damaged, encrypted, or scanned.") from exc
 
 
-def _chunks(metadata: dict[str, Any], pages: list[dict[str, Any]], owner_id: str) -> list[dict[str, Any]]:
+def _normalize_chunk_text(text: str) -> str:
+    """Normalize line endings and inline whitespace deterministically for hashing."""
+    normalized = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"[\t\u00a0 ]+", " ", normalized)
+    normalized = re.sub(r" *\n *", "\n", normalized)
+    return normalized.strip()
+
+
+def _hash_normalized_text(text: str) -> str:
+    return hashlib.sha256(_normalize_chunk_text(text).encode("utf-8")).hexdigest()
+
+
+def _clean_optional_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed if trimmed else None
+
+
+def _extract_optional_external_id(
+    metadata: dict[str, Any] | None,
+    *,
+    paper_uuid: str | None = None,
+) -> str | None:
+    """Return a genuine external identifier only; never substitute paper_uuid or placeholders."""
+    if not isinstance(metadata, dict):
+        return None
+    for key in ("external_id", "id"):
+        candidate = _clean_optional_str(metadata.get(key))
+        if not candidate:
+            continue
+        if candidate.casefold() in _PLACEHOLDER_EXTERNAL_IDS:
+            continue
+        if is_valid_uuid(candidate):
+            continue
+        if paper_uuid and candidate == paper_uuid:
+            continue
+        return candidate
+    return None
+
+
+def _resolve_paper_source_type(
+    metadata: dict[str, Any] | None,
+    *,
+    access_type: str | None = None,
+) -> str:
+    if isinstance(metadata, dict):
+        if _clean_optional_str(metadata.get("source_provider")) == "manual_upload":
+            return "private_upload"
+        for field in ("source_type", "access_type"):
+            raw = _clean_optional_str(metadata.get(field))
+            if raw == "private_upload":
+                return "private_upload"
+    candidate = _clean_optional_str(access_type)
+    if candidate in {"open_access_pdf", "abstract_only", "private_upload"}:
+        return candidate
+    if isinstance(metadata, dict):
+        raw_access = _clean_optional_str(metadata.get("access_type"))
+        if raw_access in {"open_access_pdf", "abstract_only", "private_upload"}:
+            return raw_access
+        if _clean_optional_str(metadata.get("pdf_url")):
+            return "open_access_pdf"
+        if _clean_optional_str(metadata.get("abstract")):
+            return "abstract_only"
+    return "open_access_pdf"
+
+
+def _resolve_chunk_paper_uuid(
+    metadata: dict[str, Any] | None,
+    paper_uuid: str | None = None,
+) -> str | None:
+    candidates: list[Any] = [paper_uuid]
+    if isinstance(metadata, dict):
+        candidates.extend([
+            metadata.get("paper_uuid"),
+            metadata.get("canonical_paper_id"),
+            metadata.get("internal_paper_id"),
+            metadata.get("paper_id"),
+            metadata.get("id"),
+        ])
+    for raw in candidates:
+        cleaned = _clean_optional_str(raw)
+        if cleaned and is_valid_uuid(cleaned):
+            return str(uuid.UUID(cleaned))
+    return None
+
+
+def _require_canonical_paper_uuid(
+    paper_id: str | None,
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    resolved = _resolve_chunk_paper_uuid(metadata, paper_id)
+    if not resolved:
+        raise PipelineError("A canonical Supabase paper_uuid is required.")
+    return resolved
+
+
+def compute_chunk_id(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    chunker_version: str,
+    chunk_index: int,
+    content_hash: str,
+) -> str:
+    """Compute the deterministic cross-store logical chunk identifier."""
     owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    return hashlib.sha256(
+        f"{owner_id}|{paper_uuid}|{chunker_version}|{chunk_index}|{content_hash}".encode("utf-8")
+    ).hexdigest()
+
+
+def compute_vector_record_id(
+    owner_id: str,
+    paper_uuid: str,
+    generation_id: str,
+    chunk_id: str,
+) -> str:
+    """Compute the generation-scoped physical ChromaDB record identifier."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    if not isinstance(generation_id, str) or not generation_id.strip():
+        raise PipelineError("A valid vector generation_id is required.")
+    if not isinstance(chunk_id, str) or not chunk_id.strip():
+        raise PipelineError("A valid logical chunk_id is required.")
+    return hashlib.sha256(
+        f"{owner_id}|{paper_uuid}|{generation_id.strip()}|{chunk_id.strip()}".encode("utf-8")
+    ).hexdigest()
+
+
+def _build_chunk_record(
+    owner_id: str,
+    metadata: dict[str, Any],
+    *,
+    paper_uuid: str | None,
+    chunk_index: int,
+    text: str,
+    page: int | None,
+    section: str | None,
+    access_type: str,
+    chunker_version: str,
+) -> dict[str, Any]:
+    normalized_text = _normalize_chunk_text(text)
+    content_hash = _hash_normalized_text(normalized_text)
+    scope_paper_id = paper_uuid or _require_paper_id(str(metadata.get("id") or ""))
+    external_id = _extract_optional_external_id(metadata, paper_uuid=paper_uuid)
+    source_type = _resolve_paper_source_type(metadata, access_type=access_type)
+    chunk_id = hashlib.sha256(
+        f"{owner_id}|{scope_paper_id}|{chunker_version}|{chunk_index}|{content_hash}".encode("utf-8")
+    ).hexdigest()
+
+    chunk_meta: dict[str, Any] = {
+        "owner_id": owner_id,
+        "paper_id": scope_paper_id,
+        "chunk_id": chunk_id,
+        "chunk_index": chunk_index,
+        "content_hash": content_hash,
+        "chunker_version": chunker_version,
+        "source_type": source_type,
+        "access_type": access_type,
+        "title": _clean_optional_str(metadata.get("title")) or "Untitled paper",
+        "source": _clean_optional_str(metadata.get("source")) or "",
+        "source_url": _clean_optional_str(metadata.get("source_url")),
+        "doi": _clean_optional_str(metadata.get("doi")),
+        "page": page if isinstance(page, int) and not isinstance(page, bool) else None,
+        "section": _clean_optional_str(section),
+    }
+    if paper_uuid:
+        chunk_meta["paper_uuid"] = paper_uuid
+    if external_id is not None:
+        chunk_meta["external_id"] = external_id
+    return {"id": chunk_id, "text": normalized_text, "metadata": chunk_meta}
+
+
+def _chunks(
+    metadata: dict[str, Any],
+    pages: list[dict[str, Any]],
+    owner_id: str,
+    *,
+    paper_uuid: str | None = None,
+    chunker_version: str | None = None,
+) -> list[dict[str, Any]]:
+    owner_id = _require_owner_id(owner_id)
+    resolved_uuid = _resolve_chunk_paper_uuid(metadata, paper_uuid)
+    active_chunker = _configured_chunker_version(chunker_version)
     result: list[dict[str, Any]] = []
     overlap = max(0, min(CHUNK_OVERLAP, CHUNK_SIZE // 2))
+    chunk_index = 0
     for page in pages:
         text = page["text"]
         start = 0
@@ -958,14 +1452,179 @@ def _chunks(metadata: dict[str, Any], pages: list[dict[str, Any]], owner_id: str
                 boundary = max(text.rfind("\n", start, end), text.rfind(". ", start, end), text.rfind("; ", start, end))
                 if boundary > start + int(CHUNK_SIZE * 0.55):
                     end = boundary + 1
-            body = text[start:end].strip()
+            body = _normalize_chunk_text(text[start:end])
             if len(body) > 80:
-                chunk_id = hashlib.sha256(f"{owner_id}|{metadata['id']}|{page['page']}|{start}|{body}".encode("utf-8")).hexdigest()
-                result.append({"id": chunk_id, "text": body, "metadata": {"owner_id": owner_id, "paper_id": metadata["id"], "title": metadata["title"], "source": metadata["source"], "source_url": metadata["source_url"], "doi": metadata.get("doi") or "", "page": page["page"], "section": page.get("section") or "", "access_type": "open_access_pdf"}})
+                result.append(
+                    _build_chunk_record(
+                        owner_id,
+                        metadata,
+                        paper_uuid=resolved_uuid,
+                        chunk_index=chunk_index,
+                        text=body,
+                        page=page.get("page"),
+                        section=page.get("section"),
+                        access_type="open_access_pdf",
+                        chunker_version=active_chunker,
+                    )
+                )
+                chunk_index += 1
             if end >= len(text):
                 break
             start = max(start + 1, end - overlap)
     return result
+
+
+def _prepare_ordered_vector_chunks(
+    owner_id: str,
+    paper_uuid: str,
+    chunks: Sequence[dict[str, Any]],
+    *,
+    chunker_version: str,
+    provider_metadata: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Canonicalize, validate, and order vector chunks 0..N-1 for fingerprinting and upsert."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid, provider_metadata)
+    if not chunks:
+        raise PipelineError("No indexable text chunks were produced.")
+
+    raw_indices = [
+        (chunk.get("metadata") or {}).get("chunk_index")
+        for chunk in chunks
+    ]
+    explicit_ints = all(isinstance(idx, int) and not isinstance(idx, bool) for idx in raw_indices)
+    sortable = list(chunks)
+    if explicit_ints and len(set(raw_indices)) == len(chunks):
+        sortable.sort(key=lambda item: int(item["metadata"]["chunk_index"]))
+
+    ext_from_provider = _extract_optional_external_id(provider_metadata, paper_uuid=paper_uuid)
+    prepared: list[dict[str, Any]] = []
+    for expected_index, raw_chunk in enumerate(sortable):
+        raw_meta = dict(raw_chunk.get("metadata") or {})
+        raw_chunk_uuid = _clean_optional_str(raw_meta.get("paper_uuid"))
+        if raw_chunk_uuid is not None:
+            normalized_chunk_uuid = (
+                str(uuid.UUID(raw_chunk_uuid)) if is_valid_uuid(raw_chunk_uuid) else raw_chunk_uuid
+            )
+            if normalized_chunk_uuid != paper_uuid:
+                raise PipelineError("Chunk metadata paper_uuid does not match target canonical paper_uuid.")
+        text = _normalize_chunk_text(str(raw_chunk.get("text") or ""))
+        if not text:
+            raise PipelineError("Cannot index empty text chunk.")
+        raw_idx = raw_meta.get("chunk_index")
+        if explicit_ints and len(set(raw_indices)) == len(chunks) and raw_idx != expected_index:
+            raise PipelineError(f"Chunk indices must form contiguous 0..N-1 sequence (got {raw_idx}, expected {expected_index}).")
+        chunk_index = expected_index
+        content_hash = _hash_normalized_text(text)
+        chunk_id = compute_chunk_id(
+            owner_id,
+            paper_uuid,
+            chunker_version=chunker_version,
+            chunk_index=chunk_index,
+            content_hash=content_hash,
+        )
+        merged_meta_for_defaults = dict(provider_metadata or {})
+        merged_meta_for_defaults.setdefault("access_type", raw_meta.get("access_type"))
+        merged_meta_for_defaults.setdefault("source_type", raw_meta.get("source_type"))
+        source_type = _clean_optional_str(raw_meta.get("source_type")) or _resolve_paper_source_type(
+            merged_meta_for_defaults,
+            access_type=raw_meta.get("access_type"),
+        )
+        access_type = _clean_optional_str(raw_meta.get("access_type")) or source_type
+        external_id = (
+            _extract_optional_external_id(raw_meta, paper_uuid=paper_uuid)
+            or ext_from_provider
+        )
+        canonical_meta: dict[str, Any] = {
+            "owner_id": owner_id,
+            "paper_uuid": paper_uuid,
+            "paper_id": paper_uuid,
+            "chunk_id": chunk_id,
+            "chunk_index": chunk_index,
+            "content_hash": content_hash,
+            "chunker_version": chunker_version,
+            "source_type": source_type,
+            "access_type": access_type,
+            "title": _clean_optional_str(raw_meta.get("title") or (provider_metadata or {}).get("title")),
+            "source_url": _clean_optional_str(raw_meta.get("source_url") or (provider_metadata or {}).get("source_url")),
+            "doi": _clean_optional_str(raw_meta.get("doi") or (provider_metadata or {}).get("doi")),
+            "page": raw_meta.get("page") if isinstance(raw_meta.get("page"), int) and not isinstance(raw_meta.get("page"), bool) else None,
+            "section": _clean_optional_str(raw_meta.get("section")),
+            "external_id": external_id,
+        }
+        prepared.append({
+            "id": chunk_id,
+            "text": text,
+            "metadata": canonical_meta,
+        })
+    return prepared
+
+
+def compute_vector_fingerprints(
+    owner_id: str,
+    paper_uuid: str,
+    ordered_chunks: Sequence[dict[str, Any]],
+    *,
+    provider_metadata: dict[str, Any] | None = None,
+    chunker_version: str,
+    embedding_model: str,
+    embedding_dimension: int,
+) -> dict[str, str]:
+    """Compute text, citation-metadata, and combined vector fingerprints per Section 3."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid, provider_metadata)
+    if not ordered_chunks:
+        raise PipelineError("Cannot compute vector fingerprints for zero chunks.")
+    content_manifest_hash = hashlib.sha256(
+        "\n".join(
+            f"{c['metadata']['chunk_index']}:{c['metadata']['content_hash']}"
+            for c in ordered_chunks
+        ).encode("utf-8")
+    ).hexdigest()
+    vector_text_fingerprint = hashlib.sha256(
+        f"{owner_id}|{paper_uuid}|{content_manifest_hash}|{chunker_version}|{embedding_model}|{embedding_dimension}".encode("utf-8")
+    ).hexdigest()
+
+    first_meta = ordered_chunks[0].get("metadata") or {}
+    meta_source = provider_metadata if isinstance(provider_metadata, dict) else first_meta
+    source_type = _clean_optional_str(first_meta.get("source_type")) or _resolve_paper_source_type(meta_source)
+    access_type = _clean_optional_str(first_meta.get("access_type")) or source_type
+    canonical_title = _clean_optional_str((provider_metadata or {}).get("title")) or _clean_optional_str(first_meta.get("title"))
+    canonical_doi = _clean_optional_str((provider_metadata or {}).get("doi")) or _clean_optional_str(first_meta.get("doi"))
+    genuine_external_id = (
+        _extract_optional_external_id(provider_metadata, paper_uuid=paper_uuid)
+        or _extract_optional_external_id(first_meta, paper_uuid=paper_uuid)
+    )
+    source_url = _clean_optional_str((provider_metadata or {}).get("source_url")) or _clean_optional_str(first_meta.get("source_url"))
+
+    metadata_manifest = {
+        "source_type": source_type,
+        "access_type": access_type,
+        "title": canonical_title,
+        "doi": canonical_doi,
+        "external_id": genuine_external_id,
+        "source_url": source_url,
+        "chunk_citations": [
+            {
+                "chunk_index": int(c["metadata"]["chunk_index"]),
+                "page": c["metadata"].get("page"),
+                "section": c["metadata"].get("section"),
+            }
+            for c in ordered_chunks
+        ],
+    }
+    vector_metadata_fingerprint = hashlib.sha256(
+        json.dumps(metadata_manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    vector_content_fingerprint = hashlib.sha256(
+        f"{vector_text_fingerprint}|{vector_metadata_fingerprint}".encode("utf-8")
+    ).hexdigest()
+    return {
+        "content_manifest_hash": content_manifest_hash,
+        "vector_text_fingerprint": vector_text_fingerprint,
+        "vector_metadata_fingerprint": vector_metadata_fingerprint,
+        "vector_content_fingerprint": vector_content_fingerprint,
+    }
 
 
 class EmbeddingProvider:
@@ -974,6 +1633,7 @@ class EmbeddingProvider:
         self.llm_api_key = os.getenv("LLM_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
         self.base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         self.model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+        self.dimension = _configured_embedding_dimension(self.model)
         self.chat_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
 
     def _post(self, endpoint: str, payload: dict[str, Any], api_key: str, configuration_error: str) -> dict[str, Any]:
@@ -1004,7 +1664,56 @@ class EmbeddingProvider:
             raise PipelineError("The configured AI provider returned an invalid completion.") from exc
 
 
-def _chroma_collection():
+def _validate_chroma_collection_compatibility(
+    collection: Any,
+    *,
+    expected_model: str,
+    expected_dimension: int,
+    expected_schema_version: str,
+) -> None:
+    """Validate all four collection metadata compatibility keys; fail closed on any mismatch."""
+    meta = getattr(collection, "metadata", None)
+    if not isinstance(meta, dict):
+        raise PipelineError(
+            "ChromaDB collection lacks compatibility metadata; create or target a versioned collection."
+        )
+    actual_space = meta.get("hnsw:space")
+    actual_model = meta.get("rg:embedding_model")
+    actual_dim = meta.get("rg:embedding_dimension")
+    actual_schema = meta.get("rg:schema_version")
+    if actual_space != "cosine":
+        raise PipelineError(
+            f"Incompatible ChromaDB distance metric '{actual_space}' (expected 'cosine')."
+        )
+    if actual_model != expected_model:
+        raise PipelineError(
+            f"Incompatible ChromaDB embedding model '{actual_model}' (expected '{expected_model}')."
+        )
+    if isinstance(actual_dim, bool) or not isinstance(actual_dim, int) or actual_dim != expected_dimension:
+        raise PipelineError(
+            f"Incompatible ChromaDB embedding dimension '{actual_dim}' (expected {expected_dimension})."
+        )
+    if actual_schema != expected_schema_version:
+        raise PipelineError(
+            f"Incompatible ChromaDB schema version '{actual_schema}' (expected '{expected_schema_version}')."
+        )
+
+
+def _chroma_collection(
+    expected_model: str | None = None,
+    expected_dimension: int | None = None,
+    *,
+    expected_schema_version: str | None = None,
+):
+    model = (expected_model or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    dimension = _configured_embedding_dimension(model, expected_dimension)
+    schema_version = _configured_chroma_schema_version(expected_schema_version)
+    expected_metadata = {
+        "hnsw:space": "cosine",
+        "rg:embedding_model": model,
+        "rg:embedding_dimension": dimension,
+        "rg:schema_version": schema_version,
+    }
     try:
         import chromadb
         cloud_settings = [os.getenv("CHROMA_API_KEY"), os.getenv("CHROMA_TENANT"), os.getenv("CHROMA_DATABASE")]
@@ -1022,7 +1731,17 @@ def _chroma_collection():
                 client = chromadb.HttpClient(host=host, port=int(os.getenv("CHROMA_PORT", "8000")), ssl=os.getenv("CHROMA_SSL", "true").lower() == "true")
             else:
                 client = chromadb.PersistentClient(path=str(_root() / "chroma"))
-        return client.get_or_create_collection(name=os.getenv("CHROMA_COLLECTION", "researchgraph_public"), metadata={"hnsw:space": "cosine"})
+        collection = client.get_or_create_collection(
+            name=os.getenv("CHROMA_COLLECTION", "researchgraph_public"),
+            metadata=expected_metadata,
+        )
+        _validate_chroma_collection_compatibility(
+            collection,
+            expected_model=model,
+            expected_dimension=dimension,
+            expected_schema_version=schema_version,
+        )
+        return collection
     except PipelineError:
         raise
     except Exception as exc:
@@ -1044,24 +1763,105 @@ def _neo4j_driver():
         raise PipelineError("Neo4j is configured but could not be reached.") from exc
 
 
+def _coerce_confidence(value: Any, *, default: float = 0.85) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, numbers.Real)):
+        return default
+    fval = float(value)
+    if not math.isfinite(fval):
+        return default
+    return min(1.0, max(0.0, round(fval, 4)))
+
+
+def compute_paper_node_key(owner_id: str, paper_uuid: str) -> str:
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    return hashlib.sha256(f"{owner_id}|Paper|{paper_uuid}".encode("utf-8")).hexdigest()
+
+
+def compute_chunk_node_key(
+    owner_id: str,
+    paper_uuid: str,
+    generation_id: str,
+    chunk_id: str,
+) -> str:
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    if not isinstance(generation_id, str) or not generation_id.strip():
+        raise PipelineError("A valid graph generation_id is required for Chunk nodes.")
+    if not isinstance(chunk_id, str) or not chunk_id.strip():
+        raise PipelineError("A valid chunk_id is required for Chunk nodes.")
+    return hashlib.sha256(
+        f"{owner_id}|Chunk|{paper_uuid}|{generation_id.strip()}|{chunk_id.strip()}".encode("utf-8")
+    ).hexdigest()
+
+
+def compute_entity_node_key(owner_id: str, entity_type: str, raw_key_or_name: str) -> str:
+    owner_id = _require_owner_id(owner_id)
+    norm_type = str(entity_type or "").strip()
+    norm_ident = " ".join(str(raw_key_or_name or "").split()).casefold()
+    return hashlib.sha256(f"{owner_id}|Entity|{norm_type}|{norm_ident}".encode("utf-8")).hexdigest()
+
+
 def _extract_graph(metadata: dict[str, Any], chunks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     entities: dict[tuple[str, str], dict[str, Any]] = {}
     relations: list[dict[str, Any]] = []
+    source_label = _clean_optional_str(metadata.get("source")) or _clean_optional_str(metadata.get("source_provider")) or "source metadata"
     for author in metadata.get("authors", []):
-        name = author["name"].strip()
-        key = author.get("id") or hashlib.sha256(f"Author|{metadata['id']}|{name.casefold()}".encode()).hexdigest()
+        if isinstance(author, dict):
+            name = str(author.get("name") or "").strip()
+            author_ext = _clean_optional_str(author.get("id"))
+        else:
+            name = str(author or "").strip()
+            author_ext = None
+        if not name:
+            continue
+        key = author_ext or hashlib.sha256(f"Author|{metadata['id']}|{name.casefold()}".encode()).hexdigest()
         entities[("Author", str(key))] = {"type": "Author", "key": str(key), "name": name}
-        relations.append({"source_type": "Paper", "source_key": metadata["id"], "target_type": "Author", "target_key": str(key), "type": "AUTHORED_BY", "evidence": "Structured author metadata supplied by " + metadata["source"], "page": None, "method": "source_metadata"})
+        relations.append({
+            "source_type": "Paper",
+            "source_key": metadata["id"],
+            "target_type": "Author",
+            "target_key": str(key),
+            "type": "AUTHORED_BY",
+            "evidence": f"Structured author metadata supplied by {source_label}",
+            "chunk_id": None,
+            "source_kind": "metadata",
+            "confidence": 1.0,
+            "page": None,
+            "method": "source_metadata",
+        })
     for topic in metadata.get("topics", []):
-        key = hashlib.sha256(f"Concept|{topic.casefold()}".encode()).hexdigest()
-        entities[("Concept", key)] = {"type": "Concept", "key": key, "name": topic}
-        relations.append({"source_type": "Paper", "source_key": metadata["id"], "target_type": "Concept", "target_key": key, "type": "HAS_TOPIC", "evidence": "Structured topic metadata supplied by " + metadata["source"], "page": None, "method": "source_metadata"})
+        topic_name = " ".join(str(topic or "").split())
+        if not topic_name:
+            continue
+        key = hashlib.sha256(f"Concept|{topic_name.casefold()}".encode()).hexdigest()
+        entities[("Concept", key)] = {"type": "Concept", "key": key, "name": topic_name}
+        relations.append({
+            "source_type": "Paper",
+            "source_key": metadata["id"],
+            "target_type": "Concept",
+            "target_key": key,
+            "type": "HAS_TOPIC",
+            "evidence": f"Structured topic metadata supplied by {source_label}",
+            "chunk_id": None,
+            "source_kind": "metadata",
+            "confidence": 1.0,
+            "page": None,
+            "method": "source_metadata",
+        })
     # LLM-extracted assertions are accepted only when their cited evidence is an exact excerpt of indexed text.
     if os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"):
-        excerpts = [{"chunk_id": chunk["id"], "page": chunk["metadata"].get("page"), "text": chunk["text"][:2200]} for chunk in chunks[:18]]
+        excerpts = [
+            {
+                "chunk_id": (chunk.get("metadata") or {}).get("chunk_id") or chunk["id"],
+                "page": (chunk.get("metadata") or {}).get("page"),
+                "text": chunk["text"][:2200],
+            }
+            for chunk in chunks[:18]
+        ]
         provider = EmbeddingProvider()
         raw = provider.complete([
-            {"role": "system", "content": "Extract only explicit research entities and relationships supported by the provided excerpts. Return JSON with entities [{type,name}] and relationships [{source_type,source_name,target_type,target_name,type,evidence,chunk_id,page}]. Allowed entity types: Method, Model, Dataset, Algorithm, Concept, ResearchTask. Allowed relationship types: USES_METHOD, USES_MODEL, USES_DATASET, USES_ALGORITHM, ADDRESSES_TASK, RELATED_TO. Evidence must be a verbatim substring of the named excerpt. Never infer citations or co-occurrence relationships."},
+            {"role": "system", "content": "Extract only explicit research entities and relationships supported by the provided excerpts. Return JSON with entities [{type,name}] and relationships [{source_type,source_name,target_type,target_name,type,evidence,chunk_id,page,confidence}]. Allowed entity types: Method, Model, Dataset, Algorithm, Concept, ResearchTask. Allowed relationship types: USES_METHOD, USES_MODEL, USES_DATASET, USES_ALGORITHM, ADDRESSES_TASK, RELATED_TO. Evidence must be a verbatim substring of the named excerpt. Never infer citations or co-occurrence relationships."},
             {"role": "user", "content": json.dumps({"paper_title": metadata["title"], "excerpts": excerpts}, ensure_ascii=False)},
         ], json_mode=True)
         try:
@@ -1079,12 +1879,16 @@ def _extract_graph(metadata: dict[str, Any], chunks: list[dict[str, Any]]) -> tu
                 continue
             key = hashlib.sha256(f"{item['type']}|{name.casefold()}".encode()).hexdigest()
             valid_entities[(item["type"], key)] = {"type": item["type"], "key": key, "name": name}
-        chunk_by_id = {chunk["id"]: chunk for chunk in chunks}
+        chunk_by_id: dict[str, dict[str, Any]] = {}
+        for chunk in chunks:
+            cid_primary = (chunk.get("metadata") or {}).get("chunk_id") or chunk["id"]
+            chunk_by_id[str(cid_primary)] = chunk
+            chunk_by_id[str(chunk["id"])] = chunk
         for item in extracted["relationships"][:200]:
             if not isinstance(item, dict) or item.get("type") not in ALLOWED_RELATIONS - {"AUTHORED_BY", "CITES"}:
                 continue
             evidence = item.get("evidence")
-            chunk = chunk_by_id.get(item.get("chunk_id"))
+            chunk = chunk_by_id.get(str(item.get("chunk_id") or ""))
             if not isinstance(evidence, str) or not chunk or evidence not in chunk["text"]:
                 continue
             source_type, target_type = item.get("source_type"), item.get("target_type")
@@ -1094,14 +1898,29 @@ def _extract_graph(metadata: dict[str, Any], chunks: list[dict[str, Any]]) -> tu
             if source_type == "Paper":
                 source_key = metadata["id"]
             else:
-                source_key = hashlib.sha256(f"{source_type}|{' '.join(source_name.split()).casefold()}".encode()).hexdigest()
-                valid_entities[(source_type, source_key)] = {"type": source_type, "key": source_key, "name": " ".join(source_name.split())[:160]}
+                norm_s = " ".join(source_name.split())[:160]
+                source_key = hashlib.sha256(f"{source_type}|{norm_s.casefold()}".encode()).hexdigest()
+                valid_entities[(source_type, source_key)] = {"type": source_type, "key": source_key, "name": norm_s}
             if target_type == "Paper":
                 target_key = metadata["id"]
             else:
-                target_key = hashlib.sha256(f"{target_type}|{' '.join(target_name.split()).casefold()}".encode()).hexdigest()
-                valid_entities[(target_type, target_key)] = {"type": target_type, "key": target_key, "name": " ".join(target_name.split())[:160]}
-            relations.append({"source_type": source_type, "source_key": source_key, "target_type": target_type, "target_key": target_key, "type": item["type"], "evidence": evidence, "page": (chunk.get("metadata") or {}).get("page"), "method": "llm_evidence_validated"})
+                norm_t = " ".join(target_name.split())[:160]
+                target_key = hashlib.sha256(f"{target_type}|{norm_t.casefold()}".encode()).hexdigest()
+                valid_entities[(target_type, target_key)] = {"type": target_type, "key": target_key, "name": norm_t}
+            logical_cid = (chunk.get("metadata") or {}).get("chunk_id") or chunk["id"]
+            relations.append({
+                "source_type": source_type,
+                "source_key": source_key,
+                "target_type": target_type,
+                "target_key": target_key,
+                "type": item["type"],
+                "evidence": evidence,
+                "chunk_id": str(logical_cid),
+                "source_kind": "chunk",
+                "confidence": _coerce_confidence(item.get("confidence"), default=0.85),
+                "page": (chunk.get("metadata") or {}).get("page"),
+                "method": "llm_evidence_validated",
+            })
         entities.update(valid_entities)
     return list(entities.values()), relations
 
@@ -1111,14 +1930,464 @@ def _scoped_graph_key(owner_id: str, entity_type: str, raw_key: str) -> str:
     return hashlib.sha256(f"{owner_id}|{entity_type}|{raw_key}".encode("utf-8")).hexdigest()
 
 
+def _normalize_graph_facts(
+    owner_id: str,
+    paper_uuid: str,
+    metadata: dict[str, Any],
+    entities: Sequence[dict[str, Any]],
+    relations: Sequence[dict[str, Any]],
+    chunks: Sequence[dict[str, Any]] = (),
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[tuple[str, str, str, str, str, str, str, str, str]]]:
+    """Normalize extracted entities and provenance facts for canonical Neo4j storage & fingerprinting."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid, metadata)
+    paper_node_key = compute_paper_node_key(owner_id, paper_uuid)
+
+    chunk_ids_present = {
+        str((c.get("metadata") or {}).get("chunk_id") or c.get("id"))
+        for c in chunks
+        if (c.get("metadata") or {}).get("chunk_id") or c.get("id")
+    }
+
+    entity_by_raw: dict[tuple[str, str], dict[str, Any]] = {}
+    entity_nodes: dict[str, dict[str, Any]] = {}
+    for entity in entities:
+        etype = str(entity.get("type") or "").strip()
+        if etype not in ALLOWED_ENTITY_TYPES or etype == "Paper":
+            continue
+        raw_key = str(entity.get("key") or "").strip()
+        canonical_name = " ".join(str(entity.get("name") or raw_key).split())[:160]
+        if not canonical_name:
+            continue
+        norm_name = canonical_name.casefold()
+        ident = raw_key if etype == "Author" and raw_key else norm_name
+        ekey = compute_entity_node_key(owner_id, etype, ident)
+        node_rec = {
+            "entity_key": ekey,
+            "owner_id": owner_id,
+            "entity_type": etype,
+            "canonical_name": canonical_name,
+            "normalized_name": norm_name,
+        }
+        entity_nodes[ekey] = node_rec
+        if raw_key:
+            entity_by_raw[(etype, raw_key)] = node_rec
+        entity_by_raw[(etype, norm_name)] = node_rec
+
+    canonical_facts: list[dict[str, Any]] = []
+    unique_fact_tuples: set[tuple[str, str, str, str, str, str, str, str, str]] = set()
+    for rel in relations:
+        predicate = str(rel.get("type") or "").strip()
+        if predicate not in ALLOWED_RELATIONS:
+            continue
+        source_type = str(rel.get("source_type") or "").strip()
+        target_type = str(rel.get("target_type") or "").strip()
+        if source_type not in ALLOWED_ENTITY_TYPES or target_type not in ALLOWED_ENTITY_TYPES:
+            continue
+
+        if source_type == "Paper":
+            subj_key = paper_node_key
+            subj_ident = paper_uuid
+        else:
+            raw_sk = str(rel.get("source_key") or "").strip()
+            subj_node = entity_by_raw.get((source_type, raw_sk)) or entity_by_raw.get((source_type, raw_sk.casefold()))
+            if not subj_node:
+                continue
+            subj_key = subj_node["entity_key"]
+            subj_ident = subj_node["normalized_name"] if source_type != "Author" else raw_sk
+
+        if target_type == "Paper":
+            obj_key = paper_node_key
+            obj_ident = paper_uuid
+        else:
+            raw_tk = str(rel.get("target_key") or "").strip()
+            obj_node = entity_by_raw.get((target_type, raw_tk)) or entity_by_raw.get((target_type, raw_tk.casefold()))
+            if not obj_node:
+                continue
+            obj_key = obj_node["entity_key"]
+            obj_ident = obj_node["normalized_name"] if target_type != "Author" else raw_tk
+
+        raw_evidence = str(rel.get("evidence") or "")
+        evidence_text = " ".join(raw_evidence.split())
+        if not evidence_text:
+            continue
+        evidence_hash = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
+        raw_chunk_id = _clean_optional_str(rel.get("chunk_id"))
+        explicit_kind = _clean_optional_str(rel.get("source_kind"))
+        if explicit_kind == "chunk" or (explicit_kind is None and raw_chunk_id and raw_chunk_id in chunk_ids_present):
+            source_kind = "chunk"
+        else:
+            source_kind = "metadata"
+            raw_chunk_id = None if explicit_kind == "metadata" else raw_chunk_id
+        cid_for_tuple = raw_chunk_id or ""
+        conf_str = f"{_coerce_confidence(rel.get('confidence'), default=1.0 if source_kind == 'metadata' else 0.85):.4f}"
+        fact_tuple = (
+            source_kind,
+            cid_for_tuple,
+            source_type,
+            subj_ident,
+            predicate,
+            target_type,
+            obj_ident,
+            evidence_hash,
+            conf_str,
+        )
+        if fact_tuple in unique_fact_tuples:
+            continue
+        unique_fact_tuples.add(fact_tuple)
+        canonical_facts.append({
+            "fact_tuple": fact_tuple,
+            "source_kind": source_kind,
+            "chunk_id": raw_chunk_id if source_kind == "chunk" else None,
+            "subject_type": source_type,
+            "subject_key": subj_key,
+            "predicate": predicate,
+            "object_type": target_type,
+            "object_key": obj_key,
+            "evidence_text": raw_evidence,
+            "evidence_hash": evidence_hash,
+            "confidence": float(conf_str),
+        })
+
+    sorted_tuples = sorted(unique_fact_tuples)
+    canonical_facts.sort(key=lambda item: item["fact_tuple"])
+    return entity_nodes, canonical_facts, sorted_tuples
+
+
+def compute_graph_content_fingerprint(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    source_vector_generation_id: str,
+    extraction_version: str,
+    graph_schema_version: str,
+    sorted_fact_tuples: Sequence[tuple[str, ...]],
+) -> str:
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    if not isinstance(source_vector_generation_id, str) or not source_vector_generation_id.strip():
+        raise PipelineError("source_vector_generation_id is required to fingerprint graph content.")
+    canonical_payload = {
+        "owner_id": owner_id,
+        "paper_uuid": paper_uuid,
+        "source_vector_generation_id": source_vector_generation_id.strip(),
+        "extraction_version": extraction_version,
+        "graph_schema_version": graph_schema_version,
+        "facts": [list(item) for item in sorted_fact_tuples],
+    }
+    return hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+_COMMUNITY_COMPATIBLE_GRAPH_DDL: tuple[str, ...] = (
+    "CREATE CONSTRAINT rg_paper_owner_uuid_unique IF NOT EXISTS FOR (p:Paper) REQUIRE (p.owner_id, p.paper_uuid) IS UNIQUE",
+    "CREATE CONSTRAINT rg_paper_node_key_unique IF NOT EXISTS FOR (p:Paper) REQUIRE p.paper_node_key IS UNIQUE",
+    "CREATE CONSTRAINT rg_chunk_node_key_unique IF NOT EXISTS FOR (c:Chunk) REQUIRE c.chunk_node_key IS UNIQUE",
+    "CREATE CONSTRAINT rg_entity_key_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.entity_key IS UNIQUE",
+    "CREATE CONSTRAINT rg_evidence_id_unique IF NOT EXISTS FOR (ev:Evidence) REQUIRE ev.evidence_id IS UNIQUE",
+    "CREATE INDEX rg_paper_owner_uuid_idx IF NOT EXISTS FOR (p:Paper) ON (p.owner_id, p.paper_uuid)",
+    "CREATE INDEX rg_chunk_owner_paper_gen_idx IF NOT EXISTS FOR (c:Chunk) ON (c.owner_id, c.paper_uuid, c.generation_id)",
+    "CREATE INDEX rg_entity_owner_type_norm_idx IF NOT EXISTS FOR (e:Entity) ON (e.owner_id, e.entity_type, e.normalized_name)",
+    "CREATE INDEX rg_evidence_owner_paper_gen_idx IF NOT EXISTS FOR (ev:Evidence) ON (ev.owner_id, ev.paper_uuid, ev.generation_id)",
+)
+
+_ENTERPRISE_ONLY_GRAPH_DDL: tuple[str, ...] = (
+    "CREATE CONSTRAINT rg_paper_owner_uuid_node_key IF NOT EXISTS FOR (p:Paper) REQUIRE (p.owner_id, p.paper_uuid) IS NODE KEY",
+    "CREATE CONSTRAINT rg_chunk_generation_id_not_null IF NOT EXISTS FOR (c:Chunk) REQUIRE c.generation_id IS NOT NULL",
+    "CREATE CONSTRAINT rg_evidence_generation_id_not_null IF NOT EXISTS FOR (ev:Evidence) REQUIRE ev.generation_id IS NOT NULL",
+)
+
+
+def _detect_neo4j_edition(session: Any) -> str:
+    try:
+        rows = list(session.run("CALL dbms.components() YIELD edition RETURN edition"))
+        for row in rows:
+            data = row.data() if hasattr(row, "data") else (dict(row) if isinstance(row, dict) else {})
+            edition = str(data.get("edition") or "").strip().lower()
+            if edition:
+                return edition
+    except Exception:
+        return "community"
+    return "community"
+
+
+def _ensure_neo4j_schema(session: Any) -> str:
+    for ddl in _COMMUNITY_COMPATIBLE_GRAPH_DDL:
+        res = session.run(ddl)
+        if hasattr(res, "consume"):
+            res.consume()
+    edition = _detect_neo4j_edition(session)
+    if edition in {"enterprise", "auradb"}:
+        for ddl in _ENTERPRISE_ONLY_GRAPH_DDL:
+            res = session.run(ddl)
+            if hasattr(res, "consume"):
+                res.consume()
+    return edition
+
+
+def _run_neo4j_write_tx(session: Any, work_fn: Callable[[Any], Any]) -> Any:
+    execute_write = getattr(session, "execute_write", None)
+    if callable(execute_write):
+        return execute_write(work_fn)
+    return work_fn(session)
+
+
+def _write_canonical_graph(
+    owner_id: str,
+    paper_uuid: str,
+    metadata: dict[str, Any],
+    chunks: Sequence[dict[str, Any]],
+    entities: Sequence[dict[str, Any]],
+    relations: Sequence[dict[str, Any]],
+    *,
+    generation_id: str,
+    generation_seq: int,
+    source_vector_generation_id: str,
+    graph_content_fingerprint: str | None = None,
+    extraction_version: str | None = None,
+    graph_schema_version: str | None = None,
+    driver: Any | None = None,
+    heartbeat_cb: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Write canonical 4-node, 5-relationship provenance generation in Neo4j."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid, metadata)
+    clean_gen_id = str(generation_id or "").strip()
+    if not clean_gen_id:
+        raise PipelineError("A valid graph generation_id is required.")
+    resolved_seq = (
+        generation_seq
+        if isinstance(generation_seq, int) and not isinstance(generation_seq, bool) and generation_seq >= 1
+        else (_parse_generation_seq(clean_gen_id) or 0)
+    )
+    if resolved_seq < 1:
+        raise PipelineError("A positive monotonic graph generation_seq is required.")
+    active_vgen = str(source_vector_generation_id or "").strip()
+    if not active_vgen:
+        raise PipelineError("A source_vector_generation_id is required before writing Neo4j graph generation.")
+    ext_ver = _configured_graph_extraction_version(extraction_version)
+    schema_ver = _configured_graph_schema_version(graph_schema_version)
+
+    entity_nodes, canonical_facts, sorted_tuples = _normalize_graph_facts(
+        owner_id, paper_uuid, metadata, entities, relations, chunks
+    )
+    computed_fp = graph_content_fingerprint or compute_graph_content_fingerprint(
+        owner_id,
+        paper_uuid,
+        source_vector_generation_id=active_vgen,
+        extraction_version=ext_ver,
+        graph_schema_version=schema_ver,
+        sorted_fact_tuples=sorted_tuples,
+    )
+    paper_node_key = compute_paper_node_key(owner_id, paper_uuid)
+    external_id = _extract_optional_external_id(metadata, paper_uuid=paper_uuid)
+    source_provider = _clean_optional_str(metadata.get("source_provider")) or _clean_optional_str(metadata.get("source")) or "other"
+
+    def _check_lease() -> None:
+        if heartbeat_cb is not None:
+            heartbeat_cb()
+
+    owns_driver = driver is None
+    active_driver = driver if driver is not None else _neo4j_driver()
+    try:
+        with active_driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
+            _check_lease()
+            _ensure_neo4j_schema(session)
+
+            def _tx_write(tx: Any) -> None:
+                _check_lease()
+                tx.run(
+                    "MERGE (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
+                    "SET p.paper_node_key=$paper_node_key, p.paper_id=$paper_uuid, "
+                    "p.title=$title, p.name=$title, p.source_provider=$source_provider, "
+                    "p.source_url=$source_url, p.doi=$doi, p.external_id=$external_id",
+                    owner_id=owner_id,
+                    paper_uuid=paper_uuid,
+                    paper_node_key=paper_node_key,
+                    title=_clean_optional_str(metadata.get("title")) or "Untitled paper",
+                    source_provider=source_provider,
+                    source_url=_clean_optional_str(metadata.get("source_url")),
+                    doi=_clean_optional_str(metadata.get("doi")),
+                    external_id=external_id,
+                ).consume()
+
+                chunk_key_by_cid: dict[str, str] = {}
+                for raw_chunk in chunks:
+                    c_meta = raw_chunk.get("metadata") or {}
+                    cid = _clean_optional_str(c_meta.get("chunk_id") or raw_chunk.get("id"))
+                    if not cid:
+                        continue
+                    c_idx = c_meta.get("chunk_index")
+                    chunk_index = c_idx if isinstance(c_idx, int) and not isinstance(c_idx, bool) else 0
+                    c_hash = _clean_optional_str(c_meta.get("content_hash")) or _hash_normalized_text(str(raw_chunk.get("text") or ""))
+                    c_node_key = compute_chunk_node_key(owner_id, paper_uuid, clean_gen_id, cid)
+                    chunk_key_by_cid[cid] = c_node_key
+                    _check_lease()
+                    tx.run(
+                        "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
+                        "MERGE (c:Chunk {chunk_node_key:$chunk_node_key}) "
+                        "SET c.owner_id=$owner_id, c.paper_uuid=$paper_uuid, c.generation_id=$generation_id, "
+                        "c.generation_seq=$generation_seq, c.source_vector_generation_id=$source_vector_generation_id, "
+                        "c.chunk_id=$chunk_id, c.chunk_index=$chunk_index, c.content_hash=$content_hash, "
+                        "c.page=$page, c.section=$section "
+                        "MERGE (p)-[:HAS_CHUNK]->(c)",
+                        owner_id=owner_id,
+                        paper_uuid=paper_uuid,
+                        chunk_node_key=c_node_key,
+                        generation_id=clean_gen_id,
+                        generation_seq=resolved_seq,
+                        source_vector_generation_id=active_vgen,
+                        chunk_id=cid,
+                        chunk_index=chunk_index,
+                        content_hash=c_hash,
+                        page=c_meta.get("page") if isinstance(c_meta.get("page"), int) and not isinstance(c_meta.get("page"), bool) else None,
+                        section=_clean_optional_str(c_meta.get("section")),
+                    ).consume()
+
+                for node in entity_nodes.values():
+                    _check_lease()
+                    tx.run(
+                        "MERGE (e:Entity {entity_key:$entity_key}) "
+                        "SET e.owner_id=$owner_id, e.entity_type=$entity_type, "
+                        "e.canonical_name=$canonical_name, e.name=$canonical_name, "
+                        "e.normalized_name=$normalized_name",
+                        **node,
+                    ).consume()
+
+                for fact in canonical_facts:
+                    _check_lease()
+                    ev_id = hashlib.sha256(
+                        f"{owner_id}|{paper_uuid}|{clean_gen_id}|{'|'.join(fact['fact_tuple'])}".encode("utf-8")
+                    ).hexdigest()
+                    tx.run(
+                        "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
+                        "MERGE (ev:Evidence {evidence_id:$evidence_id}) "
+                        "SET ev.owner_id=$owner_id, ev.paper_uuid=$paper_uuid, ev.generation_id=$generation_id, "
+                        "ev.generation_seq=$generation_seq, ev.source_vector_generation_id=$source_vector_generation_id, "
+                        "ev.graph_content_fingerprint=$graph_content_fingerprint, ev.chunk_id=$chunk_id, "
+                        "ev.predicate=$predicate, ev.confidence=$confidence, ev.extraction_version=$extraction_version, "
+                        "ev.graph_schema_version=$graph_schema_version, ev.evidence_text=$evidence_text, "
+                        "ev.source_kind=$source_kind "
+                        "MERGE (p)-[:HAS_EVIDENCE]->(ev)",
+                        owner_id=owner_id,
+                        paper_uuid=paper_uuid,
+                        evidence_id=ev_id,
+                        generation_id=clean_gen_id,
+                        generation_seq=resolved_seq,
+                        source_vector_generation_id=active_vgen,
+                        graph_content_fingerprint=computed_fp,
+                        chunk_id=fact["chunk_id"],
+                        predicate=fact["predicate"],
+                        confidence=fact["confidence"],
+                        extraction_version=ext_ver,
+                        graph_schema_version=schema_ver,
+                        evidence_text=fact["evidence_text"],
+                        source_kind=fact["source_kind"],
+                    ).consume()
+
+                    if fact["subject_type"] == "Paper":
+                        tx.run(
+                            "MATCH (ev:Evidence {evidence_id:$evidence_id, owner_id:$owner_id}) "
+                            "MATCH (s:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
+                            "MERGE (ev)-[:SUBJECT]->(s)",
+                            evidence_id=ev_id,
+                            owner_id=owner_id,
+                            paper_uuid=paper_uuid,
+                        ).consume()
+                    else:
+                        tx.run(
+                            "MATCH (ev:Evidence {evidence_id:$evidence_id, owner_id:$owner_id}) "
+                            "MATCH (s:Entity {entity_key:$subject_key, owner_id:$owner_id}) "
+                            "MERGE (ev)-[:SUBJECT]->(s)",
+                            evidence_id=ev_id,
+                            owner_id=owner_id,
+                            subject_key=fact["subject_key"],
+                        ).consume()
+
+                    if fact["object_type"] == "Paper":
+                        tx.run(
+                            "MATCH (ev:Evidence {evidence_id:$evidence_id, owner_id:$owner_id}) "
+                            "MATCH (o:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
+                            "MERGE (ev)-[:OBJECT]->(o)",
+                            evidence_id=ev_id,
+                            owner_id=owner_id,
+                            paper_uuid=paper_uuid,
+                        ).consume()
+                    else:
+                        tx.run(
+                            "MATCH (ev:Evidence {evidence_id:$evidence_id, owner_id:$owner_id}) "
+                            "MATCH (o:Entity {entity_key:$object_key, owner_id:$owner_id}) "
+                            "MERGE (ev)-[:OBJECT]->(o)",
+                            evidence_id=ev_id,
+                            owner_id=owner_id,
+                            object_key=fact["object_key"],
+                        ).consume()
+
+                    if fact["source_kind"] == "chunk" and fact["chunk_id"] in chunk_key_by_cid:
+                        tx.run(
+                            "MATCH (ev:Evidence {evidence_id:$evidence_id, owner_id:$owner_id}) "
+                            "MATCH (c:Chunk {chunk_node_key:$chunk_node_key, owner_id:$owner_id}) "
+                            "MERGE (ev)-[:SUPPORTED_BY]->(c)",
+                            evidence_id=ev_id,
+                            owner_id=owner_id,
+                            chunk_node_key=chunk_key_by_cid[fact["chunk_id"]],
+                        ).consume()
+
+            _run_neo4j_write_tx(session, _tx_write)
+            return {
+                "generation_id": clean_gen_id,
+                "generation_seq": resolved_seq,
+                "source_vector_generation_id": active_vgen,
+                "graph_content_fingerprint": computed_fp,
+                "extraction_version": ext_ver,
+                "graph_schema_version": schema_ver,
+                "entity_count": len(entity_nodes),
+                "relationship_count": len(canonical_facts),
+            }
+    except LeaseLostError:
+        raise
+    except Exception as exc:
+        raise PipelineError("Neo4j graph indexing failed after vector indexing; the paper remains available for retrieval and graph retry.") from exc
+    finally:
+        if owns_driver:
+            active_driver.close()
+
+
 def _write_graph(
     owner_id: str,
     metadata: dict[str, Any],
     entities: list[dict[str, Any]],
     relations: list[dict[str, Any]],
     *,
+    chunks: Sequence[dict[str, Any]] | None = None,
+    paper_uuid: str | None = None,
+    generation_id: str | None = None,
+    generation_seq: int | None = None,
+    source_vector_generation_id: str | None = None,
+    graph_content_fingerprint: str | None = None,
+    extraction_version: str | None = None,
+    graph_schema_version: str | None = None,
     heartbeat_cb: Callable[[], Any] | None = None,
-) -> None:
+) -> Any:
+    if generation_id is not None:
+        resolved_uuid = _require_canonical_paper_uuid(paper_uuid, metadata)
+        return _write_canonical_graph(
+            owner_id,
+            resolved_uuid,
+            metadata,
+            chunks or (),
+            entities,
+            relations,
+            generation_id=generation_id,
+            generation_seq=generation_seq or (_parse_generation_seq(generation_id) or 0),
+            source_vector_generation_id=source_vector_generation_id or "",
+            graph_content_fingerprint=graph_content_fingerprint,
+            extraction_version=extraction_version,
+            graph_schema_version=graph_schema_version,
+            heartbeat_cb=heartbeat_cb,
+        )
+
     owner_id = _require_owner_id(owner_id)
     paper_id = _require_paper_id(str(metadata.get("id") or ""))
     driver = _neo4j_driver()
@@ -1146,7 +2415,7 @@ def _write_graph(
                 "SET p.name=$name,p.paper_id=$paper_id,p.source_url=$source_url,"
                 "p.doi=$doi,p.owner_id=$owner_id",
                 key=paper_key, name=metadata["title"], paper_id=paper_id,
-                source_url=metadata["source_url"], doi=metadata.get("doi") or "",
+                source_url=metadata.get("source_url"), doi=metadata.get("doi") or "",
                 owner_id=owner_id,
             ).consume()
             for entity in entities:
@@ -1202,36 +2471,1470 @@ def _write_graph(
         driver.close()
 
 
+_ORIGINAL_WRITE_GRAPH = _write_graph
+
+
+class _MetadataCopyVerificationError(PipelineError):
+    """Internal signal to abort metadata-only CoW copy and fall back cleanly to full re-embedding."""
+
+
+def _build_generation_id(prefix: str, seq: int) -> str:
+    return f"{prefix}_{seq:06d}_{uuid.uuid4().hex[:16]}"
+
+
+def _build_vector_generation_id(seq: int) -> str:
+    return _build_generation_id("vgen", seq)
+
+
+def _build_graph_generation_id(seq: int) -> str:
+    return _build_generation_id("ggen", seq)
+
+
+def _coerce_finite_vector(raw_vector: Any, expected_dimension: int) -> list[float]:
+    if raw_vector is None:
+        raise _MetadataCopyVerificationError("Missing vector embedding.")
+    seq_values = raw_vector.tolist() if hasattr(raw_vector, "tolist") else raw_vector
+    if not isinstance(seq_values, Sequence) or isinstance(seq_values, (str, bytes)):
+        raise _MetadataCopyVerificationError("Invalid vector embedding container.")
+    if len(seq_values) != expected_dimension:
+        raise _MetadataCopyVerificationError(
+            f"Vector embedding dimension mismatch ({len(seq_values)} != {expected_dimension})."
+        )
+    coerced: list[float] = []
+    for val in seq_values:
+        if isinstance(val, bool) or not isinstance(val, (int, float, numbers.Real)):
+            raise _MetadataCopyVerificationError("Non-numeric vector embedding value.")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise _MetadataCopyVerificationError("Non-finite vector embedding value.")
+        coerced.append(fval)
+    return coerced
+
+
+def _assert_active_job_tx(
+    conn: sqlite3.Connection,
+    owner_id: str,
+    paper_id: str,
+    *,
+    expected_job_id: str,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    if not isinstance(expected_job_id, str) or not expected_job_id.strip():
+        raise LeaseLostError("A valid expected_job_id is required.")
+    row = conn.execute(
+        "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+        (owner_id, paper_id),
+    ).fetchone()
+    if not row:
+        raise LeaseLostError("Ingestion status record no longer exists.")
+    current = json.loads(row["data"])
+    if current.get("job_id") != expected_job_id:
+        raise LeaseLostError("Ingestion lease was replaced by a newer job.")
+    lease_exp = _parse_utc(current.get("lease_expires_at"))
+    if lease_exp is None or lease_exp <= now_utc:
+        raise LeaseLostError("Ingestion lease expired before update.")
+    grace = _configured_legacy_grace_seconds()
+    if current.get("status") not in _ACTIVE_INGESTION_STATUSES or not _is_row_active(current, now_utc, grace):
+        raise LeaseLostError("Ingestion lease is no longer active.")
+    return current
+
+
+def _write_status_row_tx(conn: sqlite3.Connection, owner_id: str, paper_id: str, current: dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT INTO paper_statuses(owner_id,paper_id,data,updated_at) "
+        "VALUES(?,?,?,CURRENT_TIMESTAMP) "
+        "ON CONFLICT(owner_id,paper_id) DO UPDATE SET "
+        "data=excluded.data,updated_at=CURRENT_TIMESTAMP",
+        (owner_id, paper_id, json.dumps(current)),
+    )
+
+
+def _allocate_pending_generation(
+    owner_id: str,
+    paper_uuid: str,
+    domain: str,
+    *,
+    expected_job_id: str,
+    lease_seconds: float | None = None,
+    extra_entry_fields: dict[str, Any] | None = None,
+) -> tuple[str, int, dict[str, Any]]:
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    ttl = _configured_lease_seconds(lease_seconds)
+    with _status_write_tx() as conn:
+        now_utc = _utc_now()
+        current = _assert_active_job_tx(
+            conn, owner_id, paper_uuid, expected_job_id=expected_job_id, now_utc=now_utc
+        )
+        next_seq = _extract_generation_snapshot_seq(current, domain) + 1
+        generation_id = _build_generation_id(cfg["prefix"], next_seq)
+        now_str = _format_utc(now_utc)
+        pending = list(current.get(cfg["pending_list_field"]) or [])
+        entry: dict[str, Any] = {
+            "generation_id": generation_id,
+            "seq": next_seq,
+            "job_id": expected_job_id,
+            "allocated_at": now_str,
+        }
+        if extra_entry_fields:
+            entry.update(extra_entry_fields)
+        pending.append(entry)
+        current[cfg["seq_field"]] = next_seq
+        current[cfg["active_pending_field"]] = generation_id
+        current[cfg["pending_list_field"]] = pending
+        current["heartbeat_at"] = now_str
+        current["lease_expires_at"] = _format_utc(now_utc + timedelta(seconds=ttl))
+        current["updated_at"] = now_str
+        _write_status_row_tx(conn, owner_id, paper_uuid, current)
+        return generation_id, next_seq, current
+
+
+def _allocate_pending_vector_generation(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    lease_seconds: float | None = None,
+) -> tuple[str, int, dict[str, Any]]:
+    return _allocate_pending_generation(
+        owner_id, paper_uuid, "vector", expected_job_id=expected_job_id, lease_seconds=lease_seconds
+    )
+
+
+def _allocate_pending_graph_generation(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    source_vector_generation_id: str,
+    lease_seconds: float | None = None,
+) -> tuple[str, int, dict[str, Any]]:
+    if not isinstance(source_vector_generation_id, str) or not source_vector_generation_id.strip():
+        raise PipelineError("A valid source_vector_generation_id is required to allocate a graph generation.")
+    return _allocate_pending_generation(
+        owner_id,
+        paper_uuid,
+        "graph",
+        expected_job_id=expected_job_id,
+        lease_seconds=lease_seconds,
+        extra_entry_fields={"source_vector_generation_id": source_vector_generation_id.strip()},
+    )
+
+
+def _retire_pending_generation(
+    owner_id: str,
+    paper_uuid: str,
+    domain: str,
+    *,
+    expected_job_id: str,
+    generation_id: str,
+    lease_seconds: float | None = None,
+) -> None:
+    """Abandon a pending generation cleanly before publication without decrementing seq."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    ttl = _configured_lease_seconds(lease_seconds)
+    with _status_write_tx() as conn:
+        now_utc = _utc_now()
+        current = _assert_active_job_tx(
+            conn, owner_id, paper_uuid, expected_job_id=expected_job_id, now_utc=now_utc
+        )
+        now_str = _format_utc(now_utc)
+        pending = list(current.get(cfg["pending_list_field"]) or [])
+        reclaimable = list(current.get(cfg["reclaimable_list_field"]) or [])
+        reclaimable_ids = {item.get("generation_id") for item in reclaimable if isinstance(item, dict)}
+        kept_pending: list[dict[str, Any]] = []
+        seq = _parse_generation_seq(generation_id) or 0
+        for item in pending:
+            if isinstance(item, dict) and item.get("generation_id") == generation_id:
+                seq = max(seq, _coerce_seq_int(item.get("seq")))
+                continue
+            if isinstance(item, dict):
+                kept_pending.append(item)
+        if generation_id not in reclaimable_ids:
+            reclaimable.append({
+                "generation_id": generation_id,
+                "seq": seq,
+                "retired_at": now_str,
+                "verified_empty_passes": 0,
+            })
+        if current.get(cfg["active_pending_field"]) == generation_id:
+            current[cfg["active_pending_field"]] = None
+        current[cfg["pending_list_field"]] = kept_pending
+        current[cfg["reclaimable_list_field"]] = reclaimable
+        current[cfg["seq_field"]] = max(_extract_generation_snapshot_seq(current, domain), seq)
+        current["heartbeat_at"] = now_str
+        current["lease_expires_at"] = _format_utc(now_utc + timedelta(seconds=ttl))
+        current["updated_at"] = now_str
+        _write_status_row_tx(conn, owner_id, paper_uuid, current)
+
+
+def _retire_pending_vector_generation(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    generation_id: str,
+    lease_seconds: float | None = None,
+) -> None:
+    _retire_pending_generation(
+        owner_id, paper_uuid, "vector", expected_job_id=expected_job_id, generation_id=generation_id, lease_seconds=lease_seconds
+    )
+
+
+def _retire_pending_graph_generation(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    generation_id: str,
+    lease_seconds: float | None = None,
+) -> None:
+    _retire_pending_generation(
+        owner_id, paper_uuid, "graph", expected_job_id=expected_job_id, generation_id=generation_id, lease_seconds=lease_seconds
+    )
+
+
+def _collect_retired_for_publish_tx(
+    current: dict[str, Any],
+    domain: str,
+    *,
+    generation_id: str,
+    expected_job_id: str,
+    now_str: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    if current.get(cfg["active_pending_field"]) != generation_id:
+        raise LeaseLostError(f"Pending {domain} generation ownership does not match current job.")
+    pending = list(current.get(cfg["pending_list_field"]) or [])
+    owns_pending = any(
+        isinstance(item, dict)
+        and item.get("generation_id") == generation_id
+        and item.get("job_id") == expected_job_id
+        for item in pending
+    )
+    if not owns_pending:
+        raise LeaseLostError(f"Pending {domain} generation was not allocated by the active job.")
+
+    reclaimable = list(current.get(cfg["reclaimable_list_field"]) or [])
+    reclaimable_ids = {item.get("generation_id") for item in reclaimable if isinstance(item, dict)}
+    retired_now: list[str] = []
+
+    old_published = _clean_optional_str(current.get(cfg["pub_id_field"]))
+    if old_published and old_published != generation_id and old_published not in reclaimable_ids:
+        reclaimable.append({
+            "generation_id": old_published,
+            "seq": _parse_generation_seq(old_published) or 0,
+            "retired_at": now_str,
+            "verified_empty_passes": 0,
+        })
+        reclaimable_ids.add(old_published)
+        retired_now.append(old_published)
+
+    for entry in pending:
+        if not isinstance(entry, dict):
+            continue
+        pgid = _clean_optional_str(entry.get("generation_id"))
+        if not pgid or pgid == generation_id:
+            continue
+        if pgid not in reclaimable_ids:
+            reclaimable.append({
+                "generation_id": pgid,
+                "seq": _coerce_seq_int(entry.get("seq")) or (_parse_generation_seq(pgid) or 0),
+                "retired_at": now_str,
+                "verified_empty_passes": 0,
+            })
+            reclaimable_ids.add(pgid)
+            retired_now.append(pgid)
+    return reclaimable, retired_now
+
+
+def _publish_vector_generation(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    generation_id: str,
+    generation_seq: int,
+    fingerprints: dict[str, str],
+    embedding_model: str,
+    embedding_dimension: int,
+    chunker_version: str,
+    chunk_count: int,
+    provider_metadata: dict[str, Any] | None = None,
+    lease_seconds: float | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Atomically publish a new vector generation under job_id + pending ownership fencing."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    ttl = _configured_lease_seconds(lease_seconds)
+    with _status_write_tx() as conn:
+        now_utc = _utc_now()
+        current = _assert_active_job_tx(
+            conn, owner_id, paper_uuid, expected_job_id=expected_job_id, now_utc=now_utc
+        )
+        now_str = _format_utc(now_utc)
+        reclaimable, retired_now = _collect_retired_for_publish_tx(
+            current, "vector", generation_id=generation_id, expected_job_id=expected_job_id, now_str=now_str
+        )
+        current.update({
+            "vector_generation_seq": max(_extract_vector_snapshot_seq(current), generation_seq),
+            "vector_generation_id": generation_id,
+            "vector_ready": True,
+            "vector_text_fingerprint": fingerprints["vector_text_fingerprint"],
+            "vector_metadata_fingerprint": fingerprints["vector_metadata_fingerprint"],
+            "vector_content_fingerprint": fingerprints["vector_content_fingerprint"],
+            "embedding_model": embedding_model,
+            "embedding_dimension": embedding_dimension,
+            "chunker_version": chunker_version,
+            "chunk_count": chunk_count,
+            "active_pending_vector_generation_id": None,
+            "pending_vector_generations": [],
+            "reclaimable_vector_generations": reclaimable,
+            "heartbeat_at": now_str,
+            "lease_expires_at": _format_utc(now_utc + timedelta(seconds=ttl)),
+            "updated_at": now_str,
+        })
+        if isinstance(provider_metadata, dict) and provider_metadata:
+            current["paper"] = provider_metadata
+        _write_status_row_tx(conn, owner_id, paper_uuid, current)
+        return current, retired_now
+
+
+def _publish_graph_generation(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    generation_id: str,
+    generation_seq: int,
+    source_vector_generation_id: str,
+    graph_content_fingerprint: str,
+    extraction_version: str,
+    graph_schema_version: str,
+    entity_count: int,
+    relationship_count: int,
+    provider_metadata: dict[str, Any] | None = None,
+    lease_seconds: float | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Atomically publish a canonical graph generation bound to its source vector generation."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    active_vgen = _clean_optional_str(source_vector_generation_id)
+    if not active_vgen:
+        raise PipelineError("Graph publication requires a non-empty source_vector_generation_id.")
+    ttl = _configured_lease_seconds(lease_seconds)
+    with _status_write_tx() as conn:
+        now_utc = _utc_now()
+        current = _assert_active_job_tx(
+            conn, owner_id, paper_uuid, expected_job_id=expected_job_id, now_utc=now_utc
+        )
+        now_str = _format_utc(now_utc)
+        reclaimable, retired_now = _collect_retired_for_publish_tx(
+            current, "graph", generation_id=generation_id, expected_job_id=expected_job_id, now_str=now_str
+        )
+        current.update({
+            "graph_generation_seq": max(_extract_graph_snapshot_seq(current), generation_seq),
+            "graph_generation_id": generation_id,
+            "source_vector_generation_id": active_vgen,
+            "graph_content_fingerprint": graph_content_fingerprint,
+            "graph_extraction_version": extraction_version,
+            "graph_schema_version": graph_schema_version,
+            "graph_ready": True,
+            "entity_count": entity_count,
+            "relationship_count": relationship_count,
+            "active_pending_graph_generation_id": None,
+            "pending_graph_generations": [],
+            "reclaimable_graph_generations": reclaimable,
+            "heartbeat_at": now_str,
+            "lease_expires_at": _format_utc(now_utc + timedelta(seconds=ttl)),
+            "updated_at": now_str,
+        })
+        if isinstance(provider_metadata, dict) and provider_metadata:
+            current["paper"] = provider_metadata
+        _write_status_row_tx(conn, owner_id, paper_uuid, current)
+        return current, retired_now
+
+
+def _is_pending_generation_protected(
+    entry: Any,
+    status_row: dict[str, Any] | None,
+    domain: str,
+    now_utc: datetime,
+    grace_seconds: float,
+) -> bool:
+    if not isinstance(status_row, dict) or not isinstance(entry, dict):
+        return False
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    gid = _clean_optional_str(entry.get("generation_id"))
+    active_pending = _clean_optional_str(status_row.get(cfg["active_pending_field"]))
+    alloc_job = _clean_optional_str(entry.get("job_id"))
+    current_job = _clean_optional_str(status_row.get("job_id"))
+    if not gid or not active_pending or not alloc_job or not current_job:
+        return False
+    if gid != active_pending or alloc_job != current_job:
+        return False
+    return _is_row_active(status_row, now_utc, grace_seconds)
+
+
+def _is_pending_vector_protected(
+    entry: Any,
+    status_row: dict[str, Any] | None,
+    now_utc: datetime,
+    grace_seconds: float,
+) -> bool:
+    return _is_pending_generation_protected(entry, status_row, "vector", now_utc, grace_seconds)
+
+
+def _is_pending_graph_protected(
+    entry: Any,
+    status_row: dict[str, Any] | None,
+    now_utc: datetime,
+    grace_seconds: float,
+) -> bool:
+    return _is_pending_generation_protected(entry, status_row, "graph", now_utc, grace_seconds)
+
+
+def _protected_generations_for_domain(
+    status_row: dict[str, Any] | None,
+    domain: str,
+    now_utc: datetime,
+    grace_seconds: float,
+) -> set[str]:
+    protected: set[str] = set()
+    if not isinstance(status_row, dict):
+        return protected
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    published = _clean_optional_str(status_row.get(cfg["pub_id_field"]))
+    if published:
+        protected.add(published)
+    for entry in status_row.get(cfg["pending_list_field"]) or []:
+        if _is_pending_generation_protected(entry, status_row, domain, now_utc, grace_seconds):
+            protected.add(str(entry["generation_id"]).strip())
+    return protected
+
+
+def _protected_vector_generations(
+    status_row: dict[str, Any] | None,
+    now_utc: datetime,
+    grace_seconds: float,
+) -> set[str]:
+    return _protected_generations_for_domain(status_row, "vector", now_utc, grace_seconds)
+
+
+def _protected_graph_generations(
+    status_row: dict[str, Any] | None,
+    now_utc: datetime,
+    grace_seconds: float,
+) -> set[str]:
+    return _protected_generations_for_domain(status_row, "graph", now_utc, grace_seconds)
+
+
+def _pre_delete_generation_recheck(
+    owner_id: str,
+    paper_uuid: str,
+    domain: str,
+    target_generation_id: str,
+    *,
+    legacy_grace_seconds: float | None = None,
+) -> bool:
+    """Re-verify inside BEGIN IMMEDIATE that target_generation_id is unprotected right before delete."""
+    grace = _configured_legacy_grace_seconds(legacy_grace_seconds)
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    with _status_write_tx() as conn:
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_uuid),
+        ).fetchone()
+        if not row:
+            return True
+        fresh = json.loads(row["data"])
+        now_utc = _utc_now()
+        protected = _protected_generations_for_domain(fresh, domain, now_utc, grace)
+        if target_generation_id in protected:
+            return False
+
+        now_str = _format_utc(now_utc)
+        pending = list(fresh.get(cfg["pending_list_field"]) or [])
+        reclaimable = list(fresh.get(cfg["reclaimable_list_field"]) or [])
+        reclaimable_by_gid = {
+            str(item["generation_id"]).strip(): item
+            for item in reclaimable
+            if isinstance(item, dict) and _clean_optional_str(item.get("generation_id"))
+        }
+        seq = _parse_generation_seq(target_generation_id) or 0
+        kept_pending: list[dict[str, Any]] = []
+        for entry in pending:
+            if isinstance(entry, dict) and _clean_optional_str(entry.get("generation_id")) == target_generation_id:
+                seq = max(seq, _coerce_seq_int(entry.get("seq")))
+                continue
+            if isinstance(entry, dict):
+                kept_pending.append(entry)
+
+        if target_generation_id not in reclaimable_by_gid:
+            reclaimable.append({
+                "generation_id": target_generation_id,
+                "seq": seq,
+                "retired_at": now_str,
+                "verified_empty_passes": 0,
+            })
+        else:
+            reclaimable_by_gid[target_generation_id]["verified_empty_passes"] = 0
+
+        if fresh.get(cfg["active_pending_field"]) == target_generation_id:
+            fresh[cfg["active_pending_field"]] = None
+        fresh[cfg["pending_list_field"]] = kept_pending
+        fresh[cfg["reclaimable_list_field"]] = reclaimable
+        fresh[cfg["seq_field"]] = max(_extract_generation_snapshot_seq(fresh, domain), seq)
+        _write_status_row_tx(conn, owner_id, paper_uuid, fresh)
+        return True
+
+
+def _pre_delete_vector_recheck(
+    owner_id: str,
+    paper_uuid: str,
+    target_generation_id: str,
+    *,
+    legacy_grace_seconds: float | None = None,
+) -> bool:
+    return _pre_delete_generation_recheck(
+        owner_id, paper_uuid, "vector", target_generation_id, legacy_grace_seconds=legacy_grace_seconds
+    )
+
+
+def _pre_delete_graph_recheck(
+    owner_id: str,
+    paper_uuid: str,
+    target_generation_id: str,
+    *,
+    legacy_grace_seconds: float | None = None,
+) -> bool:
+    return _pre_delete_generation_recheck(
+        owner_id, paper_uuid, "graph", target_generation_id, legacy_grace_seconds=legacy_grace_seconds
+    )
+
+
+def _delete_vector_generation_in_chroma(
+    collection: Any,
+    owner_id: str,
+    paper_uuid: str,
+    target_generation_id: str,
+) -> None:
+    collection.delete(
+        where={
+            "$and": [
+                {"owner_id": owner_id},
+                {"paper_uuid": paper_uuid},
+                {"generation_id": target_generation_id},
+            ]
+        }
+    )
+
+
+def _delete_graph_generation_in_neo4j(
+    driver: Any,
+    owner_id: str,
+    paper_uuid: str,
+    target_generation_id: str,
+) -> None:
+    """Two-statement ACID stale graph generation cleanup (removes Chunks even if Evidence == 0)."""
+    def _tx_delete(tx: Any) -> None:
+        r1 = tx.run(
+            "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-[:HAS_EVIDENCE]->"
+            "(ev:Evidence {owner_id:$owner_id, paper_uuid:$paper_uuid, generation_id:$obsolete_gen}) "
+            "DETACH DELETE ev",
+            owner_id=owner_id,
+            paper_uuid=paper_uuid,
+            obsolete_gen=target_generation_id,
+        )
+        if hasattr(r1, "consume"):
+            r1.consume()
+        r2 = tx.run(
+            "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-[:HAS_CHUNK]->"
+            "(c:Chunk {owner_id:$owner_id, paper_uuid:$paper_uuid, generation_id:$obsolete_gen}) "
+            "DETACH DELETE c",
+            owner_id=owner_id,
+            paper_uuid=paper_uuid,
+            obsolete_gen=target_generation_id,
+        )
+        if hasattr(r2, "consume"):
+            r2.consume()
+
+    with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
+        _run_neo4j_write_tx(session, _tx_delete)
+
+
+def _list_remote_vector_generations(
+    collection: Any,
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    page_size: int = 200,
+) -> dict[str, int | None]:
+    """Paginate ChromaDB records for (owner_id, paper_uuid) and discover distinct generation_ids."""
+    discovered: dict[str, int | None] = {}
+    offset = 0
+    step = max(1, int(page_size))
+    where = {"$and": [{"owner_id": owner_id}, {"paper_uuid": paper_uuid}]}
+    while True:
+        page = collection.get(
+            where=where,
+            limit=step,
+            offset=offset,
+            include=["metadatas"],
+        )
+        ids = page.get("ids") or []
+        metas = page.get("metadatas") or []
+        for idx, meta in enumerate(metas):
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("owner_id") != owner_id or meta.get("paper_uuid") != paper_uuid:
+                continue
+            gid = _clean_optional_str(meta.get("generation_id"))
+            if not gid:
+                continue
+            raw_seq = meta.get("generation_seq")
+            gseq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1 else _parse_generation_seq(gid)
+            prev = discovered.get(gid)
+            if prev is None or (gseq is not None and gseq > prev):
+                discovered[gid] = gseq
+        if len(ids) < step:
+            break
+        offset += len(ids)
+    return discovered
+
+
+def _list_remote_graph_generations(
+    driver: Any,
+    owner_id: str,
+    paper_uuid: str,
+) -> dict[str, int | None]:
+    """Scan Neo4j (:Chunk|:Evidence) nodes for (owner_id, paper_uuid) to discover live generations."""
+    discovered: dict[str, int | None] = {}
+    with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
+        rows = session.run(
+            "MATCH (n) WHERE (n:Chunk OR n:Evidence) "
+            "AND n.owner_id=$owner_id AND n.paper_uuid=$paper_uuid "
+            "RETURN DISTINCT n.generation_id AS gid, n.generation_seq AS gseq",
+            owner_id=owner_id,
+            paper_uuid=paper_uuid,
+        )
+        for row in rows:
+            data = row.data() if hasattr(row, "data") else (dict(row) if isinstance(row, dict) else {})
+            gid = _clean_optional_str(data.get("gid"))
+            if not gid:
+                continue
+            raw_seq = data.get("gseq")
+            gseq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1 else _parse_generation_seq(gid)
+            prev = discovered.get(gid)
+            if prev is None or (gseq is not None and gseq > prev):
+                discovered[gid] = gseq
+    return discovered
+
+
+def _finalize_reclaimable_generation_tracking(
+    owner_id: str,
+    paper_uuid: str,
+    domain: str,
+    *,
+    live_remote_generations: set[str],
+    protected_generations: set[str],
+    reclaim_grace_seconds: float,
+) -> list[str]:
+    """Advance delayed-confirm counters and prune verified-empty retired entries after grace."""
+    pruned: list[str] = []
+    cfg = _GENERATION_DOMAIN_CONFIG[domain]
+    with _status_write_tx() as conn:
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_uuid),
+        ).fetchone()
+        if not row:
+            return pruned
+        current = json.loads(row["data"])
+        reclaimable = list(current.get(cfg["reclaimable_list_field"]) or [])
+        if not reclaimable:
+            return pruned
+        now_utc = _utc_now()
+        now_str = _format_utc(now_utc)
+        kept: list[dict[str, Any]] = []
+        changed = False
+        for entry in reclaimable:
+            if not isinstance(entry, dict):
+                changed = True
+                continue
+            gid = _clean_optional_str(entry.get("generation_id"))
+            if not gid:
+                changed = True
+                continue
+            if gid in protected_generations:
+                changed = True
+                continue
+            if gid in live_remote_generations:
+                if entry.get("verified_empty_passes", 0) != 0:
+                    entry = dict(entry, verified_empty_passes=0)
+                    changed = True
+                kept.append(entry)
+                continue
+            retired_dt = _parse_utc(entry.get("retired_at")) or now_utc
+            elapsed = (now_utc - retired_dt).total_seconds()
+            if elapsed >= reclaim_grace_seconds:
+                passes = _coerce_seq_int(entry.get("verified_empty_passes")) + 1
+                if passes >= 1:
+                    pruned.append(gid)
+                    changed = True
+                    continue
+                entry = dict(entry, verified_empty_passes=passes, retired_at=entry.get("retired_at") or now_str)
+                changed = True
+            kept.append(entry)
+        if changed:
+            current[cfg["reclaimable_list_field"]] = kept
+            _write_status_row_tx(conn, owner_id, paper_uuid, current)
+    return pruned
+
+
+def _finalize_reclaimable_vector_tracking(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    live_remote_generations: set[str],
+    protected_generations: set[str],
+    reclaim_grace_seconds: float,
+) -> list[str]:
+    return _finalize_reclaimable_generation_tracking(
+        owner_id,
+        paper_uuid,
+        "vector",
+        live_remote_generations=live_remote_generations,
+        protected_generations=protected_generations,
+        reclaim_grace_seconds=reclaim_grace_seconds,
+    )
+
+
+def _finalize_reclaimable_graph_tracking(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    live_remote_generations: set[str],
+    protected_generations: set[str],
+    reclaim_grace_seconds: float,
+) -> list[str]:
+    return _finalize_reclaimable_generation_tracking(
+        owner_id,
+        paper_uuid,
+        "graph",
+        live_remote_generations=live_remote_generations,
+        protected_generations=protected_generations,
+        reclaim_grace_seconds=reclaim_grace_seconds,
+    )
+
+
+def _reconcile_domain_generations(
+    owner_id: str,
+    paper_uuid: str,
+    domain: str,
+    *,
+    list_remote_fn: Callable[[], dict[str, int | None]],
+    delete_remote_fn: Callable[[str], None],
+    grace_seconds: float | None = None,
+    before_delete_cb: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    legacy_grace = _configured_legacy_grace_seconds()
+    reclaim_grace = _configured_reclaim_grace_seconds(grace_seconds)
+
+    snapshot = get_ingestion_status(owner_id, paper_uuid)
+    now_utc = _utc_now()
+    snapshot_seq = _extract_generation_snapshot_seq(snapshot, domain)
+    protected = _protected_generations_for_domain(snapshot, domain, now_utc, legacy_grace)
+    discovered = list_remote_fn()
+
+    candidates: list[str] = []
+    skipped: list[str] = []
+    for gid, gseq in sorted(discovered.items(), key=lambda item: (item[1] or 0, item[0])):
+        if gid in protected:
+            continue
+        if gseq is not None and gseq > snapshot_seq:
+            protected.add(gid)
+            continue
+        if gseq is None and snapshot is None:
+            protected.add(gid)
+            continue
+        candidates.append(gid)
+
+    deleted: list[str] = []
+    for target_gen in candidates:
+        if before_delete_cb is not None:
+            before_delete_cb(target_gen)
+        if not _pre_delete_generation_recheck(owner_id, paper_uuid, domain, target_gen, legacy_grace_seconds=legacy_grace):
+            skipped.append(target_gen)
+            protected.add(target_gen)
+            continue
+        delete_remote_fn(target_gen)
+        deleted.append(target_gen)
+
+    post_scan = list_remote_fn()
+    fresh_status = get_ingestion_status(owner_id, paper_uuid)
+    fresh_protected = _protected_generations_for_domain(fresh_status, domain, _utc_now(), legacy_grace)
+    pruned = _finalize_reclaimable_generation_tracking(
+        owner_id,
+        paper_uuid,
+        domain,
+        live_remote_generations=set(post_scan.keys()),
+        protected_generations=fresh_protected,
+        reclaim_grace_seconds=reclaim_grace,
+    )
+    return {
+        "owner_id": owner_id,
+        "paper_uuid": paper_uuid,
+        "snapshot_seq": snapshot_seq,
+        "discovered_generations": sorted(discovered.keys()),
+        "protected_generations": sorted(protected),
+        "deleted_generations": deleted,
+        "skipped_generations": skipped,
+        "remaining_generations": sorted(post_scan.keys()),
+        "pruned_reclaimable_generations": pruned,
+    }
+
+
+def reconcile_vector_generations(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    collection: Any | None = None,
+    grace_seconds: float | None = None,
+    page_size: int = 200,
+    before_delete_cb: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Discover and idempotently reclaim unprotected ChromaDB vector generations for one paper."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    coll = collection if collection is not None else _chroma_collection()
+    return _reconcile_domain_generations(
+        owner_id,
+        paper_uuid,
+        "vector",
+        list_remote_fn=lambda: _list_remote_vector_generations(coll, owner_id, paper_uuid, page_size=page_size),
+        delete_remote_fn=lambda gid: _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, gid),
+        grace_seconds=grace_seconds,
+        before_delete_cb=before_delete_cb,
+    )
+
+
+def reconcile_graph_generations(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    driver: Any | None = None,
+    grace_seconds: float | None = None,
+    before_delete_cb: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Discover and idempotently reclaim unprotected Neo4j graph generations for one paper."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    owns_driver = driver is None
+    active_driver = driver if driver is not None else _neo4j_driver()
+    try:
+        return _reconcile_domain_generations(
+            owner_id,
+            paper_uuid,
+            "graph",
+            list_remote_fn=lambda: _list_remote_graph_generations(active_driver, owner_id, paper_uuid),
+            delete_remote_fn=lambda gid: _delete_graph_generation_in_neo4j(active_driver, owner_id, paper_uuid, gid),
+            grace_seconds=grace_seconds,
+            before_delete_cb=before_delete_cb,
+        )
+    finally:
+        if owns_driver:
+            active_driver.close()
+
+
+def _try_extract_verified_cow_vectors(
+    collection: Any,
+    *,
+    owner_id: str,
+    paper_uuid: str,
+    source_generation_id: str,
+    ordered_chunks: Sequence[dict[str, Any]],
+    expected_source_metadata_fingerprint: str | None,
+    expected_model: str,
+    expected_dimension: int,
+    expected_chunker_version: str,
+    page_size: int = 500,
+) -> list[list[float]]:
+    """Paginate, align by chunk_index, cryptographically verify, and extract reusable vectors."""
+    if not source_generation_id or not expected_source_metadata_fingerprint:
+        raise _MetadataCopyVerificationError("Missing source generation or prior metadata fingerprint.")
+
+    aligned_records: list[tuple[str, list[float], str, dict[str, Any]]] = []
+    seen_indices: set[int] = set()
+    offset = 0
+    step = max(1, int(page_size))
+    where = {
+        "$and": [
+            {"owner_id": owner_id},
+            {"paper_uuid": paper_uuid},
+            {"generation_id": source_generation_id},
+        ]
+    }
+
+    while True:
+        page = collection.get(
+            where=where,
+            limit=step,
+            offset=offset,
+            include=["embeddings", "documents", "metadatas"],
+        )
+        ids = page.get("ids")
+        raw_embeddings = page.get("embeddings")
+        documents = page.get("documents")
+        metadatas = page.get("metadatas")
+        if ids is None or raw_embeddings is None or documents is None or metadatas is None:
+            raise _MetadataCopyVerificationError("Source ChromaDB response omitted required fields.")
+        embeddings = raw_embeddings.tolist() if hasattr(raw_embeddings, "tolist") else list(raw_embeddings)
+        if not (len(ids) == len(embeddings) == len(documents) == len(metadatas)):
+            raise _MetadataCopyVerificationError("Source ChromaDB page returned misaligned record lengths.")
+        if not ids:
+            break
+        for src_id, raw_emb, src_doc, src_meta in zip(ids, embeddings, documents, metadatas):
+            if not isinstance(src_id, str) or not src_id or not isinstance(src_doc, str) or not isinstance(src_meta, dict):
+                raise _MetadataCopyVerificationError("Corrupt source record shape in ChromaDB.")
+            cidx = src_meta.get("chunk_index")
+            if isinstance(cidx, bool) or not isinstance(cidx, int) or cidx < 0:
+                raise _MetadataCopyVerificationError(f"Invalid source chunk_index '{cidx}'.")
+            if cidx in seen_indices:
+                raise _MetadataCopyVerificationError(f"Duplicate source chunk_index '{cidx}'.")
+            seen_indices.add(cidx)
+            coerced_vec = _coerce_finite_vector(raw_emb, expected_dimension)
+            aligned_records.append((src_id, coerced_vec, src_doc, src_meta))
+        if len(ids) < step:
+            break
+        offset += len(ids)
+
+    expected_count = len(ordered_chunks)
+    if len(aligned_records) != expected_count:
+        raise _MetadataCopyVerificationError(
+            f"Source chunk count mismatch ({len(aligned_records)} != {expected_count})."
+        )
+    if seen_indices != set(range(expected_count)):
+        raise _MetadataCopyVerificationError("Source chunk indices do not cover contiguous 0..N-1 range.")
+
+    aligned_records.sort(key=lambda item: int(item[3]["chunk_index"]))
+    extracted_vectors: list[list[float]] = []
+    for expected_chunk, (src_id, src_vec, src_doc, src_meta) in zip(ordered_chunks, aligned_records):
+        expected_meta = expected_chunk["metadata"]
+        if src_meta.get("owner_id") != owner_id or src_meta.get("paper_uuid") != paper_uuid:
+            raise _MetadataCopyVerificationError("Source record ownership mismatch.")
+        if src_meta.get("generation_id") != source_generation_id:
+            raise _MetadataCopyVerificationError("Source record generation mismatch.")
+        if src_meta.get("chunk_id") != expected_meta["chunk_id"]:
+            raise _MetadataCopyVerificationError("Source record chunk_id mismatch.")
+        if _hash_normalized_text(src_doc) != expected_meta["content_hash"] or src_meta.get("content_hash") != expected_meta["content_hash"]:
+            raise _MetadataCopyVerificationError("Source document content_hash verification failed.")
+        if src_meta.get("metadata_fingerprint") != expected_source_metadata_fingerprint:
+            raise _MetadataCopyVerificationError("Source metadata_fingerprint does not match prior published state.")
+        if src_meta.get("chunker_version") != expected_chunker_version:
+            raise _MetadataCopyVerificationError("Source chunker_version mismatch.")
+        if src_meta.get("embedding_model") != expected_model:
+            raise _MetadataCopyVerificationError("Source embedding_model mismatch.")
+        src_dim = src_meta.get("embedding_dimension")
+        if isinstance(src_dim, bool) or not isinstance(src_dim, int) or src_dim != expected_dimension:
+            raise _MetadataCopyVerificationError("Source embedding_dimension metadata mismatch.")
+        expected_src_record_id = compute_vector_record_id(
+            owner_id, paper_uuid, source_generation_id, expected_meta["chunk_id"]
+        )
+        if src_id != expected_src_record_id:
+            raise _MetadataCopyVerificationError("Source physical vector_record_id mismatch.")
+        extracted_vectors.append(src_vec)
+    return extracted_vectors
+
+
+def _published_generation_healthy_in_chroma(
+    collection: Any,
+    *,
+    owner_id: str,
+    paper_uuid: str,
+    generation_id: str,
+    expected_chunk_count: int,
+) -> bool:
+    if expected_chunk_count <= 0 or not generation_id:
+        return False
+    res = collection.get(
+        where={
+            "$and": [
+                {"owner_id": owner_id},
+                {"paper_uuid": paper_uuid},
+                {"generation_id": generation_id},
+            ]
+        },
+        limit=expected_chunk_count + 1,
+        include=["metadatas"],
+    )
+    ids = res.get("ids") or []
+    return len(ids) == expected_chunk_count
+
+
+def _build_chroma_chunk_metadata(
+    raw_meta: dict[str, Any],
+    *,
+    owner_id: str,
+    paper_uuid: str,
+    generation_id: str,
+    generation_seq: int,
+    content_fingerprint: str,
+    text_fingerprint: str,
+    metadata_fingerprint: str,
+    chunker_version: str,
+    embedding_model: str,
+    embedding_dimension: int,
+) -> dict[str, Any]:
+    content_hash = _clean_optional_str(raw_meta.get("content_hash"))
+    chunk_index = raw_meta.get("chunk_index")
+    if not content_hash or isinstance(chunk_index, bool) or not isinstance(chunk_index, int):
+        raise PipelineError("Canonical vector chunk metadata requires content_hash and int chunk_index.")
+    chunk_id = _clean_optional_str(raw_meta.get("chunk_id")) or compute_chunk_id(
+        owner_id,
+        paper_uuid,
+        chunker_version=chunker_version,
+        chunk_index=chunk_index,
+        content_hash=content_hash,
+    )
+    external_id = _extract_optional_external_id(raw_meta, paper_uuid=paper_uuid)
+    source_type = _clean_optional_str(raw_meta.get("source_type")) or _resolve_paper_source_type(raw_meta)
+    candidate: dict[str, Any] = {
+        "owner_id": owner_id,
+        "paper_uuid": paper_uuid,
+        "paper_id": paper_uuid,
+        "generation_id": generation_id,
+        "generation_seq": generation_seq,
+        "content_fingerprint": content_fingerprint,
+        "text_fingerprint": text_fingerprint,
+        "metadata_fingerprint": metadata_fingerprint,
+        "chunk_id": chunk_id,
+        "chunk_index": chunk_index,
+        "source_type": source_type,
+        "content_hash": content_hash,
+        "chunker_version": chunker_version,
+        "embedding_model": embedding_model,
+        "embedding_dimension": embedding_dimension,
+        "external_id": external_id,
+        "source_url": _clean_optional_str(raw_meta.get("source_url")),
+        "title": _clean_optional_str(raw_meta.get("title")),
+        "doi": _clean_optional_str(raw_meta.get("doi")),
+        "page": raw_meta.get("page") if isinstance(raw_meta.get("page"), int) and not isinstance(raw_meta.get("page"), bool) else None,
+        "section": _clean_optional_str(raw_meta.get("section")),
+        "access_type": _clean_optional_str(raw_meta.get("access_type")),
+    }
+    return {k: v for k, v in candidate.items() if v is not None}
+
+
 def _index_chunks(
     owner_id: str,
     chunks: list[dict[str, Any]],
     *,
+    paper_uuid: str | None = None,
+    generation_id: str | None = None,
+    generation_seq: int | None = None,
+    fingerprints: dict[str, str] | None = None,
+    provider_metadata: dict[str, Any] | None = None,
+    chunker_version: str | None = None,
+    embedding_model: str | None = None,
+    embedding_dimension: int | None = None,
+    embeddings_override: Sequence[Sequence[float]] | None = None,
+    collection: Any | None = None,
     heartbeat_cb: Callable[[], Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
+    """Embed (unless verified embeddings_override supplied) and upsert canonical generation chunks."""
     owner_id = _require_owner_id(owner_id)
     if not chunks:
         raise PipelineError("No indexable text chunks were produced.")
-    provider = EmbeddingProvider()
-    collection = _chroma_collection()
-    for start in range(0, len(chunks), 64):
-        batch = chunks[start:start + 64]
-        vectors = provider.embed([chunk["text"] for chunk in batch])
-        metadatas = []
+    active_chunker = _configured_chunker_version(chunker_version)
+    first_meta = dict(chunks[0].get("metadata") or {})
+    canonical_paper_uuid = _require_canonical_paper_uuid(
+        paper_uuid or first_meta.get("paper_uuid") or first_meta.get("paper_id"),
+        provider_metadata or first_meta,
+    )
+    if not isinstance(generation_id, str) or not generation_id.strip():
+        raise PipelineError("A valid physical vector generation_id is required for ChromaDB indexing.")
+    clean_gen_id = generation_id.strip()
+    resolved_seq = (
+        generation_seq
+        if isinstance(generation_seq, int) and not isinstance(generation_seq, bool) and generation_seq >= 1
+        else (_parse_generation_seq(clean_gen_id) or 0)
+    )
+    if resolved_seq < 1:
+        raise PipelineError("A positive monotonic generation_seq is required for ChromaDB indexing.")
+
+    ordered_chunks = _prepare_ordered_vector_chunks(
+        owner_id,
+        canonical_paper_uuid,
+        chunks,
+        chunker_version=active_chunker,
+        provider_metadata=provider_metadata,
+    )
+    provider = None if embeddings_override is not None else EmbeddingProvider()
+    active_model = (
+        embedding_model
+        or (provider.model if provider is not None else os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"))
+    ).strip()
+    active_dim = _configured_embedding_dimension(
+        active_model,
+        embedding_dimension if embedding_dimension is not None else (provider.dimension if provider is not None else None),
+    )
+    fps = fingerprints or compute_vector_fingerprints(
+        owner_id,
+        canonical_paper_uuid,
+        ordered_chunks,
+        provider_metadata=provider_metadata,
+        chunker_version=active_chunker,
+        embedding_model=active_model,
+        embedding_dimension=active_dim,
+    )
+    coll = collection if collection is not None else _chroma_collection(
+        expected_model=active_model,
+        expected_dimension=active_dim,
+    )
+    if embeddings_override is not None and len(embeddings_override) != len(ordered_chunks):
+        raise PipelineError("Override embedding count does not match chunk count.")
+
+    for start in range(0, len(ordered_chunks), 64):
+        batch = ordered_chunks[start:start + 64]
+        if embeddings_override is not None:
+            vectors = [
+                _coerce_finite_vector(vec, active_dim)
+                for vec in embeddings_override[start:start + 64]
+            ]
+        else:
+            assert provider is not None
+            raw_vectors = provider.embed([chunk["text"] for chunk in batch])
+            if len(raw_vectors) != len(batch):
+                raise PipelineError("The embedding provider returned an invalid vector batch size.")
+            vectors = [_coerce_finite_vector(vec, active_dim) for vec in raw_vectors]
+
+        record_ids: list[str] = []
+        metadatas: list[dict[str, Any]] = []
         for chunk in batch:
-            raw_meta = dict(chunk.get("metadata") or {})
-            paper_id = _require_paper_id(str(raw_meta.get("paper_id") or ""))
-            cleaned_meta = {k: v for k, v in raw_meta.items() if v is not None}
-            cleaned_meta["paper_id"] = paper_id
-            cleaned_meta["owner_id"] = owner_id
-            metadatas.append(cleaned_meta)
+            meta = _build_chroma_chunk_metadata(
+                chunk["metadata"],
+                owner_id=owner_id,
+                paper_uuid=canonical_paper_uuid,
+                generation_id=clean_gen_id,
+                generation_seq=resolved_seq,
+                content_fingerprint=fps["vector_content_fingerprint"],
+                text_fingerprint=fps["vector_text_fingerprint"],
+                metadata_fingerprint=fps["vector_metadata_fingerprint"],
+                chunker_version=active_chunker,
+                embedding_model=active_model,
+                embedding_dimension=active_dim,
+            )
+            metadatas.append(meta)
+            record_ids.append(
+                compute_vector_record_id(owner_id, canonical_paper_uuid, clean_gen_id, meta["chunk_id"])
+            )
         if heartbeat_cb is not None:
             heartbeat_cb()
-        collection.upsert(
-            ids=[chunk["id"] for chunk in batch],
+        coll.upsert(
+            ids=record_ids,
             documents=[chunk["text"] for chunk in batch],
             metadatas=metadatas,
             embeddings=vectors,
         )
+    return {
+        "generation_id": clean_gen_id,
+        "generation_seq": resolved_seq,
+        "chunk_count": len(ordered_chunks),
+        **fps,
+    }
+
+
+_ORIGINAL_INDEX_CHUNKS = _index_chunks
+
+
+def _execute_canonical_vector_stage(
+    *,
+    owner_id: str,
+    paper_uuid: str,
+    job_id: str,
+    chunks: list[dict[str, Any]],
+    provider_metadata: dict[str, Any],
+    lease_seconds: float,
+    heartbeat_cb: Callable[[], Any] | None,
+    force_rebuild: bool = False,
+) -> list[dict[str, Any]]:
+    """Run CoW vector stage: exact reuse, verified zero-reembed metadata copy, or full build."""
+    active_chunker = _configured_chunker_version()
+    ordered_chunks = _prepare_ordered_vector_chunks(
+        owner_id,
+        paper_uuid,
+        chunks,
+        chunker_version=active_chunker,
+        provider_metadata=provider_metadata,
+    )
+    provider_probe = EmbeddingProvider()
+    active_model = (_clean_optional_str(getattr(provider_probe, "model", None)) or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    probe_dim = getattr(provider_probe, "dimension", None)
+    active_dim = _configured_embedding_dimension(
+        active_model,
+        probe_dim if isinstance(probe_dim, int) and not isinstance(probe_dim, bool) and probe_dim > 0 else None,
+    )
+    fps = compute_vector_fingerprints(
+        owner_id,
+        paper_uuid,
+        ordered_chunks,
+        provider_metadata=provider_metadata,
+        chunker_version=active_chunker,
+        embedding_model=active_model,
+        embedding_dimension=active_dim,
+    )
+    coll = _chroma_collection(expected_model=active_model, expected_dimension=active_dim)
+    status_row = get_ingestion_status(owner_id, paper_uuid) or {}
+
+    published_vgen = _clean_optional_str(status_row.get("vector_generation_id"))
+    published_text_fp = _clean_optional_str(status_row.get("vector_text_fingerprint"))
+    published_meta_fp = _clean_optional_str(status_row.get("vector_metadata_fingerprint"))
+    same_text = (
+        not force_rebuild
+        and bool(status_row.get("vector_ready"))
+        and bool(published_vgen)
+        and published_text_fp == fps["vector_text_fingerprint"]
+    )
+    if same_text and published_meta_fp == fps["vector_metadata_fingerprint"]:
+        if published_vgen and _published_generation_healthy_in_chroma(
+            coll,
+            owner_id=owner_id,
+            paper_uuid=paper_uuid,
+            generation_id=published_vgen,
+            expected_chunk_count=len(ordered_chunks),
+        ):
+            return ordered_chunks
+
+    embeddings_override: list[list[float]] | None = None
+    if same_text and published_vgen and published_meta_fp != fps["vector_metadata_fingerprint"]:
+        cow_vgen, cow_seq, _ = _allocate_pending_vector_generation(
+            owner_id, paper_uuid, expected_job_id=job_id, lease_seconds=lease_seconds
+        )
+        try:
+            embeddings_override = _try_extract_verified_cow_vectors(
+                coll,
+                owner_id=owner_id,
+                paper_uuid=paper_uuid,
+                source_generation_id=published_vgen,
+                ordered_chunks=ordered_chunks,
+                expected_source_metadata_fingerprint=published_meta_fp,
+                expected_model=active_model,
+                expected_dimension=active_dim,
+                expected_chunker_version=active_chunker,
+            )
+            _index_chunks(
+                owner_id,
+                ordered_chunks,
+                paper_uuid=paper_uuid,
+                generation_id=cow_vgen,
+                generation_seq=cow_seq,
+                fingerprints=fps,
+                provider_metadata=provider_metadata,
+                chunker_version=active_chunker,
+                embedding_model=active_model,
+                embedding_dimension=active_dim,
+                embeddings_override=embeddings_override,
+                collection=coll,
+                heartbeat_cb=heartbeat_cb,
+            )
+            _, retired_now = _publish_vector_generation(
+                owner_id,
+                paper_uuid,
+                expected_job_id=job_id,
+                generation_id=cow_vgen,
+                generation_seq=cow_seq,
+                fingerprints=fps,
+                embedding_model=active_model,
+                embedding_dimension=active_dim,
+                chunker_version=active_chunker,
+                chunk_count=len(ordered_chunks),
+                provider_metadata=provider_metadata,
+                lease_seconds=lease_seconds,
+            )
+            for old_gen in retired_now:
+                if _pre_delete_vector_recheck(owner_id, paper_uuid, old_gen):
+                    _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, old_gen)
+            return ordered_chunks
+        except _MetadataCopyVerificationError:
+            # Abort metadata copy cleanly before publication; abandon cow_vgen and fall back to full embed.
+            _retire_pending_vector_generation(
+                owner_id,
+                paper_uuid,
+                expected_job_id=job_id,
+                generation_id=cow_vgen,
+                lease_seconds=lease_seconds,
+            )
+
+    full_vgen, full_seq, _ = _allocate_pending_vector_generation(
+        owner_id, paper_uuid, expected_job_id=job_id, lease_seconds=lease_seconds
+    )
+    _index_chunks(
+        owner_id,
+        ordered_chunks,
+        paper_uuid=paper_uuid,
+        generation_id=full_vgen,
+        generation_seq=full_seq,
+        fingerprints=fps,
+        provider_metadata=provider_metadata,
+        chunker_version=active_chunker,
+        embedding_model=active_model,
+        embedding_dimension=active_dim,
+        collection=coll,
+        heartbeat_cb=heartbeat_cb,
+    )
+    _, retired_now = _publish_vector_generation(
+        owner_id,
+        paper_uuid,
+        expected_job_id=job_id,
+        generation_id=full_vgen,
+        generation_seq=full_seq,
+        fingerprints=fps,
+        embedding_model=active_model,
+        embedding_dimension=active_dim,
+        chunker_version=active_chunker,
+        chunk_count=len(ordered_chunks),
+        provider_metadata=provider_metadata,
+        lease_seconds=lease_seconds,
+    )
+    for old_gen in retired_now:
+        if _pre_delete_vector_recheck(owner_id, paper_uuid, old_gen):
+            _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, old_gen)
+    return ordered_chunks
+
+
+def _published_graph_generation_healthy_in_neo4j(
+    driver: Any,
+    *,
+    owner_id: str,
+    paper_uuid: str,
+    generation_id: str,
+) -> bool:
+    if not generation_id:
+        return False
+    try:
+        with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
+            rows = list(
+                session.run(
+                    "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-"
+                    "[:HAS_CHUNK|:HAS_EVIDENCE]->(n {owner_id:$owner_id, paper_uuid:$paper_uuid, generation_id:$generation_id}) "
+                    "RETURN count(n) AS cnt LIMIT 1",
+                    owner_id=owner_id,
+                    paper_uuid=paper_uuid,
+                    generation_id=generation_id,
+                )
+            )
+            if not rows:
+                return False
+            data = rows[0].data() if hasattr(rows[0], "data") else dict(rows[0])
+            return int(data.get("cnt") or 0) > 0
+    except Exception:
+        return False
+
+
+def _execute_canonical_graph_stage(
+    *,
+    owner_id: str,
+    paper_uuid: str,
+    job_id: str,
+    chunks: Sequence[dict[str, Any]],
+    provider_metadata: dict[str, Any],
+    entities: Sequence[dict[str, Any]],
+    relations: Sequence[dict[str, Any]],
+    source_vector_generation_id: str,
+    lease_seconds: float,
+    heartbeat_cb: Callable[[], Any] | None,
+    force_rebuild: bool = False,
+) -> dict[str, Any]:
+    """Run canonical CoW graph stage: causal fingerprint check, reuse, or transactional publish."""
+    ext_ver = _configured_graph_extraction_version()
+    schema_ver = _configured_graph_schema_version()
+    entity_nodes, canonical_facts, sorted_tuples = _normalize_graph_facts(
+        owner_id, paper_uuid, provider_metadata, entities, relations, chunks
+    )
+    computed_fp = compute_graph_content_fingerprint(
+        owner_id,
+        paper_uuid,
+        source_vector_generation_id=source_vector_generation_id,
+        extraction_version=ext_ver,
+        graph_schema_version=schema_ver,
+        sorted_fact_tuples=sorted_tuples,
+    )
+    driver = _neo4j_driver()
+    try:
+        status_row = get_ingestion_status(owner_id, paper_uuid) or {}
+        published_ggen = _clean_optional_str(status_row.get("graph_generation_id"))
+        published_source_vgen = _clean_optional_str(status_row.get("source_vector_generation_id"))
+        published_fp = _clean_optional_str(status_row.get("graph_content_fingerprint"))
+        can_reuse = (
+            not force_rebuild
+            and bool(status_row.get("graph_ready"))
+            and bool(published_ggen)
+            and published_source_vgen == source_vector_generation_id
+            and published_fp == computed_fp
+            and _published_graph_generation_healthy_in_neo4j(
+                driver,
+                owner_id=owner_id,
+                paper_uuid=paper_uuid,
+                generation_id=published_ggen,
+            )
+        )
+        if can_reuse and published_ggen:
+            return {
+                "generation_id": published_ggen,
+                "source_vector_generation_id": source_vector_generation_id,
+                "graph_content_fingerprint": computed_fp,
+                "entity_count": len(entity_nodes),
+                "relationship_count": len(canonical_facts),
+            }
+
+        ggen_id, gseq, _ = _allocate_pending_graph_generation(
+            owner_id,
+            paper_uuid,
+            expected_job_id=job_id,
+            source_vector_generation_id=source_vector_generation_id,
+            lease_seconds=lease_seconds,
+        )
+        result = _write_canonical_graph(
+            owner_id,
+            paper_uuid,
+            provider_metadata,
+            chunks,
+            entities,
+            relations,
+            generation_id=ggen_id,
+            generation_seq=gseq,
+            source_vector_generation_id=source_vector_generation_id,
+            graph_content_fingerprint=computed_fp,
+            extraction_version=ext_ver,
+            graph_schema_version=schema_ver,
+            driver=driver,
+            heartbeat_cb=heartbeat_cb,
+        )
+        _, retired_now = _publish_graph_generation(
+            owner_id,
+            paper_uuid,
+            expected_job_id=job_id,
+            generation_id=ggen_id,
+            generation_seq=gseq,
+            source_vector_generation_id=source_vector_generation_id,
+            graph_content_fingerprint=computed_fp,
+            extraction_version=ext_ver,
+            graph_schema_version=schema_ver,
+            entity_count=result["entity_count"],
+            relationship_count=result["relationship_count"],
+            provider_metadata=provider_metadata,
+            lease_seconds=lease_seconds,
+        )
+        for old_ggen in retired_now:
+            if _pre_delete_graph_recheck(owner_id, paper_uuid, old_ggen):
+                _delete_graph_generation_in_neo4j(driver, owner_id, paper_uuid, old_ggen)
+        return result
+    finally:
+        driver.close()
 
 
 def _accepts_keyword_arg(func: Any, kwarg_name: str) -> bool:
@@ -1252,6 +3955,7 @@ def ingest_paper(
     job_id: str | None = None,
     lease_seconds: float | None = None,
     heartbeat_interval: float | None = None,
+    force_rebuild: bool = False,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -1280,7 +3984,9 @@ def ingest_paper(
         _update(status_id, status="metadata_available", stage="metadata", error=None)
         if not metadata:
             metadata = get_paper_metadata(paper_id)
-        canonical = metadata["id"]
+        canonical = metadata.get("id") or status_id
+        canonical_uuid = _resolve_chunk_paper_uuid(metadata, status_id)
+        active_chunker = _configured_chunker_version()
         target_status_id = status_id if job_id is not None else canonical
         if job_id is None and canonical != paper_id:
             _save_status(owner_id, paper_id, canonical_paper_id=canonical)
@@ -1296,33 +4002,48 @@ def ingest_paper(
                     vector_ready=False, graph_ready=False,
                 )
                 return
-            chunk_id = hashlib.sha256(
-                f"{owner_id}|{canonical}|abstract|{metadata['abstract']}".encode("utf-8")
-            ).hexdigest()
-            chunks = [{
-                "id": chunk_id,
-                "text": metadata["abstract"],
-                "metadata": {
-                    "owner_id": owner_id, "paper_id": canonical,
-                    "title": metadata["title"], "source": metadata["source"],
-                    "source_url": metadata["source_url"], "doi": metadata.get("doi") or "",
-                    "section": "Abstract", "access_type": "abstract_only",
-                },
-            }]
+            chunks = [
+                _build_chunk_record(
+                    owner_id,
+                    metadata,
+                    paper_uuid=canonical_uuid,
+                    chunk_index=0,
+                    text=metadata["abstract"],
+                    page=None,
+                    section="Abstract",
+                    access_type=_resolve_paper_source_type(metadata, access_type="abstract_only"),
+                    chunker_version=active_chunker,
+                )
+            ]
         else:
             chunks = []
             _update(target_status_id, status="downloading", stage="download", paper=metadata, error=None)
             temp = _download_pdf(metadata["pdf_url"])
             _update(target_status_id, status="extracting", stage="extract", paper=metadata)
             pages = _extract_pdf(temp)
-            chunks = _chunks(metadata, pages, owner_id)
+            chunks = (
+                _chunks(metadata, pages, owner_id, paper_uuid=canonical_uuid, chunker_version=active_chunker)
+                if _accepts_keyword_arg(_chunks, "paper_uuid")
+                else _chunks(metadata, pages, owner_id)
+            )
             if not chunks:
                 raise PipelineError("Extracted full text did not contain enough usable content to index.")
 
         _update(target_status_id, status="indexing", stage="embeddings", paper=metadata, chunk_count=len(chunks))
         _check_lease()
         heartbeat_cb = heartbeat_ctx.ensure_valid if heartbeat_ctx is not None else None
-        if _accepts_keyword_arg(_index_chunks, "heartbeat_cb"):
+        if job_id is not None and canonical_uuid and _index_chunks is _ORIGINAL_INDEX_CHUNKS:
+            chunks = _execute_canonical_vector_stage(
+                owner_id=owner_id,
+                paper_uuid=canonical_uuid,
+                job_id=job_id,
+                chunks=chunks,
+                provider_metadata=metadata,
+                lease_seconds=ttl,
+                heartbeat_cb=heartbeat_cb,
+                force_rebuild=force_rebuild,
+            )
+        elif _accepts_keyword_arg(_index_chunks, "heartbeat_cb"):
             _index_chunks(owner_id, chunks, heartbeat_cb=heartbeat_cb)
         else:
             _index_chunks(owner_id, chunks)
@@ -1333,15 +4054,43 @@ def ingest_paper(
         )
         entities, relations = _extract_graph(metadata, chunks)
         _check_lease()
-        if _accepts_keyword_arg(_write_graph, "heartbeat_cb"):
+        if job_id is not None and canonical_uuid and _write_graph is _ORIGINAL_WRITE_GRAPH:
+            active_vgen = _clean_optional_str(
+                (get_ingestion_status(owner_id, canonical_uuid) or {}).get("vector_generation_id")
+            )
+            if active_vgen:
+                graph_summary = _execute_canonical_graph_stage(
+                    owner_id=owner_id,
+                    paper_uuid=canonical_uuid,
+                    job_id=job_id,
+                    chunks=chunks,
+                    provider_metadata=metadata,
+                    entities=entities,
+                    relations=relations,
+                    source_vector_generation_id=active_vgen,
+                    lease_seconds=ttl,
+                    heartbeat_cb=heartbeat_cb,
+                    force_rebuild=force_rebuild,
+                )
+                entity_count = int(graph_summary["entity_count"]) + 1
+                relationship_count = int(graph_summary["relationship_count"])
+            else:
+                _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
+                entity_count = len(entities) + 1
+                relationship_count = len(relations)
+        elif _accepts_keyword_arg(_write_graph, "heartbeat_cb"):
             _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
+            entity_count = len(entities) + 1
+            relationship_count = len(relations)
         else:
             _write_graph(owner_id, metadata, entities, relations)
+            entity_count = len(entities) + 1
+            relationship_count = len(relations)
         _update(
             target_status_id,
             status="abstract_only" if abstract_only else "ready",
             stage="complete", paper=metadata, chunk_count=len(chunks),
-            entity_count=len(entities) + 1, relationship_count=len(relations),
+            entity_count=entity_count, relationship_count=relationship_count,
             vector_ready=True, graph_ready=True, error=None, retryable=False,
             message="Abstract indexed with real embeddings and metadata graph; full text was unavailable."
             if abstract_only else "Full text, semantic index, and evidence-backed graph are ready.",
@@ -1415,6 +4164,22 @@ def start_ingestion(owner_id: str, paper_id: str) -> dict[str, Any]:
     return record
 
 
+def _published_vector_generations_for_papers(
+    owner_id: str,
+    paper_ids: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Return ordered (paper_uuid, published_vector_generation_id) pairs from SQLite status."""
+    resolved: list[tuple[str, str]] = []
+    for pid in paper_ids:
+        status_row = get_ingestion_status(owner_id, pid)
+        if not isinstance(status_row, dict):
+            continue
+        vgen = _clean_optional_str(status_row.get("vector_generation_id"))
+        if vgen:
+            resolved.append((pid, vgen))
+    return resolved
+
+
 def _query_chunks(owner_id: str, question: str, paper_ids: list[str], limit: int = 8) -> list[dict[str, Any]]:
     owner_id = _require_owner_id(owner_id)
     allowed_paper_ids = list(
@@ -1423,11 +4188,40 @@ def _query_chunks(owner_id: str, question: str, paper_ids: list[str], limit: int
     # An empty selection is never an unrestricted/global query.
     if not allowed_paper_ids:
         return []
-    allowed_set = set(allowed_paper_ids)
+    active_pairs = _published_vector_generations_for_papers(owner_id, allowed_paper_ids)
+    if not active_pairs:
+        return []
+    published_gen_by_paper = dict(active_pairs)
     provider = EmbeddingProvider()
+    active_model = (_clean_optional_str(getattr(provider, "model", None)) or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    probe_dim = getattr(provider, "dimension", None)
+    active_dim = _configured_embedding_dimension(
+        active_model,
+        probe_dim if isinstance(probe_dim, int) and not isinstance(probe_dim, bool) and probe_dim > 0 else None,
+    )
     query_vector = provider.embed([question])[0]
-    collection = _chroma_collection()
-    where = {"$and": [{"owner_id": owner_id}, {"paper_id": {"$in": allowed_paper_ids}}]}
+    collection = _chroma_collection(expected_model=active_model, expected_dimension=active_dim)
+    if len(active_pairs) == 1:
+        only_pid, only_vgen = active_pairs[0]
+        where: dict[str, Any] = {
+            "$and": [
+                {"owner_id": owner_id},
+                {"paper_uuid": only_pid},
+                {"generation_id": only_vgen},
+            ]
+        }
+    else:
+        where = {
+            "$and": [
+                {"owner_id": owner_id},
+                {
+                    "$or": [
+                        {"$and": [{"paper_uuid": pid}, {"generation_id": vgen}]}
+                        for pid, vgen in active_pairs
+                    ]
+                },
+            ]
+        }
     try:
         result = collection.query(
             query_embeddings=[query_vector], n_results=limit, where=where,
@@ -1451,15 +4245,76 @@ def _query_chunks(owner_id: str, question: str, paper_ids: list[str], limit: int
         meta = metas[index] if index < len(metas) else None
         if not isinstance(meta, dict):
             continue
-        if meta.get("owner_id") != owner_id or meta.get("paper_id") not in allowed_set:
+        row_paper = meta.get("paper_uuid") or meta.get("paper_id")
+        expected_vgen = published_gen_by_paper.get(str(row_paper or ""))
+        if (
+            meta.get("owner_id") != owner_id
+            or not expected_vgen
+            or meta.get("generation_id") != expected_vgen
+        ):
             continue
         rows.append({
-            "chunk_id": ids[index],
+            "chunk_id": meta.get("chunk_id") or ids[index],
             "text": text,
             "metadata": meta,
             "distance": distances[index] if index < len(distances) else None,
         })
     return rows
+
+
+def _consistent_graph_generation_for_status(status_row: dict[str, Any] | None) -> str | None:
+    """Enforce strict 3-condition causal consistency for graph serving."""
+    if not isinstance(status_row, dict):
+        return None
+    if not bool(status_row.get("graph_ready")):
+        return None
+    ggen = _clean_optional_str(status_row.get("graph_generation_id"))
+    vgen = _clean_optional_str(status_row.get("vector_generation_id"))
+    source_vgen = _clean_optional_str(status_row.get("source_vector_generation_id"))
+    if not ggen or not vgen or not source_vgen:
+        return None
+    if source_vgen != vgen:
+        return None
+    return ggen
+
+
+def _consistent_graph_generations_for_papers(
+    owner_id: str,
+    paper_ids: Sequence[str],
+) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for pid in paper_ids:
+        status_row = get_ingestion_status(owner_id, pid)
+        ggen = _consistent_graph_generation_for_status(status_row)
+        if ggen:
+            resolved[pid] = ggen
+    return resolved
+
+
+def _list_owner_consistent_graph_generations(
+    owner_id: str,
+    allowed_paper_ids: Sequence[str] | None = None,
+) -> dict[str, str]:
+    if allowed_paper_ids is not None:
+        return _consistent_graph_generations_for_papers(owner_id, allowed_paper_ids)
+    resolved: dict[str, str] = {}
+    with _readonly_status_conn() as conn:
+        if conn is None:
+            return resolved
+        rows = conn.execute(
+            "SELECT paper_id, data FROM paper_statuses WHERE owner_id=?",
+            (owner_id,),
+        ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["data"])
+        except (ValueError, TypeError):
+            continue
+        ggen = _consistent_graph_generation_for_status(payload)
+        if ggen:
+            pid = str(row["paper_id"])
+            resolved[pid] = ggen
+    return resolved
 
 
 def _query_graph(owner_id: str, paper_ids: list[str], terms: list[str]) -> list[dict[str, Any]]:
@@ -1472,27 +4327,45 @@ def _query_graph(owner_id: str, paper_ids: list[str], terms: list[str]) -> list[
     )
     if not allowed_paper_ids or not normalized_terms:
         return []
-    allowed_set = set(allowed_paper_ids)
+    consistent_map = _consistent_graph_generations_for_papers(owner_id, allowed_paper_ids)
+    if not consistent_map:
+        return []
+    consistent_papers = list(consistent_map.keys())
+    consistent_gens = list(dict.fromkeys(consistent_map.values()))
     driver = _neo4j_driver()
     try:
         query = (
-            "MATCH (p:Paper)-[r]-(n:ResearchEntity) "
-            "WHERE p.owner_id=$owner_id AND n.owner_id=$owner_id "
-            "AND r.owner_id=$owner_id AND p.paper_id IN $paper_ids "
-            "AND any(term IN $terms WHERE toLower(n.name) CONTAINS toLower(term)) "
-            "RETURN p.paper_id AS paper_id,p.name AS paper_title,type(r) AS relation,"
-            "n.name AS entity,n.type AS entity_type,r.evidence AS evidence,r.page AS page,"
-            "p.owner_id AS p_owner_id,n.owner_id AS n_owner_id,r.owner_id AS r_owner_id LIMIT 40"
+            "MATCH (p:Paper)-[:HAS_EVIDENCE]->(ev:Evidence)-[:SUBJECT|OBJECT]->(e:Entity) "
+            "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id AND e.owner_id=$owner_id "
+            "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
+            "AND ev.generation_id IN $generation_ids "
+            "AND any(term IN $terms WHERE toLower(coalesce(e.canonical_name, e.name, '')) CONTAINS toLower(term)) "
+            "RETURN coalesce(p.paper_uuid, p.paper_id) AS paper_id,"
+            "coalesce(p.title, p.name, '') AS paper_title,"
+            "ev.predicate AS relation,coalesce(e.canonical_name, e.name, '') AS entity,"
+            "coalesce(e.entity_type, e.type, 'Concept') AS entity_type,"
+            "coalesce(ev.evidence_text, ev.evidence, '') AS evidence,"
+            "ev.chunk_id AS chunk_id,ev.generation_id AS generation_id,"
+            "p.owner_id AS p_owner_id,e.owner_id AS n_owner_id,ev.owner_id AS r_owner_id LIMIT 40"
         )
         with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
             verified: list[dict[str, Any]] = []
-            for record in session.run(query, owner_id=owner_id, paper_ids=allowed_paper_ids, terms=normalized_terms):
+            for record in session.run(
+                query,
+                owner_id=owner_id,
+                paper_ids=consistent_papers,
+                generation_ids=consistent_gens,
+                terms=normalized_terms,
+            ):
                 data = record.data()
+                pid = str(data.get("paper_id") or "")
+                expected_gen = consistent_map.get(pid)
                 if (
                     data.pop("p_owner_id", None) != owner_id
                     or data.pop("n_owner_id", None) != owner_id
                     or data.pop("r_owner_id", None) != owner_id
-                    or data.get("paper_id") not in allowed_set
+                    or not expected_gen
+                    or data.pop("generation_id", None) != expected_gen
                 ):
                     continue
                 verified.append(data)
@@ -1548,10 +4421,20 @@ def query_research(owner_id: str, question: str, paper_ids: list[str] | None = N
 def get_paper_chunks(owner_id: str, paper_id: str, limit: int = 100) -> list[dict[str, Any]]:
     owner_id = _require_owner_id(owner_id)
     paper_id = _require_paper_id(paper_id)
+    active_pairs = _published_vector_generations_for_papers(owner_id, [paper_id])
+    if not active_pairs:
+        return []
+    published_vgen = active_pairs[0][1]
     collection = _chroma_collection()
     try:
         result = collection.get(
-            where={"$and": [{"owner_id": owner_id}, {"paper_id": paper_id}]},
+            where={
+                "$and": [
+                    {"owner_id": owner_id},
+                    {"paper_uuid": paper_id},
+                    {"generation_id": published_vgen},
+                ]
+            },
             limit=limit, include=["documents", "metadatas"],
         )
     except Exception as exc:
@@ -1560,41 +4443,134 @@ def get_paper_chunks(owner_id: str, paper_id: str, limit: int = 100) -> list[dic
     for item_id, text, meta in zip(result.get("ids", []), result.get("documents", []), result.get("metadatas", [])):
         if not item_id or not isinstance(meta, dict):
             continue
-        if meta.get("owner_id") == owner_id and meta.get("paper_id") == paper_id:
-            rows.append({"chunk_id": item_id, "text": text, "metadata": meta})
+        row_paper = meta.get("paper_uuid") or meta.get("paper_id")
+        if meta.get("owner_id") == owner_id and row_paper == paper_id and meta.get("generation_id") == published_vgen:
+            rows.append({"chunk_id": meta.get("chunk_id") or item_id, "text": text, "metadata": meta})
+    rows.sort(
+        key=lambda row: (
+            int(row["metadata"]["chunk_index"])
+            if isinstance((row.get("metadata") or {}).get("chunk_index"), int)
+            and not isinstance((row.get("metadata") or {}).get("chunk_index"), bool)
+            else 0
+        )
+    )
     return rows
 
 
-def get_graph_for_paper(owner_id: str, paper_id: str) -> dict[str, Any]:
-    owner_id = _require_owner_id(owner_id)
-    paper_id = _require_paper_id(paper_id)
+def _canonical_node_summary(raw_node: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    is_paper = bool(raw_node.get("paper_node_key") or raw_node.get("paper_uuid") or raw_node.get("paper_id")) and not raw_node.get("entity_type")
+    node_id = _clean_optional_str(
+        raw_node.get("paper_node_key") or raw_node.get("entity_key") or raw_node.get("key")
+    )
+    if not node_id:
+        return None, None
+    label = _clean_optional_str(
+        raw_node.get("title") or raw_node.get("canonical_name") or raw_node.get("name")
+    ) or node_id
+    node_type = "Paper" if is_paper else (_clean_optional_str(raw_node.get("entity_type") or raw_node.get("type")) or "Concept")
+    paper_ref = _clean_optional_str(raw_node.get("paper_uuid") or raw_node.get("paper_id")) if is_paper else None
+    summary = {
+        "id": node_id,
+        "label": label,
+        "type": node_type,
+        "paperId": paper_ref,
+        "sourceUrl": _clean_optional_str(raw_node.get("source_url")) if is_paper else None,
+    }
+    return node_id, summary
+
+
+def _fetch_consistent_canonical_subgraph(
+    owner_id: str,
+    consistent_map: dict[str, str],
+    *,
+    limit: int = 500,
+) -> dict[str, Any]:
+    if not consistent_map:
+        return {"nodes": [], "edges": [], "triples": [], "indexed": False, "graph_consistent": False}
+    paper_ids = list(consistent_map.keys())
+    generation_ids = list(dict.fromkeys(consistent_map.values()))
     driver = _neo4j_driver()
     try:
         with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
             records = session.run(
-                "MATCH (p:Paper {owner_id:$owner_id, paper_id:$paper_id})-[r]-(n:ResearchEntity {owner_id:$owner_id}) "
-                "WHERE r.owner_id=$owner_id "
-                "RETURN p,n,type(r) AS relation,r.evidence AS evidence,r.page AS page,r.owner_id AS r_owner_id LIMIT 150",
-                owner_id=owner_id, paper_id=paper_id,
+                "MATCH (p:Paper)-[:HAS_EVIDENCE]->(ev:Evidence) "
+                "MATCH (ev)-[:SUBJECT]->(s) "
+                "MATCH (ev)-[:OBJECT]->(o) "
+                "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id "
+                "AND s.owner_id=$owner_id AND o.owner_id=$owner_id "
+                "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
+                "AND ev.generation_id IN $generation_ids "
+                "RETURN p, ev, s, o LIMIT $limit",
+                owner_id=owner_id,
+                paper_ids=paper_ids,
+                generation_ids=generation_ids,
+                limit=max(1, int(limit)),
             )
             nodes: dict[str, dict[str, Any]] = {}
-            edges = []
+            edges: list[dict[str, Any]] = []
+            triples: list[dict[str, Any]] = []
+            seen_edges: set[str] = set()
             for row in records:
-                paper = dict(row["p"])
-                entity = dict(row["n"])
+                row_map = row.data() if hasattr(row, "data") else dict(row)
+                paper = dict(row_map.get("p") or {})
+                ev = dict(row_map.get("ev") or {})
+                subj = dict(row_map.get("s") or {})
+                obj = dict(row_map.get("o") or {})
+                ev_paper = _clean_optional_str(ev.get("paper_uuid") or paper.get("paper_uuid") or paper.get("paper_id"))
+                expected_gen = consistent_map.get(ev_paper or "")
                 if (
                     paper.get("owner_id") != owner_id
-                    or paper.get("paper_id") != paper_id
-                    or entity.get("owner_id") != owner_id
-                    or row.get("r_owner_id") != owner_id
+                    or ev.get("owner_id") != owner_id
+                    or subj.get("owner_id") != owner_id
+                    or obj.get("owner_id") != owner_id
+                    or not expected_gen
+                    or _clean_optional_str(ev.get("generation_id")) != expected_gen
                 ):
                     continue
-                for item, is_paper in ((paper, True), (entity, False)):
-                    key = item.get("key")
-                    if key:
-                        nodes[key] = {"id": key, "label": item.get("name", ""), "type": "Paper" if is_paper else item.get("type", "Concept"), "paperId": item.get("paper_id") if is_paper else None, "sourceUrl": item.get("source_url") if is_paper else None}
-                edges.append({"id": hashlib.sha256((paper.get("key", "") + row["relation"] + entity.get("key", "")).encode()).hexdigest()[:20], "source": paper.get("key"), "target": entity.get("key"), "relation": row["relation"], "evidence": row["evidence"], "page": row["page"]})
-            return {"paper_id": paper_id, "nodes": list(nodes.values()), "edges": edges, "indexed": bool(nodes)}
+                subj_id, subj_summary = _canonical_node_summary(subj)
+                obj_id, obj_summary = _canonical_node_summary(obj)
+                if not subj_id or not obj_id or not subj_summary or not obj_summary:
+                    continue
+                nodes.setdefault(subj_id, subj_summary)
+                nodes.setdefault(obj_id, obj_summary)
+                predicate = _clean_optional_str(ev.get("predicate")) or "RELATED_TO"
+                ev_id = _clean_optional_str(ev.get("evidence_id")) or hashlib.sha256(
+                    f"{subj_id}|{predicate}|{obj_id}".encode("utf-8")
+                ).hexdigest()[:20]
+                if ev_id not in seen_edges:
+                    seen_edges.add(ev_id)
+                    edges.append({
+                        "id": ev_id[:20],
+                        "source": subj_id,
+                        "target": obj_id,
+                        "relation": predicate,
+                        "evidence": ev.get("evidence_text") or ev.get("evidence"),
+                        "chunkId": ev.get("chunk_id"),
+                        "confidence": ev.get("confidence"),
+                        "paperId": ev_paper,
+                        "generationId": expected_gen,
+                    })
+                    triples.append({
+                        "paper_id": ev_paper,
+                        "paper_title": paper.get("title") or paper.get("name") or "",
+                        "relation": predicate,
+                        "subject_id": subj_id,
+                        "subject": subj_summary["label"],
+                        "subject_type": subj_summary["type"],
+                        "object_id": obj_id,
+                        "object": obj_summary["label"],
+                        "object_type": obj_summary["type"],
+                        "evidence": ev.get("evidence_text") or ev.get("evidence") or "",
+                        "chunk_id": ev.get("chunk_id"),
+                        "confidence": ev.get("confidence"),
+                    })
+            return {
+                "nodes": list(nodes.values()),
+                "edges": edges,
+                "triples": triples,
+                "indexed": bool(nodes),
+                "graph_consistent": True,
+            }
     except Exception as exc:
         if isinstance(exc, PipelineError):
             raise
@@ -1603,61 +4579,541 @@ def get_graph_for_paper(owner_id: str, paper_id: str) -> dict[str, Any]:
         driver.close()
 
 
-def get_graph(owner_id: str, limit: int = 500) -> dict[str, Any]:
+def get_graph_for_paper(owner_id: str, paper_id: str) -> dict[str, Any]:
     owner_id = _require_owner_id(owner_id)
+    paper_id = _require_paper_id(paper_id)
+    consistent_map = _consistent_graph_generations_for_papers(owner_id, [paper_id])
+    if not consistent_map:
+        return {"paper_id": paper_id, "nodes": [], "edges": [], "indexed": False, "graph_consistent": False}
+    sub = _fetch_consistent_canonical_subgraph(owner_id, consistent_map, limit=150)
+    return {
+        "paper_id": paper_id,
+        "nodes": sub["nodes"],
+        "edges": sub["edges"],
+        "indexed": sub["indexed"],
+        "graph_consistent": sub["graph_consistent"],
+    }
+
+
+def get_graph(owner_id: str, limit: int = 500, *, paper_ids: Sequence[str] | None = None) -> dict[str, Any]:
+    owner_id = _require_owner_id(owner_id)
+    consistent_map = _list_owner_consistent_graph_generations(owner_id, allowed_paper_ids=paper_ids)
+    if not consistent_map:
+        return {"nodes": [], "edges": [], "indexed": False, "graph_consistent": False}
+    sub = _fetch_consistent_canonical_subgraph(owner_id, consistent_map, limit=limit)
+    return {
+        "nodes": sub["nodes"],
+        "edges": sub["edges"],
+        "indexed": sub["indexed"],
+        "graph_consistent": sub["graph_consistent"],
+    }
+
+
+def get_graph_search(
+    owner_id: str,
+    query: str,
+    limit: int = 20,
+    *,
+    paper_ids: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    owner_id = _require_owner_id(owner_id)
+    consistent_map = _list_owner_consistent_graph_generations(owner_id, allowed_paper_ids=paper_ids)
+    if not consistent_map:
+        return []
+    paper_list = list(consistent_map.keys())
+    gen_list = list(dict.fromkeys(consistent_map.values()))
     driver = _neo4j_driver()
     try:
         with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
             records = session.run(
-                "MATCH (a:ResearchEntity {owner_id:$owner_id})-[r]->(b:ResearchEntity {owner_id:$owner_id}) "
-                "WHERE r.owner_id=$owner_id RETURN a,r,b LIMIT $limit",
-                owner_id=owner_id, limit=limit,
-            )
-            nodes: dict[str, dict[str, Any]] = {}
-            edges = []
-            for row in records:
-                source, target, relationship = dict(row["a"]), dict(row["b"]), row["r"]
-                if (
-                    source.get("owner_id") != owner_id
-                    or target.get("owner_id") != owner_id
-                    or relationship.get("owner_id") != owner_id
-                ):
-                    continue
-                for item in (source, target):
-                    key = item.get("key")
-                    if key:
-                        nodes[key] = {"id": key, "label": item.get("name", ""), "type": item.get("type", "Paper"), "paperId": item.get("paper_id"), "sourceUrl": item.get("source_url")}
-                edges.append({"id": hashlib.sha256((source.get("key", "") + relationship.type + target.get("key", "") + relationship.get("evidence_id", "")).encode()).hexdigest()[:20], "source": source.get("key"), "target": target.get("key"), "relation": relationship.type, "evidence": relationship.get("evidence"), "page": relationship.get("page")})
-            return {"nodes": list(nodes.values()), "edges": edges, "indexed": bool(nodes)}
-    except Exception as exc:
-        raise PipelineError("Neo4j graph data could not be loaded.") from exc
-    finally:
-        driver.close()
-
-
-def get_graph_search(owner_id: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
-    owner_id = _require_owner_id(owner_id)
-    driver = _neo4j_driver()
-    try:
-        with driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
-            records = session.run(
-                "MATCH (n:ResearchEntity {owner_id:$owner_id}) "
-                "WHERE toLower(n.name) CONTAINS toLower($query) "
-                "RETURN n.key AS id,n.name AS label,n.type AS type,n.paper_id AS paperId,"
-                "n.source_url AS sourceUrl,n.owner_id AS owner_id LIMIT $limit",
-                owner_id=owner_id, query=query, limit=limit,
+                "MATCH (p:Paper)-[:HAS_EVIDENCE]->(ev:Evidence)-[:SUBJECT|OBJECT]->(e:Entity) "
+                "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id AND e.owner_id=$owner_id "
+                "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
+                "AND ev.generation_id IN $generation_ids "
+                "AND toLower(coalesce(e.canonical_name, e.name, '')) CONTAINS toLower($query) "
+                "RETURN coalesce(e.entity_key, e.key) AS id,"
+                "coalesce(e.canonical_name, e.name) AS label,"
+                "coalesce(e.entity_type, e.type) AS type,"
+                "coalesce(p.paper_uuid, p.paper_id) AS paperId,"
+                "p.source_url AS sourceUrl,"
+                "ev.generation_id AS generation_id,"
+                "e.owner_id AS owner_id, p.owner_id AS p_owner_id, ev.owner_id AS ev_owner_id LIMIT $limit",
+                owner_id=owner_id,
+                paper_ids=paper_list,
+                generation_ids=gen_list,
+                query=query,
+                limit=limit,
             )
             verified: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
             for record in records:
                 data = record.data()
-                if data.pop("owner_id", None) != owner_id:
+                pid = str(data.get("paperId") or "")
+                expected_gen = consistent_map.get(pid)
+                if (
+                    data.pop("owner_id", None) != owner_id
+                    or data.pop("p_owner_id", None) != owner_id
+                    or data.pop("ev_owner_id", None) != owner_id
+                    or not expected_gen
+                    or data.pop("generation_id", None) != expected_gen
+                ):
                     continue
+                eid = str(data.get("id") or "")
+                if not eid or eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
                 verified.append(data)
             return verified
     except Exception as exc:
         raise PipelineError("Neo4j graph search is unavailable.") from exc
     finally:
         driver.close()
+
+
+_COMPARE_ASPECT_KEYS: tuple[str, ...] = (
+    "problem",
+    "method",
+    "architecture",
+    "dataset",
+    "training",
+    "metrics",
+    "results",
+    "strengths",
+    "limitations",
+    "reproducibility",
+)
+
+
+def _load_paper_profiles(owner_id: str, paper_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+    profiles: dict[str, dict[str, Any]] = {}
+    for pid in paper_ids:
+        row = get_ingestion_status(owner_id, pid) or {}
+        paper_meta = dict(row.get("paper") or {}) if isinstance(row.get("paper"), dict) else {}
+        profiles[pid] = {
+            "paper_id": pid,
+            "title": _clean_optional_str(paper_meta.get("title")) or pid,
+            "authors": [
+                a.get("name") if isinstance(a, dict) else str(a)
+                for a in (paper_meta.get("authors") or [])
+                if (isinstance(a, dict) and a.get("name")) or (isinstance(a, str) and a.strip())
+            ],
+            "year": paper_meta.get("year") or paper_meta.get("publication_year"),
+            "venue": _clean_optional_str(paper_meta.get("venue")) or _clean_optional_str(paper_meta.get("source")),
+            "doi": _clean_optional_str(paper_meta.get("doi")),
+            "source_url": _clean_optional_str(paper_meta.get("source_url")),
+            "abstract": _clean_optional_str(paper_meta.get("abstract")) or "",
+            "vector_ready": bool(row.get("vector_ready")),
+            "vector_generation_id": _clean_optional_str(row.get("vector_generation_id")),
+            "graph_consistent": _consistent_graph_generation_for_status(row) is not None,
+            "graph_generation_id": _consistent_graph_generation_for_status(row),
+        }
+    return profiles
+
+
+def _gather_rag_chunks_for_papers(
+    owner_id: str,
+    paper_ids: Sequence[str],
+    query: str,
+    *,
+    per_paper_limit: int = 3,
+) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    seen_chunk_ids: set[str] = set()
+    # Query globally first for focused passages, then backfill per-paper to guarantee every paper is represented.
+    try:
+        top_hits = _query_chunks(owner_id, query, list(paper_ids), limit=max(6, len(paper_ids) * per_paper_limit))
+    except PipelineError:
+        top_hits = []
+    for row in top_hits:
+        cid = str(row.get("chunk_id") or "")
+        if cid and cid not in seen_chunk_ids:
+            seen_chunk_ids.add(cid)
+            collected.append(row)
+    for pid in paper_ids:
+        paper_hits = [r for r in collected if (r.get("metadata") or {}).get("paper_uuid") == pid or (r.get("metadata") or {}).get("paper_id") == pid]
+        if len(paper_hits) >= per_paper_limit:
+            continue
+        try:
+            fallback_chunks = get_paper_chunks(owner_id, pid, limit=per_paper_limit)
+        except PipelineError:
+            fallback_chunks = []
+        for row in fallback_chunks:
+            cid = str(row.get("chunk_id") or "")
+            if cid and cid not in seen_chunk_ids:
+                seen_chunk_ids.add(cid)
+                collected.append(row)
+    return collected
+
+
+def _discover_cross_paper_graph_connections(
+    triples: Sequence[dict[str, Any]],
+    profiles: dict[str, dict[str, Any]],
+    requested_paper_ids: Sequence[str],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, list[str]]]]:
+    by_entity: dict[tuple[str, str], dict[str, Any]] = {}
+    per_paper_entities: dict[str, dict[str, list[str]]] = {pid: {} for pid in requested_paper_ids}
+    requested_set = set(requested_paper_ids)
+    for triple in triples:
+        pid = str(triple.get("paper_id") or "")
+        if pid not in requested_set:
+            continue
+        rel = str(triple.get("relation") or "")
+        if triple.get("object_type") == "Paper":
+            ent_name = str(triple.get("subject") or "")
+            ent_type = str(triple.get("subject_type") or "Concept")
+        else:
+            ent_name = str(triple.get("object") or "")
+            ent_type = str(triple.get("object_type") or "Concept")
+        if not ent_name:
+            continue
+        per_paper_entities.setdefault(pid, {}).setdefault(ent_type, [])
+        if ent_name not in per_paper_entities[pid][ent_type]:
+            per_paper_entities[pid][ent_type].append(ent_name)
+
+        norm_key = (ent_type, " ".join(ent_name.split()).casefold())
+        bucket = by_entity.setdefault(
+            norm_key,
+            {
+                "entity": ent_name,
+                "entity_type": ent_type,
+                "paper_ids": [],
+                "paper_titles": [],
+                "relations": [],
+                "evidences": [],
+            },
+        )
+        if pid not in bucket["paper_ids"]:
+            bucket["paper_ids"].append(pid)
+            bucket["paper_titles"].append(profiles.get(pid, {}).get("title") or pid)
+        if rel and rel not in bucket["relations"]:
+            bucket["relations"].append(rel)
+        ev_text = _clean_optional_str(triple.get("evidence"))
+        if ev_text and ev_text not in bucket["evidences"] and len(bucket["evidences"]) < 4:
+            bucket["evidences"].append(ev_text)
+
+    shared_connections = [
+        item for item in by_entity.values() if len(item["paper_ids"]) >= 2
+    ]
+    shared_connections.sort(key=lambda item: (-len(item["paper_ids"]), item["entity_type"], item["entity"]))
+    return shared_connections, per_paper_entities
+
+
+def _format_rag_citations(chunks: Sequence[dict[str, Any]], profiles: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    citations: list[dict[str, Any]] = []
+    for idx, chunk in enumerate(chunks, start=1):
+        meta = chunk.get("metadata") or {}
+        pid = str(meta.get("paper_uuid") or meta.get("paper_id") or "")
+        profile = profiles.get(pid, {})
+        citations.append({
+            "index": idx,
+            "paper_id": pid,
+            "title": _clean_optional_str(meta.get("title")) or profile.get("title") or "Untitled paper",
+            "doi": _clean_optional_str(meta.get("doi")) or profile.get("doi"),
+            "url": _clean_optional_str(meta.get("source_url")) or profile.get("source_url"),
+            "page": meta.get("page"),
+            "section": _clean_optional_str(meta.get("section")),
+            "chunk_id": chunk["chunk_id"],
+            "supporting_passage": str(chunk.get("text") or "")[:1200],
+        })
+    return citations
+
+
+def compare_papers(
+    owner_id: str,
+    paper_ids: Sequence[str],
+    *,
+    focus_question: str | None = None,
+) -> dict[str, Any]:
+    """Compare 2-10 papers by joining published RAG passages with consistent Neo4j graph connections."""
+    owner_id = _require_owner_id(owner_id)
+    cleaned_ids = list(dict.fromkeys(pid.strip() for pid in (paper_ids or []) if isinstance(pid, str) and pid.strip()))
+    if len(cleaned_ids) < 2 or len(cleaned_ids) > 10:
+        raise PipelineError("Select between 2 and 10 papers to run a RAG + Knowledge Graph comparison.")
+
+    profiles = _load_paper_profiles(owner_id, cleaned_ids)
+    query_text = (focus_question or "").strip() or (
+        "Compare research problem, core method, architecture, datasets, training objective, "
+        "evaluation metrics, empirical results, strengths, and limitations across these papers."
+    )
+    chunks = _gather_rag_chunks_for_papers(owner_id, cleaned_ids, query_text, per_paper_limit=3)
+    citations = _format_rag_citations(chunks, profiles)
+
+    consistent_map = _consistent_graph_generations_for_papers(owner_id, cleaned_ids)
+    graph_sub: dict[str, Any] = {"nodes": [], "edges": [], "triples": [], "indexed": False, "graph_consistent": False}
+    if consistent_map:
+        try:
+            graph_sub = _fetch_consistent_canonical_subgraph(owner_id, consistent_map, limit=400)
+        except PipelineError:
+            graph_sub = {"nodes": [], "edges": [], "triples": [], "indexed": False, "graph_consistent": False}
+
+    shared_connections, per_paper_entities = _discover_cross_paper_graph_connections(
+        graph_sub.get("triples") or (), profiles, cleaned_ids
+    )
+    shared_labels = {
+        " ".join(str(conn["entity"]).split()).casefold() for conn in shared_connections
+    }
+    graph_nodes = [
+        {**node, "shared": " ".join(str(node.get("label") or "").split()).casefold() in shared_labels}
+        for node in graph_sub.get("nodes") or ()
+    ]
+    connections_graph = {
+        "nodes": graph_nodes,
+        "edges": graph_sub.get("edges") or [],
+        "indexed": bool(graph_nodes),
+        "graph_consistent": bool(consistent_map) and bool(graph_sub.get("graph_consistent")),
+    }
+
+    # Build deterministic baseline matrix from SQLite metadata + RAG passages + Graph entities
+    matrix: dict[str, dict[str, str]] = {}
+    for pid in cleaned_ids:
+        prof = profiles[pid]
+        ents = per_paper_entities.get(pid, {})
+        paper_chunks = [c for c in citations if c["paper_id"] == pid]
+        excerpt_hint = paper_chunks[0]["supporting_passage"][:220] + ("..." if len(paper_chunks[0]["supporting_passage"]) > 220 else "") if paper_chunks else ""
+        cite_tag = f" [S{paper_chunks[0]['index']}]" if paper_chunks else ""
+        matrix[pid] = {
+            "year": f"{prof['year']} ({prof['venue']})" if prof.get("year") and prof.get("venue") else str(prof.get("year") or prof.get("venue") or "N/A"),
+            "problem": (prof["abstract"][:220] + "..." if len(prof["abstract"]) > 220 else prof["abstract"]) or excerpt_hint or "Index paper to extract problem statement.",
+            "method": ", ".join(ents.get("Method") or ents.get("Algorithm") or ents.get("Concept") or []) or (f"Extracted from text{cite_tag}: {excerpt_hint}" if excerpt_hint else "Not yet extracted in knowledge graph."),
+            "architecture": ", ".join(ents.get("Model") or ents.get("Method") or []) or "See retrieved paper passages.",
+            "dataset": ", ".join(ents.get("Dataset") or []) or "No dataset entities linked yet.",
+            "training": ", ".join(ents.get("Concept") or []) or "See indexed training excerpts.",
+            "metrics": ", ".join(ents.get("ResearchTask") or []) or "See evaluation excerpts.",
+            "results": f"{excerpt_hint}{cite_tag}" if excerpt_hint else "Index full text/abstract to inspect empirical metrics.",
+            "strengths": f"{len(paper_chunks)} indexed passage(s), {sum(len(v) for v in ents.values())} graph entities connected.",
+            "limitations": "Verify empirical boundary conditions in source text.",
+            "reproducibility": f"DOI: {prof['doi']}" if prof.get("doi") else (prof.get("source_url") or "Metadata record"),
+        }
+
+    shared_summary = (
+        "; ".join(f"{c['entity']} ({c['entity_type']} across {len(c['paper_ids'])} papers)" for c in shared_connections[:5])
+        if shared_connections
+        else "No shared entities detected across these papers yet in the knowledge graph."
+    )
+    summary: dict[str, Any] = {
+        "recommendation": (
+            f"Shared Knowledge Graph links identified: {shared_summary}"
+            if shared_connections
+            else "Indexed RAG passages retrieved. Index additional papers into Neo4j to discover shared entity bridges."
+        ),
+        "key_conflicts": "Run with an LLM API key configured to synthesize fine-grained methodological trade-offs from retrieved passages.",
+        "connections_narrative": shared_summary,
+    }
+
+    answer_type = "insufficient_context" if (not citations and not graph_sub.get("triples")) else "retrieval_only"
+    if (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")) and (citations or graph_sub.get("triples")):
+        excerpts_block = "\n\n".join(
+            f"[S{c['index']}] Paper {c['paper_id']} ({c['title']}):\n{c['supporting_passage']}"
+            for c in citations
+        ) or "No ChromaDB text chunks indexed yet."
+        graph_block = json.dumps(
+            {
+                "shared_connections": shared_connections[:15],
+                "triples": (graph_sub.get("triples") or [])[:40],
+            },
+            ensure_ascii=False,
+        )
+        raw = EmbeddingProvider().complete(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You compare academic papers strictly from the provided retrieved RAG excerpts ([S#]) and Knowledge Graph triples. "
+                        "Return valid JSON with keys: "
+                        "`matrix` (object keyed by paper_id -> object with keys: problem, method, architecture, dataset, training, metrics, results, strengths, limitations, reproducibility), "
+                        "`summary` (object with keys: recommendation, key_conflicts, connections_narrative). "
+                        "Cite passage claims inline with [S#]. Explain explicitly how the Knowledge Graph connects the papers via shared concepts, methods, datasets, or authors. Never invent numbers or claims."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Compare papers: {json.dumps([profiles[p] for p in cleaned_ids], ensure_ascii=False)}\n"
+                        f"Focus question: {query_text}\n\n"
+                        f"RAG excerpts:\n{excerpts_block}\n\n"
+                        f"Knowledge Graph evidence:\n{graph_block}"
+                    ),
+                },
+            ],
+            json_mode=True,
+        )
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = {}
+        if isinstance(parsed, dict):
+            parsed_matrix = parsed.get("matrix")
+            if isinstance(parsed_matrix, dict):
+                for pid in cleaned_ids:
+                    row_updates = parsed_matrix.get(pid)
+                    if isinstance(row_updates, dict):
+                        for aspect_key in _COMPARE_ASPECT_KEYS:
+                            val = _clean_optional_str(row_updates.get(aspect_key))
+                            if val:
+                                matrix[pid][aspect_key] = val
+            parsed_summary = parsed.get("summary")
+            if isinstance(parsed_summary, dict):
+                for key in ("recommendation", "key_conflicts", "connections_narrative"):
+                    val = _clean_optional_str(parsed_summary.get(key))
+                    if val:
+                        summary[key] = val
+            answer_type = "grounded_generation"
+
+    return {
+        "answer_type": answer_type,
+        "paper_ids": cleaned_ids,
+        "papers": [profiles[pid] for pid in cleaned_ids],
+        "matrix": matrix,
+        "summary": summary,
+        "shared_connections": shared_connections,
+        "connections_graph": connections_graph,
+        "citations": citations,
+        "graph_evidence": (graph_sub.get("triples") or [])[:40],
+    }
+
+
+def generate_literature_review(
+    owner_id: str,
+    paper_ids: Sequence[str],
+    *,
+    topic: str = "",
+    scope: str = "comparative",
+    structure: str = "thematic",
+    citation_style: str = "apa",
+) -> dict[str, Any]:
+    """Generate a grounded literature review synthesis from RAG chunks and Knowledge Graph links."""
+    owner_id = _require_owner_id(owner_id)
+    cleaned_ids = list(dict.fromkeys(pid.strip() for pid in (paper_ids or []) if isinstance(pid, str) and pid.strip()))
+    if not cleaned_ids or len(cleaned_ids) > 50:
+        raise PipelineError("Select between 1 and 50 papers for a literature review.")
+    profiles = _load_paper_profiles(owner_id, cleaned_ids)
+    review_topic = topic.strip() or "Research Synthesis"
+    chunks = _gather_rag_chunks_for_papers(owner_id, cleaned_ids, review_topic, per_paper_limit=3)
+    citations = _format_rag_citations(chunks, profiles)
+    consistent_map = _consistent_graph_generations_for_papers(owner_id, cleaned_ids)
+    graph_sub = (
+        _fetch_consistent_canonical_subgraph(owner_id, consistent_map, limit=400)
+        if consistent_map
+        else {"nodes": [], "edges": [], "triples": [], "indexed": False, "graph_consistent": False}
+    )
+    shared_connections, _ = _discover_cross_paper_graph_connections(
+        graph_sub.get("triples") or (), profiles, cleaned_ids
+    )
+
+    sections: list[dict[str, Any]] = [
+        {
+            "title": "1. Research Landscape & Scope",
+            "content": (
+                f"Review topic: {review_topic} ({scope} scope, {structure} structure, {citation_style.upper()} style) "
+                f"covering {len(cleaned_ids)} selected paper(s). "
+                + (
+                    f"Shared Knowledge Graph entities across works: {', '.join(c['entity'] for c in shared_connections[:6])}."
+                    if shared_connections
+                    else "Cross-paper entity overlap will expand as more papers complete graph indexing."
+                )
+            ),
+        },
+        {
+            "title": "2. Grounded Methodological & Empirical Synthesis",
+            "content": (
+                "\n".join(
+                    f"- [S{c['index']}] {c['title']}: {c['supporting_passage'][:280]}"
+                    for c in citations[:6]
+                )
+                if citations
+                else "No indexed vector passages were found for the selected papers yet."
+            ),
+        },
+    ]
+    answer_type = "insufficient_context" if (not citations and not graph_sub.get("triples")) else "retrieval_only"
+    if (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")) and (citations or graph_sub.get("triples")):
+        excerpts_block = "\n\n".join(
+            f"[S{c['index']}] {c['title']}:\n{c['supporting_passage']}" for c in citations
+        )
+        raw = EmbeddingProvider().complete(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        f"Write a structured academic literature review using a {structure} structure, {scope} scope, and {citation_style.upper()} citations. "
+                        "Use ONLY the supplied [S#] passages and graph connections. Return JSON: {\"sections\": [{\"title\": str, \"content\": str}]}. Cite claims with [S#]."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Topic: {review_topic}\nPapers: {json.dumps([profiles[p]['title'] for p in cleaned_ids])}\n"
+                        f"Shared Graph Bridges: {json.dumps(shared_connections[:12], ensure_ascii=False)}\n\n"
+                        f"Passages:\n{excerpts_block}"
+                    ),
+                },
+            ],
+            json_mode=True,
+        )
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = {}
+        if isinstance(parsed, dict) and isinstance(parsed.get("sections"), list) and parsed["sections"]:
+            valid_sections = [
+                {"title": str(s.get("title") or "Section"), "content": str(s.get("content") or "")}
+                for s in parsed["sections"]
+                if isinstance(s, dict) and str(s.get("content") or "").strip()
+            ]
+            if valid_sections:
+                sections = valid_sections
+                answer_type = "grounded_generation"
+
+    return {
+        "answer_type": answer_type,
+        "topic": review_topic,
+        "sections": sections,
+        "citations": citations,
+        "shared_connections": shared_connections,
+    }
+
+
+def list_reconciliation_targets(*, limit: int | None = None) -> list[tuple[str, str]]:
+    """Enumerate canonical (owner_id, paper_uuid) targets from SQLite ordered oldest-updated first."""
+    targets: list[tuple[str, str]] = []
+    with _readonly_status_conn() as conn:
+        if conn is None:
+            return targets
+        query = "SELECT owner_id, paper_id FROM paper_statuses ORDER BY updated_at ASC"
+        params: tuple[Any, ...] = ()
+        if limit is not None and limit > 0:
+            query += " LIMIT ?"
+            params = (int(limit),)
+        rows = conn.execute(query, params).fetchall()
+    for row in rows:
+        oid = _clean_optional_str(row["owner_id"])
+        pid = _clean_optional_str(row["paper_id"])
+        if oid and pid and is_valid_uuid(pid):
+            targets.append((oid, str(uuid.UUID(pid))))
+    return targets
+
+
+_RECONCILER_TELEMETRY_LOCK = threading.Lock()
+_RECONCILER_TELEMETRY: dict[str, Any] = {
+    "running": False,
+    "last_sweep_at": None,
+    "last_success_at": None,
+    "last_error": None,
+    "consecutive_failures": 0,
+    "reclaimed_vectors_total": 0,
+    "reclaimed_graphs_total": 0,
+}
+
+
+def update_reconciler_telemetry(**updates: Any) -> dict[str, Any]:
+    with _RECONCILER_TELEMETRY_LOCK:
+        _RECONCILER_TELEMETRY.update(updates)
+        return dict(_RECONCILER_TELEMETRY)
+
+
+def get_reconciler_telemetry() -> dict[str, Any]:
+    with _RECONCILER_TELEMETRY_LOCK:
+        return dict(_RECONCILER_TELEMETRY)
 
 
 def health_status() -> dict[str, Any]:
@@ -1676,8 +5132,18 @@ def health_status() -> dict[str, Any]:
             neo4j_available = True
         except PipelineError:
             pass
+    telemetry = get_reconciler_telemetry()
+    try:
+        alert_threshold = max(1, int(os.getenv("RG_RECONCILE_ALERT_THRESHOLD", "3")))
+    except ValueError:
+        alert_threshold = 3
+    overall_status = (
+        "degraded"
+        if int(telemetry.get("consecutive_failures") or 0) >= alert_threshold
+        else "ok"
+    )
     return {
-        "status": "ok",
+        "status": overall_status,
         "services": {
             "openalex": {"configured": True, "connection": "not_checked", "description": "Public scholarly metadata search"},
             "embeddings": {"configured": bool(os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")), "provider": "custom OpenAI-compatible API" if os.getenv("LLM_BASE_URL") else "OpenAI-compatible API", "model": os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")},
@@ -1689,5 +5155,6 @@ def health_status() -> dict[str, Any]:
             },
             "neo4j": {"configured": neo4j_configured, "available": neo4j_available},
         },
+        "reconciler": telemetry,
         "private_uploads": False,
     }
