@@ -201,15 +201,20 @@ export const WorkspacesPage: React.FC = () => {
   const chatControllerRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
-  const activeChatMessages = useMemo(
-    () => chatHistoryByWorkspace[activeWorkspaceId] || [],
-    [chatHistoryByWorkspace, activeWorkspaceId],
+  const storageReady = Boolean(
+    storageUserId &&
+    chatStorageOwnerId === storageUserId &&
+    scratchpadStorageOwnerId === storageUserId,
   );
-  const activeWorkspaceScratchpad =
-    workspaceScratchpads[activeWorkspaceId] ??
-    (Object.keys(workspaceScratchpads).length === 0 ? scratchpad : '');
+  const activeChatMessages = useMemo(
+    () => storageReady ? chatHistoryByWorkspace[activeWorkspaceId] || [] : [],
+    [chatHistoryByWorkspace, activeWorkspaceId, storageReady],
+  );
+  const activeWorkspaceScratchpad = storageReady
+    ? workspaceScratchpads[activeWorkspaceId] ?? ''
+    : '';
 
-  // Persist chat threads and notes separately for each signed-in user and workspace.
+  // Restore chat threads and notes scoped to both the signed-in user and active workspace.
   useEffect(() => {
     if (!storageUserId) {
       setChatHistoryByWorkspace({});
@@ -229,14 +234,19 @@ export const WorkspacesPage: React.FC = () => {
         isWorkspaceChatHistory,
       ),
     );
-    setWorkspaceScratchpads(
-      readUserStorageJson<Record<string, string>>(
-        storageUserId,
-        'workspace_scratchpads',
-        {},
-        isWorkspaceScratchpads,
-      ),
+
+    const storedScratchpads = readUserStorageJson<Record<string, string>>(
+      storageUserId,
+      'workspace_scratchpads',
+      {},
+      isWorkspaceScratchpads,
     );
+    // Keep legacy user-level notes by assigning them to the workspace active at migration time.
+    const nextScratchpads =
+      Object.keys(storedScratchpads).length === 0 && scratchpad.trim()
+        ? { [activeWorkspaceId]: scratchpad }
+        : storedScratchpads;
+    setWorkspaceScratchpads(nextScratchpads);
     setChatStorageOwnerId(storageUserId);
     setScratchpadStorageOwnerId(storageUserId);
   }, [storageUserId]);
@@ -775,6 +785,7 @@ export const WorkspacesPage: React.FC = () => {
         controller.signal,
         backendWorkspaceId,
       );
+      if (controller.signal.aborted) return;
       setChatHistoryByWorkspace(prev => ({
         ...prev,
         [activeWorkspaceId]: [
@@ -821,10 +832,11 @@ export const WorkspacesPage: React.FC = () => {
         ],
       }));
     } finally {
+      // An older, aborted request must not clear the loading state of a newer chat request.
       if (chatControllerRef.current === controller) {
         chatControllerRef.current = null;
+        setChatLoading(false);
       }
-      setChatLoading(false);
     }
   }, [
     activeWorkspace.id,
