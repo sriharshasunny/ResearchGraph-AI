@@ -499,6 +499,81 @@ def _parse_stored_paper_row(
     )
 
 
+def update_owned_paper_for_private_upload(
+    caller: AuthenticatedCaller,
+    *,
+    paper_id: uuid.UUID | str,
+    title: str,
+    abstract: str | None,
+    authors: Sequence[str],
+    publication_year: int | None,
+) -> StoredPaperRecord:
+    """Update only the authenticated user's canonical paper row for a manual PDF upload."""
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        target_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    existing = get_owned_paper(caller, target_uuid)
+    if existing is None:
+        raise PaperIdentityError("Paper not found.")
+
+    cleaned_title = title.strip()[:2000]
+    if not cleaned_title:
+        raise IdentityValidationError("Paper title is required.")
+    if publication_year is not None and (
+        isinstance(publication_year, bool)
+        or not isinstance(publication_year, int)
+        or not 1000 <= publication_year <= 3000
+    ):
+        raise IdentityValidationError("publication_year must be an integer between 1000 and 3000.")
+
+    cleaned_authors = [
+        item.strip()[:500]
+        for item in authors
+        if isinstance(item, str) and item.strip()
+    ][:100]
+    metadata = dict(existing.metadata or {})
+    if cleaned_authors:
+        metadata["authors"] = [{"name": item, "id": None} for item in cleaned_authors]
+    payload: dict[str, Any] = {
+        "title": cleaned_title,
+        "abstract": abstract.strip()[:100_000] if isinstance(abstract, str) and abstract.strip() else None,
+        "source_provider": "manual_upload",
+        "access_type": "private_upload",
+        "open_access": False,
+        "metadata": metadata,
+    }
+    payload["publication_year"] = publication_year
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="papers",
+        params={
+            "id": f"eq.{target_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "select": _PAPERS_SELECT_COLUMNS,
+        },
+        json_body=payload,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Paper not found.")
+    stored = _parse_stored_paper_row(
+        rows[0],
+        caller_uuid=caller_uuid,
+        expected_paper_uuid=target_uuid,
+    )
+    if stored is None:
+        raise PaperIdentityError("Paper not found.")
+    return stored
+
+
 def get_owned_paper(
     caller: AuthenticatedCaller,
     paper_id: uuid.UUID | str,
