@@ -18,6 +18,121 @@ interface ResearchKnowledgeCoreProps {
   onNavigate?: (target: string) => void;
 }
 
+const CORE_PILL_IDS = ['papers', 'authors', 'graph', 'insights', 'concepts', 'datasets', 'citations'] as const;
+
+interface EarthCanvasBundle {
+  day: HTMLCanvasElement;
+  spec: HTMLCanvasElement;
+  night: HTMLCanvasElement;
+  cloud: HTMLCanvasElement;
+}
+
+const earthCanvasCache: Record<string, EarthCanvasBundle> = {};
+
+interface CorePerfProfile {
+  tier: 'lite' | 'balanced' | 'high';
+  dprCap: number;
+  antialias: boolean;
+  precision: 'highp' | 'mediump';
+  texW: number;
+  texH: number;
+  earthWSeg: number;
+  earthHSeg: number;
+  cloudWSeg: number;
+  cloudHSeg: number;
+  dustCount: number;
+  maxAniso: number;
+  useGlowFilter: boolean;
+}
+
+function detectCorePerfProfile(): CorePerfProfile {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      tier: 'balanced',
+      dprCap: 1.25,
+      antialias: true,
+      precision: 'mediump',
+      texW: 640,
+      texH: 320,
+      earthWSeg: 64,
+      earthHSeg: 48,
+      cloudWSeg: 48,
+      cloudHSeg: 36,
+      dustCount: 54,
+      maxAniso: 2,
+      useGlowFilter: true,
+    };
+  }
+  let gpu = '';
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    const dbg = gl?.getExtension('WEBGL_debug_renderer_info');
+    if (dbg && gl) {
+      gpu = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '').toLowerCase();
+    }
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+  } catch {
+    // Fallback to CPU/memory heuristics when WebGL probe is restricted
+  }
+  const cores = navigator.hardwareConcurrency || 4;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory || 8;
+  const rawDpr = window.devicePixelRatio || 1;
+  const isSoft = /swiftshader|llvmpipe|software|basic render/i.test(gpu);
+  const isIntegrated = /intel|uhd|hd graphics|iris|vega|mali|adreno|powervr/i.test(gpu);
+  const isDiscrete = /nvidia|geforce|rtx|gtx|radeon rx|radeon pro|arc a/i.test(gpu);
+
+  if (isSoft || cores <= 4 || mem <= 4 || isIntegrated) {
+    return {
+      tier: 'lite',
+      dprCap: Math.min(rawDpr, 1.0),
+      antialias: false,
+      precision: 'mediump',
+      texW: 512,
+      texH: 256,
+      earthWSeg: 48,
+      earthHSeg: 36,
+      cloudWSeg: 40,
+      cloudHSeg: 28,
+      dustCount: 36,
+      maxAniso: 1,
+      useGlowFilter: false,
+    };
+  }
+  if (isDiscrete && cores >= 8 && mem >= 8) {
+    return {
+      tier: 'high',
+      dprCap: Math.min(rawDpr, 1.5),
+      antialias: true,
+      precision: 'highp',
+      texW: 1024,
+      texH: 512,
+      earthWSeg: 84,
+      earthHSeg: 56,
+      cloudWSeg: 56,
+      cloudHSeg: 42,
+      dustCount: 75,
+      maxAniso: 4,
+      useGlowFilter: true,
+    };
+  }
+  return {
+    tier: 'balanced',
+    dprCap: Math.min(rawDpr, 1.25),
+    antialias: rawDpr <= 1.1,
+    precision: 'mediump',
+    texW: 640,
+    texH: 320,
+    earthWSeg: 64,
+    earthHSeg: 48,
+    cloudWSeg: 48,
+    cloudHSeg: 36,
+    dustCount: 54,
+    maxAniso: 2,
+    useGlowFilter: true,
+  };
+}
+
 export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ onNavigate }) => {
   const { setActivePage, setSearchQuery } = useApp();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -100,30 +215,42 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
   const [pillPositions, setPillPositions] = useState<
     Record<string, { x: number; y: number; startX: number; startY: number; ax: number; ay: number }>
   >({});
+  const [perf] = useState<CorePerfProfile>(detectCorePerfProfile);
+  const [useSvgGlow, setUseSvgGlow] = useState<boolean>(() => perf.useGlowFilter);
+  const svgBeaconRefs = useRef<Record<string, {
+    lineGlow?: SVGLineElement | null;
+    lineMain?: SVGLineElement | null;
+    halo?: SVGCircleElement | null;
+    midDot?: SVGCircleElement | null;
+    coreDot?: SVGCircleElement | null;
+  }>>({});
 
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
     if (!container || !canvas) return;
 
+    let activeDpr = perf.dprCap;
     let W = container.clientWidth || 640;
     let H = container.clientHeight || 450;
 
-    // ── WebGL Renderer: Full Alpha Transparency ──
+    // ── WebGL Renderer: Adaptive GPU Tier + Full Alpha Transparency ──
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
         canvas,
-        antialias: true,
+        antialias: perf.antialias,
         alpha: true,
-        powerPreference: 'high-performance'
+        powerPreference: 'high-performance',
+        precision: perf.precision,
+        stencil: false
       });
     } catch {
       return;
     }
 
     renderer.setSize(W, H);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(activeDpr);
     renderer.setClearColor(0x000000, 0); // 100% transparent clear
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
@@ -154,9 +281,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       c.width = w; c.height = h;
       return c;
     };
+    const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), perf.maxAniso);
     const tex = (c: HTMLCanvasElement) => {
       const t = new THREE.CanvasTexture(c);
-      t.anisotropy = 4;
+      t.anisotropy = maxAniso;
       return t;
     };
 
@@ -290,21 +418,33 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       [39, 116], [13, 100], [22, 114], [-6, 106], [14, 121]
     ];
 
-    // Landing Page Realistic Procedural Earth Generator
+    // Landing Page Realistic Procedural Earth Generator (cached per resolution tier)
     const mkLandingEarth = () => {
-      const W = 1024, H = 512;
-      const c = mkc(W, H), x = c.getContext('2d')!;
-      const im = x.createImageData(W, H), d = im.data;
-      const cs = mkc(512, 256), xs = cs.getContext('2d')!;
-      const is = xs.createImageData(512, 256), ds = is.data;
+      const cacheKey = `${perf.texW}x${perf.texH}`;
+      const cached = earthCanvasCache[cacheKey];
+      if (cached) {
+        return {
+          day: tex(cached.day),
+          spec: tex(cached.spec),
+          night: tex(cached.night),
+          cloud: tex(cached.cloud),
+        };
+      }
 
-      for (let j = 0; j < H; j++) {
-        const v = (j + 0.5) / H, lat = (0.5 - v) * Math.PI;
+      const TW = perf.texW, TH = perf.texH;
+      const SW = Math.max(256, TW >> 1), SH = Math.max(128, TH >> 1);
+      const c = mkc(TW, TH), x = c.getContext('2d')!;
+      const im = x.createImageData(TW, TH), d = im.data;
+      const cs = mkc(SW, SH), xs = cs.getContext('2d')!;
+      const is = xs.createImageData(SW, SH), ds = is.data;
+
+      for (let j = 0; j < TH; j++) {
+        const v = (j + 0.5) / TH, lat = (0.5 - v) * Math.PI;
         const cla = Math.cos(lat), sla = Math.sin(lat);
         const la = Math.abs(lat) / D2R;
 
-        for (let i = 0; i < W; i++) {
-          const u = (i + 0.5) / W, lon = (u - 0.5) * 2 * Math.PI;
+        for (let i = 0; i < TW; i++) {
+          const u = (i + 0.5) / TW, lon = (u - 0.5) * 2 * Math.PI;
           const px = Math.cos(lon) * cla, pz = -Math.sin(lon) * cla;
           const a = sm(0.35, 0.65, landAt(u, v));
           const n1 = fbm(px * 5 + 3, sla * 5, pz * 5, 4);
@@ -352,17 +492,17 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
             r = orr; g = og; b = obb;
           }
 
-          const p = (j * W + i) * 4;
+          const p = (j * TW + i) * 4;
           d[p] = r; d[p + 1] = g; d[p + 2] = b; d[p + 3] = 255;
         }
       }
       x.putImageData(im, 0, 0);
 
       // Ocean Specular Map
-      for (let j = 0; j < 256; j++) {
-        for (let i = 0; i < 512; i++) {
-          const p = (j * 512 + i) * 4;
-          const o = landAt((i + 0.5) / 512, (j + 0.5) / 256) > 0.5 ? 0 : 255;
+      for (let j = 0; j < SH; j++) {
+        for (let i = 0; i < SW; i++) {
+          const p = (j * SW + i) * 4;
+          const o = landAt((i + 0.5) / SW, (j + 0.5) / SH) > 0.5 ? 0 : 255;
           ds[p] = ds[p + 1] = ds[p + 2] = o;
           ds[p + 3] = 255;
         }
@@ -370,16 +510,17 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       xs.putImageData(is, 0, 0);
 
       // Golden Research City Lights on Night Side
-      const cn = mkc(1024, 512), xn = cn.getContext('2d')!;
+      const cn = mkc(TW, TH), xn = cn.getContext('2d')!;
       xn.fillStyle = '#000';
-      xn.fillRect(0, 0, 1024, 512);
+      xn.fillRect(0, 0, TW, TH);
       xn.globalCompositeOperation = 'lighter';
-      const cen = CITIES.map(q => [q[0], q[1], 90]);
+      const cityMul = TW / 1024;
+      const cen = CITIES.map(q => [q[0], q[1], Math.round(90 * cityMul)]);
       let tr = 0;
       while (cen.length < 150 && tr++ < 3000) {
         const la = Math.asin(rnd(-1, 1)) / D2R, lo = rnd(-180, 180);
         if (Math.abs(la) < 62 && landAt((lo + 180) / 360, (90 - la) / 180) > 0.5) {
-          cen.push([la, lo, 40]);
+          cen.push([la, lo, Math.round(40 * cityMul)]);
         }
       }
       cen.forEach(q => {
@@ -388,30 +529,33 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           const lo = q[1] + (Math.random() + Math.random() + Math.random() - 1.5) * 4.2;
           if (landAt((lo + 180) / 360, (90 - la) / 180) < 0.5) continue;
           xn.fillStyle = `rgba(255, ${190 + (rnd(0, 50) | 0)}, ${110 + (rnd(0, 60) | 0)}, ${rnd(0.35, 0.9)})`;
-          const s = rnd(1, 2.2);
-          xn.fillRect(((lo + 180) / 360) * 1024, ((90 - la) / 180) * 512, s, s);
+          const s = rnd(1, 2.2) * Math.max(0.75, cityMul);
+          xn.fillRect(((lo + 180) / 360) * TW, ((90 - la) / 180) * TH, s, s);
         }
       });
 
       // Natural Atmospheric Swirling Clouds
-      const cc = mkc(1024, 512), xc = cc.getContext('2d')!;
-      const ic = xc.createImageData(1024, 512), dc = ic.data;
-      for (let j = 0; j < 512; j++) {
-        const lat = (0.5 - (j + 0.5) / 512) * Math.PI;
+      const cc = mkc(TW, TH), xc = cc.getContext('2d')!;
+      const ic = xc.createImageData(TW, TH), dc = ic.data;
+      const cloudOctA = perf.tier === 'lite' ? 4 : 5;
+      const cloudOctB = perf.tier === 'lite' ? 2 : 3;
+      for (let j = 0; j < TH; j++) {
+        const lat = (0.5 - (j + 0.5) / TH) * Math.PI;
         const cla = Math.cos(lat), sla = Math.sin(lat);
-        for (let i = 0; i < 1024; i++) {
-          const lon = ((i + 0.5) / 1024 - 0.5) * 2 * Math.PI;
+        for (let i = 0; i < TW; i++) {
+          const lon = ((i + 0.5) / TW - 0.5) * 2 * Math.PI;
           const px = Math.cos(lon) * cla, pz = -Math.sin(lon) * cla;
-          const n = fbm(px * 3 + 1.7, sla * 3.4, pz * 3, 5);
-          const w = fbm(px * 9, sla * 9, pz * 9, 3);
+          const n = fbm(px * 3 + 1.7, sla * 3.4, pz * 3, cloudOctA);
+          const w = fbm(px * 9, sla * 9, pz * 9, cloudOctB);
           const al = sm(0.5, 0.74, n + (w - 0.5) * 0.25);
-          const p = (j * 1024 + i) * 4;
+          const p = (j * TW + i) * 4;
           dc[p] = dc[p + 1] = dc[p + 2] = 255;
           dc[p + 3] = al * 215;
         }
       }
       xc.putImageData(ic, 0, 0);
 
+      earthCanvasCache[cacheKey] = { day: c, spec: cs, night: cn, cloud: cc };
       return { day: tex(c), spec: tex(cs), night: tex(cn), cloud: tex(cc) };
     };
 
@@ -483,12 +627,12 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       `
     });
 
-    const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(GLOBE_R, 96, 64), earthMat);
+    const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(GLOBE_R, perf.earthWSeg, perf.earthHSeg), earthMat);
     spinGroup.add(earthMesh);
 
     // Natural Clouds Layer from landing page
     const cloudsMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(GLOBE_R * 1.012, 64, 48),
+      new THREE.SphereGeometry(GLOBE_R * 1.012, perf.cloudWSeg, perf.cloudHSeg),
       new THREE.MeshLambertMaterial({
         map: E.cloud,
         transparent: true,
@@ -500,7 +644,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     spinGroup.add(cloudsMesh);
 
     // Subtle Ambient Research Constellation Particles (Twinkling subtle stars/dust across hero mountains)
-    const DUST_COUNT = 75;
+    const DUST_COUNT = perf.dustCount;
     const dustGeo = new THREE.BufferGeometry();
     const dustPos = new Float32Array(DUST_COUNT * 3);
     const dustColors = new Float32Array(DUST_COUNT * 3);
@@ -1070,6 +1214,60 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerUp);
 
+    const pillBaseAnchorY: Record<string, number> = {};
+    const tmpProj = new THREE.Vector3();
+    const tmpBaseGlobePos = new THREE.Vector3();
+    const tmpFw = new THREE.Vector3();
+    const tmpTailOffset = new THREE.Vector3(0, -0.01, -0.06);
+    const tmpTailPos = new THREE.Vector3();
+    const tmpCarryOffset = new THREE.Vector3(0, -0.045, 0.02);
+    const tmpLocalImpact = new THREE.Vector3();
+
+    const computeAndCommitPillLayout = () => {
+      const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
+      const vw = vh * (W / H);
+      if (W >= 1150) {
+        tmpBaseGlobePos.set(0.35 * vw, 0, 0);
+      } else if (W >= 900) {
+        tmpBaseGlobePos.set(0.30 * vw, 0, 0);
+      } else {
+        tmpBaseGlobePos.set(0, -vh * 0.28, 0);
+      }
+      masterGlobe.position.x = tmpBaseGlobePos.x;
+
+      tmpProj.copy(tmpBaseGlobePos).project(camera);
+      const G_X = (tmpProj.x + 1) * 0.5 * W;
+      const G_Y = (1 - tmpProj.y) * 0.5 * H;
+      const screenGlobeR = (GLOBE_R / 5.2) * (H / (2 * Math.tan(THREE.MathUtils.degToRad(19))));
+      const totalPills = CORE_PILL_IDS.length;
+      const nextPos: Record<
+        string,
+        { x: number; y: number; startX: number; startY: number; ax: number; ay: number }
+      > = {};
+
+      CORE_PILL_IDS.forEach((pillId, index) => {
+        const tSlot = (index - (totalPills - 1) / 2) / ((totalPills - 1) / 2);
+        const stepY = Math.min(50, Math.max(42, (H - 96) / 6));
+        let py = G_Y + tSlot * (3 * stepY);
+        py = THREE.MathUtils.clamp(py, 22, H - 26);
+
+        const rimAngle = tSlot * (Math.PI * 0.31);
+        const ax = G_X + screenGlobeR * Math.cos(rimAngle);
+        const ay = G_Y + screenGlobeR * Math.sin(rimAngle);
+        pillBaseAnchorY[pillId] = ay;
+
+        const baseLineLen = 46;
+        const contourOffset = Math.cos(tSlot * (Math.PI * 0.48)) * 32;
+        let startX = ax + baseLineLen + contourOffset;
+        const maxStartX = W - 185;
+        if (startX > maxStartX) startX = maxStartX;
+        if (startX < ax + 28) startX = ax + 28;
+
+        nextPos[pillId] = { x: startX, y: py, startX, startY: py, ax, ay };
+      });
+      setPillPositions(nextPos);
+    };
+
     const handleResize = () => {
       if (!container) return;
       W = container.clientWidth || 640;
@@ -1077,61 +1275,119 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       camera.aspect = W / H;
       camera.updateProjectionMatrix();
       renderer.setSize(W, H);
-
-      const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
-      const vw = vh * (W / H);
-      if (W >= 1150) {
-        masterGlobe.position.x = 0.35 * vw; // Right-positioned globe with organic contoured HUD clearance
-      } else if (W >= 900) {
-        masterGlobe.position.x = 0.30 * vw;
-      } else {
-        masterGlobe.position.x = 0;
-      }
+      computeAndCommitPillLayout();
     };
+
+    computeAndCommitPillLayout();
 
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(container);
 
     const projectToScreen = (v: THREE.Vector3) => {
-      const p = v.clone().project(camera);
+      const p = tmpProj.copy(v).project(camera);
       return {
         x: (p.x + 1) * 0.5 * W,
         y: (1 - p.y) * 0.5 * H
       };
     };
 
-    let animId: number;
-    const clock = new THREE.Clock();
+    let animId = 0;
+    let isInView = true;
+    let disposed = false;
+    let elapsed = 0;
+    let lastNow = performance.now();
+    let fpsWinStart = lastNow;
+    let fpsFrames = 0;
+    let lastAnchorDeltaPx = 0;
 
-    const animate = () => {
+    const applyDpr = (nextDpr: number) => {
+      const clamped = Math.max(0.75, Math.min(perf.dprCap, nextDpr));
+      if (Math.abs(clamped - activeDpr) < 0.05) return;
+      activeDpr = clamped;
+      renderer.setPixelRatio(activeDpr);
+      renderer.setSize(W, H, false);
+    };
+
+    const shouldRun = () => !disposed && isInView && document.visibilityState === 'visible';
+    const startLoop = () => {
+      if (!animId && shouldRun()) {
+        lastNow = performance.now();
+        fpsWinStart = lastNow;
+        fpsFrames = 0;
+        animId = requestAnimationFrame(animate);
+      }
+    };
+    const stopLoop = () => {
+      if (animId) {
+        cancelAnimationFrame(animId);
+        animId = 0;
+      }
+    };
+
+    const intersectionObserver = 'IntersectionObserver' in window
+      ? new IntersectionObserver(
+          (entries) => {
+            isInView = Boolean(entries[0]?.isIntersecting);
+            if (shouldRun()) startLoop();
+            else stopLoop();
+          },
+          { rootMargin: '120px 0px' }
+        )
+      : null;
+    intersectionObserver?.observe(container);
+
+    const onVisibilityChange = () => {
+      if (shouldRun()) startLoop();
+      else stopLoop();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const animate = (now: number) => {
+      animId = 0;
+      if (!shouldRun()) return;
       animId = requestAnimationFrame(animate);
-      const dt = clock.getDelta();
-      const elapsed = clock.getElapsedTime();
+
+      const dt = Math.min(Math.max((now - lastNow) / 1000, 0.001), 0.05);
+      lastNow = now;
+      const dt60 = dt * 60;
+      elapsed += dt;
+
+      fpsFrames++;
+      if (now - fpsWinStart >= 650) {
+        const avgMs = (now - fpsWinStart) / fpsFrames;
+        if (avgMs > 18.5 && activeDpr > 0.8) {
+          applyDpr(activeDpr - 0.15);
+          if (avgMs > 24) setUseSvgGlow(false);
+        }
+        fpsWinStart = now;
+        fpsFrames = 0;
+      }
 
       // 1. Globe Panoramic Positioning & Soft Levitation
       const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
       const vw = vh * (W / H);
+      const bobY = Math.sin(elapsed * 0.9) * 0.03;
       if (W >= 1150) {
         masterGlobe.position.x = 0.35 * vw;
-        masterGlobe.position.y = Math.sin(elapsed * 0.9) * 0.03;
+        masterGlobe.position.y = bobY;
       } else if (W >= 900) {
         masterGlobe.position.x = 0.30 * vw;
-        masterGlobe.position.y = Math.sin(elapsed * 0.9) * 0.03;
+        masterGlobe.position.y = bobY;
       } else {
         masterGlobe.position.x = 0;
-        masterGlobe.position.y = -vh * 0.28 + Math.sin(elapsed * 0.9) * 0.03;
+        masterGlobe.position.y = -vh * 0.28 + bobY;
       }
 
-      // 2. Drag & Natural Earth Rotation
+      // 2. Drag & Natural Earth Rotation (delta-time normalized for 60/90/120Hz+)
       if (!isDragging) {
-        rotVelY *= 0.94;
-        targetRotY += rotVelY;
+        rotVelY *= Math.pow(0.94, dt60);
+        targetRotY += rotVelY * dt60;
       }
-      spinGroup.rotation.y += (targetRotY - spinGroup.rotation.y) * 0.08;
+      spinGroup.rotation.y += (targetRotY - spinGroup.rotation.y) * Math.min(1, 0.08 * dt60);
 
       // Slow continuous rotation of the natural Earth and clouds
-      earthMesh.rotation.y += 0.0022;
-      cloudsMesh.rotation.y += 0.0030;
+      earthMesh.rotation.y += 0.0022 * dt60;
+      cloudsMesh.rotation.y += 0.0030 * dt60;
 
       // Animate ambient research constellation particles
       const posAttr = dustGeo.attributes.position;
@@ -1186,12 +1442,12 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       birdState.speed = THREE.MathUtils.clamp(birdState.speed + (targetSpeed - birdState.speed) * dt * 1.8, 1.1, 2.2);
 
       // Forward flight translation
-      const bFw = new THREE.Vector3(
+      tmpFw.set(
         Math.cos(birdState.pitch) * Math.sin(birdState.yaw),
         Math.sin(birdState.pitch),
         Math.cos(birdState.pitch) * Math.cos(birdState.yaw)
       );
-      birdState.pos.addScaledVector(bFw, birdState.speed * dt);
+      birdState.pos.addScaledVector(tmpFw, birdState.speed * dt);
 
       // CRITICAL: Ensure bird NEVER drops behind the Earth or outside camera frustum
       birdState.pos.z = THREE.MathUtils.clamp(birdState.pos.z, 0.95, 1.95);
@@ -1230,9 +1486,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       birdRoot.rotation.set(-birdState.pitch, birdState.yaw, birdState.bank);
 
       // ── Update Aerodynamic Trail History ──
-      const tailPos = birdRoot.position.clone().add(
-        new THREE.Vector3(0, -0.01, -0.06).applyEuler(birdRoot.rotation)
-      );
+      const tailPos = tmpTailPos.copy(tmpTailOffset).applyEuler(birdRoot.rotation).add(birdRoot.position).clone();
       trailHistory.unshift(tailPos);
       if (trailHistory.length > TRAIL_LEN) trailHistory.pop();
       for (let i = 0; i < trailHistory.length; i++) {
@@ -1260,9 +1514,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         // Phase 1: Bird carrying paper toward distant mountain launch vantage point
         courierProgress += dt * 0.65;
         paperMat.opacity = Math.min(1.0, courierProgress * 2.2);
-        activePaper.position.copy(birdRoot.position).add(
-          new THREE.Vector3(0, -0.045, 0.02).applyEuler(birdRoot.rotation)
-        );
+        activePaper.position.copy(tmpTailPos.copy(tmpCarryOffset).applyEuler(birdRoot.rotation).add(birdRoot.position));
         activePaper.rotation.copy(birdRoot.rotation);
 
         if (courierProgress >= 1.0) {
@@ -1320,7 +1572,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           rippleMesh2.quaternion.copy(camera.quaternion);
 
           // Position impact beacon in local globe space
-          const localImpact = spinGroup.worldToLocal(throwDestPos.clone()).normalize().multiplyScalar(GLOBE_R);
+          const localImpact = spinGroup.worldToLocal(tmpLocalImpact.copy(throwDestPos)).normalize().multiplyScalar(GLOBE_R).clone();
           impactBeacon.position.copy(localImpact).multiplyScalar(1.015);
           (impactBeacon.material as THREE.SpriteMaterial).opacity = 1.0;
           impactBeacon.scale.setScalar(0.09);
@@ -1409,68 +1661,37 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       }
 
       // ─────────────────────────────────────────────────────────
-      // 6. ALL 7 HUD PILLS CONTOURED ORGANICALLY ALONG EARTH'S CURVATURE
+      // 6. UPDATE SVG GLOBE RIM ANCHORS WITHOUT REACT RE-RENDERS
       // ─────────────────────────────────────────────────────────
-      const newPos: Record<
-        string,
-        { x: number; y: number; startX: number; startY: number; ax: number; ay: number }
-      > = {};
-
-      const globeScreen = projectToScreen(masterGlobe.position);
-      const G_X = globeScreen.x;
-      const G_Y = globeScreen.y;
-      const screenGlobeR = (GLOBE_R / 5.2) * (H / (2 * Math.tan(THREE.MathUtils.degToRad(19))));
-
-      const totalPills = pillDefs.length;
-
-      pillDefs.forEach((p, index) => {
-        // Vertical slot normalized between -1.0 (top pill, index 0) and +1.0 (bottom pill, index 6)
-        const tSlot = (index - (totalPills - 1) / 2) / ((totalPills - 1) / 2);
-
-        // Even vertical distribution across the right hemisphere
-        const stepY = Math.min(50, Math.max(42, (H - 96) / 6));
-        let py = G_Y + tSlot * (3 * stepY);
-        py = THREE.MathUtils.clamp(py, 22, H - 26);
-
-        // Rim anchor angle on the right hemisphere of Earth (-56 deg to +56 deg)
-        const rimAngle = tSlot * (Math.PI * 0.31);
-
-        // Exact anchor coordinate directly on the Earth rim perimeter
-        const ax = G_X + screenGlobeR * Math.cos(rimAngle);
-        const ay = G_Y + screenGlobeR * Math.sin(rimAngle);
-
-        // Staggered contour curve matching the reference design:
-        // Apex (equator) steps furthest right (+32px), top & bottom step gently inward
-        const baseLineLen = 46;
-        const contourOffset = Math.cos(tSlot * (Math.PI * 0.48)) * 32;
-        let startX = ax + baseLineLen + contourOffset;
-
-        // Ensure pill stays within hero banner boundary
-        const maxStartX = W - 185;
-        if (startX > maxStartX) startX = maxStartX;
-        if (startX < ax + 28) startX = ax + 28;
-
-        const startY = py;
-
-        newPos[p.id] = {
-          x: startX,
-          y: py,
-          startX,
-          startY,
-          ax,
-          ay
-        };
-      });
-
-      setPillPositions(newPos);
+      const screenPerWorldY = H / (2 * Math.tan(THREE.MathUtils.degToRad(19)) * 5.2);
+      const anchorDeltaPx = -bobY * screenPerWorldY;
+      if (Math.abs(anchorDeltaPx - lastAnchorDeltaPx) >= 0.45) {
+        lastAnchorDeltaPx = anchorDeltaPx;
+        for (let idx = 0; idx < CORE_PILL_IDS.length; idx++) {
+          const pillId = CORE_PILL_IDS[idx];
+          const baseY = pillBaseAnchorY[pillId];
+          if (baseY === undefined) continue;
+          const nextAy = (baseY + anchorDeltaPx).toFixed(1);
+          const refs = svgBeaconRefs.current[pillId];
+          if (!refs) continue;
+          if (refs.lineGlow) refs.lineGlow.setAttribute('y2', nextAy);
+          if (refs.lineMain) refs.lineMain.setAttribute('y2', nextAy);
+          if (refs.halo) refs.halo.setAttribute('cy', nextAy);
+          if (refs.midDot) refs.midDot.setAttribute('cy', nextAy);
+          if (refs.coreDot) refs.coreDot.setAttribute('cy', nextAy);
+        }
+      }
 
       renderer.render(scene, camera);
     };
 
-    animate();
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(animId);
+      disposed = true;
+      stopLoop();
+      intersectionObserver?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver.disconnect();
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
@@ -1478,7 +1699,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       canvas.removeEventListener('pointercancel', onPointerUp);
       renderer.dispose();
     };
-  }, []);
+  }, [perf]);
 
   return (
     <div
@@ -1510,10 +1731,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         {pillDefs.map(p => {
           const pos = pillPositions[p.id];
           if (!pos) return null;
+          if (!svgBeaconRefs.current[p.id]) svgBeaconRefs.current[p.id] = {};
+          const slot = svgBeaconRefs.current[p.id];
           return (
             <g key={p.id}>
               {/* Soft ambient optical glow line */}
               <line
+                ref={(el) => { slot.lineGlow = el; }}
                 x1={pos.startX}
                 y1={pos.startY}
                 x2={pos.ax}
@@ -1521,10 +1745,11 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
                 stroke={p.color}
                 strokeWidth="2.8"
                 opacity="0.30"
-                filter="url(#coreGlow)"
+                filter={useSvgGlow ? 'url(#coreGlow)' : undefined}
               />
               {/* Crisp colored connector line from pill left edge directly to Earth rim beacon */}
               <line
+                ref={(el) => { slot.lineMain = el; }}
                 x1={pos.startX}
                 y1={pos.startY}
                 x2={pos.ax}
@@ -1535,14 +1760,16 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
               />
               {/* Multi-tier glowing beacon on Earth rim */}
               <circle
+                ref={(el) => { slot.halo = el; }}
                 cx={pos.ax}
                 cy={pos.ay}
                 r="6.5"
                 fill={p.color}
                 opacity="0.45"
-                filter="url(#coreGlow)"
+                filter={useSvgGlow ? 'url(#coreGlow)' : undefined}
               />
               <circle
+                ref={(el) => { slot.midDot = el; }}
                 cx={pos.ax}
                 cy={pos.ay}
                 r="3.5"
@@ -1550,6 +1777,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
                 opacity="0.95"
               />
               <circle
+                ref={(el) => { slot.coreDot = el; }}
                 cx={pos.ax}
                 cy={pos.ay}
                 r="1.5"
