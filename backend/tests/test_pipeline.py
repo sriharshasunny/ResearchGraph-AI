@@ -2859,5 +2859,180 @@ def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_g
     # Literature review uses RAG + shared graph connections cleanly
     rev = pipeline.generate_literature_review(USER_A, [paper_1, paper_2], topic="Vision Transformers")
     assert rev["topic"] == "Vision Transformers"
-    assert len(rev["sections"]) >= 2
+    assert len(rev["sections"]) == 11
     assert any(c["entity"] == "Vision Transformers" for c in rev["shared_connections"])
+
+
+def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsistent_graph(monkeypatch, tmp_path):
+    import json
+    from backend import pipeline
+
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    paper_1 = "11111111-1111-4111-8111-111111111111"
+    paper_2 = "22222222-2222-4222-8222-222222222222"
+    paper_missing = "33333333-3333-4333-8333-333333333333"
+
+    # 1. Empty corpus returns insufficient_context with all 11 sections and zero references
+    empty_rev = pipeline.generate_literature_review(USER_A, [], topic="Graph RAG")
+    assert empty_rev["answer_type"] == "insufficient_context"
+    assert len(empty_rev["sections"]) == 11
+    assert empty_rev["citations"] == []
+    assert empty_rev["themes"] == []
+    assert empty_rev["gaps"] == []
+
+    # 2. Missing evidence paper (metadata only, no vector chunks or graph)
+    pipeline.claim_ingestion_status(
+        USER_A,
+        paper_missing,
+        provider_metadata={"id": paper_missing, "title": "Metadata Only Study", "year": 2025, "doi": "10.1000/missing"},
+    )
+    missing_rev = pipeline.generate_literature_review(USER_A, [paper_missing], topic="Missing Evidence")
+    assert missing_rev["answer_type"] == "insufficient_context"
+    assert len(missing_rev["sections"]) == 11
+    assert missing_rev["citations"] == []
+
+    # 3. Duplicate citation deduplication & strict paper scoping
+    pipeline.claim_ingestion_status(
+        USER_A,
+        paper_1,
+        provider_metadata={
+            "id": paper_1,
+            "title": "GraphRAG Limitations Study",
+            "authors": ["Ada Lovelace"],
+            "year": 2025,
+            "doi": "10.1000/p1",
+            "source_url": "https://example.org/p1",
+        },
+    )
+    pipeline.claim_ingestion_status(
+        USER_A,
+        paper_2,
+        provider_metadata={
+            "id": paper_2,
+            "title": "Vector Baseline Tradeoffs",
+            "authors": ["Alan Turing"],
+            "year": 2026,
+            "doi": "10.1000/p2",
+        },
+    )
+
+    dup_chunks_by_paper = {
+        paper_1: [
+            {
+                "chunk_id": "c-1",
+                "text": "However, GraphRAG suffers from a limitation in latency on large graphs.",
+                "metadata": {"paper_uuid": paper_1, "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
+            },
+            {
+                "chunk_id": "c-1",  # duplicate chunk_id
+                "text": "However, GraphRAG suffers from a limitation in latency on large graphs.",
+                "metadata": {"paper_uuid": paper_1, "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
+            },
+            {
+                "chunk_id": "c-1-copy",  # distinct id, identical text
+                "text": "However,   GraphRAG suffers from a limitation in latency on large graphs.",
+                "metadata": {"paper_uuid": paper_1, "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
+            },
+        ],
+        paper_2: [
+            {
+                "chunk_id": "c-2",
+                "text": "In contrast, dense retrieval outperforms sparse indexing on recall.",
+                "metadata": {"paper_uuid": paper_2, "page": 2, "section": "Experiments", "doi": "10.1000/p2"},
+            },
+        ],
+    }
+
+    monkeypatch.setattr(
+        pipeline,
+        "_query_chunks",
+        lambda owner_id, query, pids, limit=10: [
+            row
+            for pid in pids
+            for row in dup_chunks_by_paper.get(pid, [])
+        ] if owner_id == USER_A else [],
+    )
+    monkeypatch.setattr(pipeline, "get_paper_chunks", lambda owner_id, pid, limit=3: [])
+
+    # 4. Inconsistent graph data (paper_1 has mismatched graph_source_vector_generation_id -> must be excluded)
+    pipeline._save_status(
+        USER_A,
+        paper_1,
+        vector_ready=True,
+        vector_generation_id="vec-current",
+        graph_ready=True,
+        graph_generation_id="graph-stale",
+        graph_source_vector_generation_id="vec-old",
+    )
+    pipeline._save_status(
+        USER_A,
+        paper_2,
+        vector_ready=True,
+        vector_generation_id="vec-2",
+        graph_ready=False,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_fetch_consistent_canonical_subgraph",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Inconsistent graphs must not be queried")),
+    )
+
+    # Scoped to paper_1 & paper_2 under USER_A
+    scoped_rev = pipeline.generate_literature_review(USER_A, [paper_1, paper_2], topic="RAG Reliability")
+    assert scoped_rev["answer_type"] == "retrieval_only"
+    assert len(scoped_rev["sections"]) == 11
+    expected_titles = [
+        "Introduction to the research topic",
+        "Research themes",
+        "Methods and approaches used",
+        "Common datasets and benchmarks",
+        "Comparison of reported findings",
+        "Areas of agreement",
+        "Areas of disagreement",
+        "Limitations in existing studies",
+        "Open research questions",
+        "Candidate research directions",
+        "Conclusion",
+    ]
+    assert [s["title"] for s in scoped_rev["sections"]] == expected_titles
+    # Duplicate citations removed: exactly 1 for paper_1 and 1 for paper_2
+    assert len(scoped_rev["citations"]) == 2
+    assert {c["paper_id"] for c in scoped_rev["citations"]} == {paper_1, paper_2}
+    assert scoped_rev["citations"][0]["doi_url"] == "https://doi.org/10.1000/p1"
+    assert scoped_rev["inconsistent_graph_paper_ids"] == [paper_1]
+    assert scoped_rev["graph_consistent"] is False
+    # Candidate research gaps strictly labeled and scoped
+    assert len(scoped_rev["gaps"]) >= 1
+    assert all(g["label"] == "Candidate Research Gap" for g in scoped_rev["gaps"])
+    assert "does not establish" in scoped_rev["gaps"][0]["scope_note"]
+
+    # Scoped to USER_B must not leak USER_A papers or chunks
+    user_b_rev = pipeline.generate_literature_review(USER_B, [paper_1, paper_2], topic="RAG Reliability")
+    assert user_b_rev["answer_type"] == "insufficient_context"
+    assert user_b_rev["citations"] == []
+
+    # Scoped to single paper_1 excludes paper_2 citations
+    only_p1 = pipeline.generate_literature_review(USER_A, [paper_1], topic="RAG Reliability")
+    assert {c["paper_id"] for c in only_p1["citations"]} == {paper_1}
+
+    # 5. LLM sanitization strips hallucinated [S99] non-corpus citation markers
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        pipeline.EmbeddingProvider,
+        "complete",
+        lambda self, messages, json_mode=True: json.dumps({
+            "sections": [
+                {"title": "Introduction to the research topic", "content": "Grounded claim [S1] and invalid ref [S99]."},
+            ]
+        }),
+    )
+    llm_rev = pipeline.generate_literature_review(USER_A, [paper_1], topic="RAG Reliability")
+    assert llm_rev["answer_type"] == "grounded_generation"
+    assert len(llm_rev["sections"]) == 11
+    intro = llm_rev["sections"][0]
+    assert "[S99]" not in intro["content"]
+    assert "[S1]" in intro["content"]
+    assert intro["citation_indices"] == [1]
