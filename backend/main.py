@@ -994,8 +994,7 @@ def _enforce_smoke_ai_controls(caller: AuthenticatedCaller) -> None:
             status_code=403,
             detail="Operator authorization is required to run AI smoke checks.",
         )
-    if os.getenv("RATE_LIMIT_ENABLED", "").strip().lower() == "false":
-        return
+    # Always enforce spend/rate caps on /api/diagnostics/smoke-ai even if general RATE_LIMIT_ENABLED=false.
     user_allowed, user_retry = RATE_LIMITER.check(
         bucket="smoke_ai_user",
         subject=caller.user_id.strip().lower(),
