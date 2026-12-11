@@ -790,8 +790,14 @@ def test_live_supabase_rls_user_isolation_and_unauthenticated_rejection(monkeypa
         )
         assert unauth_res.status_code in (401, 403)
     finally:
-        _live_cleanup_papers(url, key, jwt_a, ids_a)
-        _live_cleanup_papers(url, key, jwt_b, ids_b)
+        cleanup_errors: list[Exception] = []
+        for label, tok, p_ids in (("user_a", jwt_a, ids_a), ("user_b", jwt_b, ids_b)):
+            try:
+                _live_cleanup_papers(url, key, tok, p_ids)
+            except Exception as exc:
+                cleanup_errors.append(RuntimeError(f"{label}: {exc}"))
+        if cleanup_errors:
+            raise AssertionError("; ".join(str(err) for err in cleanup_errors)) from cleanup_errors[0]
 
 
 @pytest.mark.skipif(_DIRECT_PG_ENV_MISSING, reason=_DIRECT_PG_SKIP_REASON)

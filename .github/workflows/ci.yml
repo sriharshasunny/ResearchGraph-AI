@@ -76,8 +76,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-      - name: Install dependencies
-        run: pip install -r backend/requirements.txt pytest
+      - name: Install live staging dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements-dev.txt
+      - name: Verify live staging Python dependencies
+        run: |
+          python -m pip check
+          python -c "import psycopg"
       - name: Enforce mandatory non-production staging target and preflight
         env:
           APP_ENV: staging

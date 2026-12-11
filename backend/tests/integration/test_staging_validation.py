@@ -193,6 +193,7 @@ def test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monk
     caller_b = paper_identity.AuthenticatedCaller(user_id=str(verify_access_token(jwt_b)), access_token=jwt_b)
     tag = uuid.uuid4().hex[:10]
     ws = None
+    cleanup_error: Exception | None = None
     try:
         ws = paper_identity.create_owned_workspace(caller_a, name=f"Stage-10B-{tag}", description="Tagged staging UAT workspace")
         deliv = paper_identity.create_workflow_deliverable(
@@ -214,8 +215,19 @@ def test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monk
         if ws is not None:
             try:
                 paper_identity.delete_owned_workspace(caller_a, ws.workspace_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                cleanup_error = exc
+                import warnings
+
+                warnings.warn(
+                    f"Live staging workspace cleanup failed for {ws.workspace_id}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=1,
+                )
+    if cleanup_error is not None:
+        raise AssertionError(
+            f"Live staging workspace cleanup failed for {ws.workspace_id}: {cleanup_error}"
+        ) from cleanup_error
 
 
 @pytest.mark.skipif(

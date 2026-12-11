@@ -101,18 +101,42 @@ def test_secret_redaction_filter_masks_tokens_keys_and_signed_urls():
 # ---------------------------------------------------------------------------
 
 def test_cors_allows_patch_and_delete_plus_security_headers_and_diagnostics_gate():
+    cors_mw = next(
+        (m for m in main.app.user_middleware if getattr(m.cls, "__name__", "") == "CORSMiddleware"),
+        None,
+    )
+    assert cors_mw is not None
+    mw_opts = getattr(cors_mw, "kwargs", None) or getattr(cors_mw, "options", None) or {}
+    allowed_origins = list(mw_opts.get("allow_origins") or ())
+    assert allowed_origins, "CORSMiddleware must define at least one allowed origin."
+    allowed_origin = allowed_origins[0]
+
     client = TestClient(main.app, raise_server_exceptions=False)
     preflight = client.options(
         "/api/workspaces/123",
         headers={
-            "Origin": "http://localhost:5173",
+            "Origin": allowed_origin,
             "Access-Control-Request-Method": "DELETE",
             "Access-Control-Request-Headers": "Authorization,Content-Type",
         },
     )
     assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == allowed_origin
     allow_methods = preflight.headers.get("access-control-allow-methods", "")
     assert "DELETE" in allow_methods and "PATCH" in allow_methods
+
+    disallowed_origin = "https://disallowed-origin.invalid"
+    assert disallowed_origin not in allowed_origins
+    disallowed = client.options(
+        "/api/workspaces/123",
+        headers={
+            "Origin": disallowed_origin,
+            "Access-Control-Request-Method": "DELETE",
+            "Access-Control-Request-Headers": "Authorization,Content-Type",
+        },
+    )
+    assert disallowed.status_code == 400
+    assert disallowed.headers.get("access-control-allow-origin") is None
 
     live = client.get("/api/health/live", headers={"X-Request-ID": "trace-123"})
     assert live.status_code == 200
