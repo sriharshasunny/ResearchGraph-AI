@@ -84,6 +84,8 @@ jobs:
           RG_STAGING_CONFIRMED: "1"
           RG_REQUIRE_STAGING_ALLOWLIST: "1"
           RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_USER_A_JWT: ${{ secrets.TEST_SUPABASE_USER_A_JWT }}
@@ -113,6 +115,8 @@ jobs:
           RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
           RG_STRICT_LIVE_TESTS: "1"
           REQUIRE_LIVE_IDENTITY_TESTS: "1"
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_USER_A_JWT: ${{ secrets.TEST_SUPABASE_USER_A_JWT }}
@@ -129,4 +133,4 @@ jobs:
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: |
           python -m pytest backend/tests/integration/ backend/tests/test_paper_identity.py backend/tests/test_private_assets.py backend/tests/test_graph_phase9b.py backend/tests/test_production_hardening.py --strict-markers --junitxml=/tmp/live-staging-junit.xml -q -rs
-          python -c "import xml.etree.ElementTree as ET, sys; root = ET.parse('/tmp/live-staging-junit.xml').getroot(); suite = root.find('testsuite') if root.tag == 'testsuites' else root; skipped = int((suite.attrib if suite is not None else {}).get('skipped', '0')); print(f'live_staging_skipped={skipped}'); sys.exit(1 if skipped > 0 else 0)"
+          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"

@@ -12,6 +12,7 @@ import subprocess
 import sys
 from typing import Any
 import uuid
+import xml.etree.ElementTree as ET
 
 from backend import main as api_main
 from backend import staging_preflight
@@ -232,6 +233,42 @@ def evaluate_staging_gate(
         "blockers": blockers,
         "warnings": warnings,
     }
+
+
+def parse_junit_skip_summary(xml_content: str) -> dict[str, int]:
+    """Aggregate test and skip counts across all <testsuite> elements for <testsuite> or <testsuites> roots."""
+    root = ET.fromstring(xml_content)
+    if root.tag == "testsuite":
+        suites = [root]
+    else:
+        suites = list(root.findall(".//testsuite"))
+    total_tests = 0
+    total_skipped = 0
+    for suite in suites:
+        testcases = list(suite.findall("./testcase"))
+        attr_tests = int(suite.attrib.get("tests") or 0)
+        attr_skipped = int(suite.attrib.get("skipped") or 0)
+        child_skipped = sum(1 for tc in testcases if tc.find("skipped") is not None)
+        total_tests += max(attr_tests, len(testcases))
+        total_skipped += max(attr_skipped, child_skipped)
+    if root.tag != "testsuite":
+        root_skipped = int(root.attrib.get("skipped") or 0)
+        total_skipped = max(total_skipped, root_skipped)
+    return {"suites": len(suites), "tests": total_tests, "skipped": total_skipped}
+
+
+def assert_no_junit_skips(junit_path: str | Path) -> int:
+    """Print safe numeric JUnit summary and return non-zero if any suite skipped tests or zero tests ran."""
+    content = Path(junit_path).read_text(encoding="utf-8")
+    summary = parse_junit_skip_summary(content)
+    print(
+        f"live_staging_suites={summary['suites']} "
+        f"live_staging_tests={summary['tests']} "
+        f"live_staging_skipped={summary['skipped']}"
+    )
+    if summary["suites"] == 0 or summary["tests"] == 0 or summary["skipped"] > 0:
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

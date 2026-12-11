@@ -696,7 +696,12 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "backend/tests/integration/" in ci_yml
     assert "backend/tests/test_production_hardening.py" in ci_yml
     assert "REQUIRE_LIVE_IDENTITY_TESTS" in ci_yml
-    assert "live_staging_skipped=" in ci_yml
+    assert "assert_no_junit_skips" in ci_yml
+    assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
+    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 2
+    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 2
+    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 2
+    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 2
 
     env_example = (root / ".env.example").read_text(encoding="utf-8")
     assert "uhwsbovuzmwvbgrynfiy" not in env_example
@@ -1072,3 +1077,53 @@ def test_smoke_ai_process_local_aggregate_limit_across_operators():
     finally:
         main.app.dependency_overrides.clear()
         observability.RATE_LIMITER.reset()
+
+
+def test_junit_multi_suite_skip_aggregation_fails_when_later_suite_skips(tmp_path):
+    from backend import staging_gate
+
+    # 1. Multi-suite report where first suite has 0 skips, second suite has 1 attribute skip, third has <skipped/> child
+    multi_xml = tmp_path / "multi_skipped.xml"
+    multi_xml.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="suite_one" tests="4" skipped="0" failures="0" errors="0">
+    <testcase name="t1"/><testcase name="t2"/><testcase name="t3"/><testcase name="t4"/>
+  </testsuite>
+  <testsuite name="suite_two" tests="2" skipped="1" failures="0" errors="0">
+    <testcase name="t5"/><testcase name="t6"><skipped message="no neo4j"/></testcase>
+  </testsuite>
+  <testsuite name="suite_three" tests="2" failures="0" errors="0">
+    <testcase name="t7"/><testcase name="t8"><skipped message="no llm"/></testcase>
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    summary = staging_gate.parse_junit_skip_summary(multi_xml.read_text(encoding="utf-8"))
+    assert summary == {"suites": 3, "tests": 8, "skipped": 2}
+    assert staging_gate.assert_no_junit_skips(multi_xml) == 1
+
+    # 2. Single <testsuite> root with skipped tests also fails
+    single_skipped = tmp_path / "single_skipped.xml"
+    single_skipped.write_text(
+        '<testsuite name="pytest" tests="3" skipped="1"><testcase name="a"/><testcase name="b"/><testcase name="c"><skipped/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    assert staging_gate.assert_no_junit_skips(single_skipped) == 1
+
+    # 3. Multi-suite report with 0 skips across all suites passes cleanly
+    multi_clean = tmp_path / "multi_clean.xml"
+    multi_clean.write_text(
+        """<testsuites>
+  <testsuite name="s1" tests="2" skipped="0"><testcase name="a"/><testcase name="b"/></testsuite>
+  <testsuite name="s2" tests="3" skipped="0"><testcase name="c"/><testcase name="d"/><testcase name="e"/></testsuite>
+</testsuites>""",
+        encoding="utf-8",
+    )
+    assert staging_gate.parse_junit_skip_summary(multi_clean.read_text(encoding="utf-8")) == {
+        "suites": 2,
+        "tests": 5,
+        "skipped": 0,
+    }
+    assert staging_gate.assert_no_junit_skips(multi_clean) == 0
