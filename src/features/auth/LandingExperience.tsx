@@ -178,6 +178,7 @@ const LandingExperience: React.FC<LandingExperienceProps> = ({ onLogin, onRegist
   const demoCloseRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const graphRef = useRef<HTMLDivElement>(null);
+  const globeIframeRef = useRef<HTMLIFrameElement>(null);
   const workflowRef = useRef<HTMLElement>(null);
   const workflowLineRef = useRef<HTMLSpanElement>(null);
   const scrollProgressRef = useRef<HTMLSpanElement>(null);
@@ -301,7 +302,17 @@ const LandingExperience: React.FC<LandingExperienceProps> = ({ onLogin, onRegist
     searchInputRef.current?.focus({ preventScroll: true });
   };
 
-  const showInteractiveGraph = supportsWebGL && !reducedMotion && graphInView;
+  useEffect(() => {
+    const syncVisibility = () => {
+      const active = supportsWebGL && !reducedMotion && graphInView && document.visibilityState === 'visible';
+      globeIframeRef.current?.contentWindow?.postMessage({ type: 'rg_visibility', active }, '*');
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => document.removeEventListener('visibilitychange', syncVisibility);
+  }, [supportsWebGL, reducedMotion, graphInView]);
+
+  const showInteractiveGraph = supportsWebGL && !reducedMotion;
 
   return (
     <main className="landing-shell">
@@ -360,7 +371,19 @@ const LandingExperience: React.FC<LandingExperienceProps> = ({ onLogin, onRegist
               <span className="landing-signal-wave landing-signal-wave-a" />
               <span className="landing-signal-wave landing-signal-wave-b" />
             </div>
-            {showInteractiveGraph ? <iframe title="Interactive illustrative ResearchGraph knowledge core" src="/knowledge_globe.html" loading="eager" allow="autoplay" /> : <KnowledgeGraphFallback />}
+            {showInteractiveGraph ? (
+              <iframe
+                ref={globeIframeRef}
+                title="Interactive illustrative ResearchGraph knowledge core"
+                src="/knowledge_globe.html"
+                loading="eager"
+                allow="autoplay"
+                onLoad={() => {
+                  const active = graphInView && document.visibilityState === 'visible';
+                  globeIframeRef.current?.contentWindow?.postMessage({ type: 'rg_visibility', active }, '*');
+                }}
+              />
+            ) : <KnowledgeGraphFallback />}
             <div className="landing-visual-insight landing-visual-insight-papers" aria-hidden="true"><FileText size={15} /><span><b>Evidence</b><small>connected sources</small></span></div>
             <div className="landing-visual-insight landing-visual-insight-network" aria-hidden="true"><GitBranch size={15} /><span><b>Context</b><small>relationships in view</small></span></div>
           </div>

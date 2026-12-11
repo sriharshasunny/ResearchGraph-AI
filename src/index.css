@@ -173,8 +173,8 @@
 .landing-data-note { display: flex; align-items: center; gap: 8px; margin: 20px 0 0; color: #AABDD9; font-size: 10px; letter-spacing: .01em; }
 .landing-status-dot { width: 7px; height: 7px; border-radius: 50%; background: #18B9D7; }
 .landing-hero-visual { position: relative; z-index: 1; display: grid; min-width: 0; min-height: 510px; place-items: center; }
-.landing-visual-frame { position: relative; display: grid; width: 100%; max-width: 690px; min-height: 510px; place-items: center; overflow: hidden; border: 0; border-radius: 0; background: radial-gradient(ellipse at 52% 48%, rgba(29, 81, 160, .19), rgba(11, 31, 69, .05) 43%, transparent 74%); box-shadow: none; isolation: isolate; }
-.landing-visual-frame iframe { position: absolute; z-index: 1; top: -22.5%; left: -22.5%; width: 145%; max-width: none; height: 145%; border: 0; background: transparent; }
+.landing-visual-frame { position: relative; display: grid; width: 100%; max-width: 690px; min-height: 510px; place-items: center; overflow: hidden; border: 0; border-radius: 0; background: radial-gradient(ellipse at 52% 48%, rgba(29, 81, 160, .19), rgba(11, 31, 69, .05) 43%, transparent 74%); box-shadow: none; isolation: isolate; contain: layout style paint; }
+.landing-visual-frame iframe { position: absolute; z-index: 1; top: -22.5%; left: -22.5%; width: 145%; max-width: none; height: 145%; border: 0; background: transparent; will-change: transform; }
 .landing-visual-orbit { position: absolute; z-index: 0; width: 70%; aspect-ratio: 1.5; border: 1px solid rgba(111, 166, 255, .1); border-radius: 50%; pointer-events: none; transform: rotate(-20deg); }
 .landing-orbit-two { width: 86%; aspect-ratio: 1.8; border-color: rgba(90, 207, 255, .09); transform: rotate(23deg); }
 .landing-visual-caption { position: absolute; right: 18px; bottom: 16px; z-index: 3; display: flex; align-items: center; gap: 7px; min-height: 34px; border: 1px solid rgba(161, 190, 235, .24); border-radius: 999px; padding: 5px 11px; background: rgba(7, 18, 39, .76); color: #DCE9FA; font-size: 10px; box-shadow: 0 8px 22px -13px rgba(0, 0, 0, .72); backdrop-filter: blur(10px); }
