@@ -172,7 +172,7 @@ export const LaunchSequence: React.FC<{ onComplete: () => void }> = ({ onComplet
                key={i} 
                className="w-1 bg-cyan-400/60 rounded-t-sm"
                animate={{ height: ['20%', '100%', '20%'] }}
-               transition={{ duration: Math.random() * 1 + 0.5, repeat: Infinity, ease: 'easeInOut', delay: Math.random() }}
+               transition={{ duration: 0.5 + ((i * 37) % 10) / 10, repeat: Infinity, ease: 'easeInOut', delay: ((i * 23) % 10) / 10 }}
              />
            ))}
         </div>

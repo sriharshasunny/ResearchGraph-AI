@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { comparePapers, type CompareResponse } from '../../services/api';
+import { comparePapers, saveWorkflowDeliverable, type CompareResponse } from '../../services/api';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -39,6 +39,14 @@ export const ComparePage: React.FC = () => {
   const [compareResult, setCompareResult] = useState<CompareResponse | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const [inspectedCell, setInspectedCell] = useState<{
+    paperId: string;
+    paperTitle: string;
+    aspectLabel: string;
+    value: string;
+    citationIndices: number[];
+  } | null>(null);
+  const [saveCmpNotice, setSaveCmpNotice] = useState<string | null>(null);
 
   const selectedPapers = comparisonPaperIds.length >= 2
     ? allPapers.filter(p => comparisonPaperIds.includes(p.id)).slice(0, 10)
@@ -50,19 +58,24 @@ export const ComparePage: React.FC = () => {
 
   const aspects = [
     { key: 'year', label: 'Publication Year', group: 'Overview' },
-    { key: 'problem', label: 'Research Problem', group: 'Problem & Method' },
-    { key: 'method', label: 'Core Method', group: 'Problem & Method' },
-    { key: 'architecture', label: 'Network Architecture', group: 'Architecture' },
-    { key: 'dataset', label: 'Primary Datasets', group: 'Data & Training' },
-    { key: 'training', label: 'Training Objective', group: 'Data & Training' },
-    { key: 'metrics', label: 'Key Evaluation Metrics', group: 'Results & Metrics' },
-    { key: 'results', label: 'Empirical Results', group: 'Results & Metrics' },
+    { key: 'problem', label: 'Research Problem', group: 'Problem & Objective' },
+    { key: 'objective', label: 'Objective', group: 'Problem & Objective' },
+    { key: 'method', label: 'Proposed Method', group: 'Methodology' },
+    { key: 'architecture', label: 'Model / Architecture', group: 'Methodology' },
+    { key: 'algorithms', label: 'Algorithms', group: 'Methodology' },
+    { key: 'dataset', label: 'Datasets', group: 'Data & Training' },
+    { key: 'training', label: 'Concepts & Training', group: 'Data & Training' },
+    { key: 'metrics', label: 'Evaluation Metrics', group: 'Results & Metrics' },
+    { key: 'results', label: 'Experimental Results', group: 'Results & Metrics' },
+    { key: 'baselines', label: 'Baselines', group: 'Results & Metrics' },
+    { key: 'main_contribution', label: 'Main Contribution', group: 'Overview' },
     { key: 'strengths', label: 'Key Strengths', group: 'Overview' },
-    { key: 'limitations', label: 'Limitations & Bottlenecks', group: 'Limitations' },
-    { key: 'reproducibility', label: 'Reproducibility', group: 'Limitations' },
+    { key: 'limitations', label: 'Limitations', group: 'Limitations & Future' },
+    { key: 'future_work', label: 'Future Work', group: 'Limitations & Future' },
+    { key: 'reproducibility', label: 'Reproducibility', group: 'Limitations & Future' },
   ];
 
-  const runComparison = useCallback(async (questionOverride?: string, signal?: AbortSignal) => {
+  const runComparison = async (questionOverride?: string, signal?: AbortSignal) => {
     const ids = selectedIdsKey ? selectedIdsKey.split('|') : [];
     if (ids.length < 2) {
       return;
@@ -94,7 +107,7 @@ export const ComparePage: React.FC = () => {
         setCompareLoading(false);
       }
     }
-  }, [activeWorkspace.id, activeWorkspace.isBackendSynced, focusQuestion, selectedIdsKey]);
+  };
 
   useEffect(() => {
     const ids = selectedIdsKey ? selectedIdsKey.split('|') : [];
@@ -148,12 +161,9 @@ export const ComparePage: React.FC = () => {
     const paper = selectedPapers.find(p => p.id === paperId);
     if (!paper) return 'Not available.';
     if (aspectKey === 'year') return paper.year ? `${paper.year}${paper.venue ? ` (${paper.venue})` : ''}` : (paper.venue || 'N/A');
-    if (aspectKey === 'problem') return paper.abstract ? `${paper.abstract.slice(0, 140)}${paper.abstract.length > 140 ? '...' : ''}` : 'Abstract not indexed yet.';
-    if (aspectKey === 'method') return paper.field || 'Index paper to extract methodology from text & graph.';
-    if (aspectKey === 'results') return paper.citationCountAvailable ? `${paper.citations.toLocaleString()} citations recorded.` : 'Index full text to inspect empirical metrics.';
-    if (aspectKey === 'strengths') return paper.keyFindings?.[0] || 'Index paper for RAG & Knowledge Graph breakdown.';
-    if (aspectKey === 'reproducibility') return paper.doi ? `DOI: ${paper.doi}` : (paper.url || 'Source metadata record');
-    return 'Index paper to extract from ChromaDB & Neo4j.';
+    if (aspectKey === 'problem') return paper.abstract ? `${paper.abstract.slice(0, 140)}${paper.abstract.length > 140 ? '...' : ''}` : 'Not reported in the selected source';
+    if (aspectKey === 'reproducibility') return paper.doi ? `DOI: ${paper.doi}` : (paper.url || 'Not reported in the selected source');
+    return 'Not reported in the selected source';
   };
 
   const isDifferentFromBaseline = (paperId: string, aspectKey: string) => {
@@ -203,10 +213,10 @@ export const ComparePage: React.FC = () => {
   const citations = activeCompareResult?.citations || [];
 
   return (
-    <div className="relative w-full h-full min-h-[calc(100vh-60px)] flex flex-col p-4 sm:p-6 lg:p-8 pb-24 bg-transparent">
-      <div className="max-w-[1440px] w-full mx-auto space-y-6 flex-1 flex flex-col">
+    <div className="relative w-full h-full min-h-[calc(100vh-64px)] overflow-x-hidden flex flex-col px-4 sm:px-6 lg:px-8 py-6 pb-24 bg-transparent">
+      <div className="max-w-[1620px] w-full mx-auto space-y-6 flex-1 flex flex-col">
         {/* ── HEADER ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4 shrink-0">
+        <div className="rg-glass-elevated rounded-2xl p-6 space-y-4 shrink-0">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <button
@@ -256,6 +266,31 @@ export const ComparePage: React.FC = () => {
               </button>
 
               <button
+                onClick={() => {
+                  if (!activeCompareResult) return;
+                  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
+                  const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
+                  void saveWorkflowDeliverable({
+                    workflow_type: 'paper_comparison',
+                    title: `Comparison: ${selectedPapers.map(p => p.title.slice(0, 28)).join(' vs ')}`.slice(0, 200),
+                    question: focusQuestion.trim() || 'Multi-paper structured comparison',
+                    status: activeCompareResult.answer_type === 'insufficient_context' ? 'insufficient_evidence' : 'completed',
+                    workspace_id: backendWsId,
+                    paper_ids: selectedPapers.map(p => p.id),
+                    output_payload: activeCompareResult as unknown as Record<string, unknown>,
+                    citations: activeCompareResult.citations,
+                  })
+                    .then(() => setSaveCmpNotice('Saved comparison deliverable to workspace cloud.'))
+                    .catch(err => setSaveCmpNotice(err instanceof Error ? err.message : 'Could not save deliverable.'));
+                }}
+                disabled={!activeCompareResult}
+                className="px-3.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 disabled:opacity-50 font-semibold text-[12px] flex items-center gap-1.5 shadow-sm transition-all"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Save Deliverable</span>
+              </button>
+
+              <button
                 onClick={handleExportComparison}
                 className="px-3.5 py-1.5 rounded-xl border border-gray-200 dark:border-white/[0.06] text-gray-700 dark:text-gray-200 bg-white dark:bg-[#111D35] hover:bg-gray-50 dark:hover:bg-white/[0.04] font-semibold text-[12px] flex items-center gap-1.5 shadow-sm transition-all"
               >
@@ -263,6 +298,9 @@ export const ComparePage: React.FC = () => {
                 <span>Export .md</span>
               </button>
             </div>
+            {saveCmpNotice && (
+              <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300">{saveCmpNotice}</p>
+            )}
           </div>
 
           {/* Focus Question Bar */}
@@ -329,7 +367,7 @@ export const ComparePage: React.FC = () => {
 
         {/* ── KNOWLEDGE GRAPH CONNECTIONS + RAG SYNTHESIS BOX ── */}
         {selectedPapers.length >= 2 && (
-          <div className="bg-gradient-to-r from-blue-50 dark:from-blue-900/20 to-indigo-50 dark:to-indigo-900/20 rounded-2xl p-6 border border-blue-100 dark:border-blue-900/30 shadow-sm shrink-0 space-y-4">
+          <div className="rg-glass rounded-2xl p-6 shrink-0 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 flex-wrap">
                 <h2 className="text-[14px] font-bold text-gray-900 dark:text-white flex items-center gap-2">
@@ -398,6 +436,26 @@ export const ComparePage: React.FC = () => {
               </div>
             </div>
 
+            {/* Comparability & Potential Contradictions */}
+            {(activeCompareResult?.contradictions || []).length > 0 && (
+              <div className="pt-3 border-t border-blue-200/60 dark:border-blue-800/40 space-y-2">
+                <div className="flex items-center gap-2 text-[12px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Experimental Comparability &amp; Conflicts</span>
+                </div>
+                <div className="grid gap-2 md:grid-cols-2">
+                  {activeCompareResult!.contradictions!.map((c, idx) => (
+                    <div key={idx} className="rounded-xl bg-white/90 dark:bg-[#0E172A]/90 border border-amber-200/80 dark:border-amber-800/50 p-3 text-xs space-y-1">
+                      <span className="inline-block rounded bg-amber-100 dark:bg-amber-900/50 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800 dark:text-amber-200">
+                        {c.status.replace(/_/g, ' ')}
+                      </span>
+                      <p className="text-slate-700 dark:text-slate-200 leading-relaxed">{c.explanation}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Shared Knowledge Graph Entity Bridges */}
             {sharedConnections.length > 0 && (
               <div className="pt-3 border-t border-blue-200/60 dark:border-blue-800/40 space-y-2.5">
@@ -432,7 +490,7 @@ export const ComparePage: React.FC = () => {
         )}
 
         {/* ── STRUCTURED COMPARISON TABLE ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl border border-gray-200 dark:border-white/[0.06] shadow-sm flex-1 overflow-hidden flex flex-col">
+        <div className="rg-glass-elevated rounded-2xl flex-1 overflow-hidden flex flex-col">
           <div className="overflow-auto flex-1 relative">
             <table className="w-full text-left border-collapse min-w-max">
               <thead className="sticky top-0 z-20 bg-white dark:bg-[#111D35] shadow-[0_1px_0_0_var(--border,#e5e7eb)]">
@@ -498,22 +556,42 @@ export const ComparePage: React.FC = () => {
                     {selectedPapers.map(paper => {
                       const val = getCellValue(paper.id, aspect.key);
                       const isDiff = isDifferentFromBaseline(paper.id, aspect.key);
+                      const cellCites = activeCompareResult?.cell_citations?.[paper.id]?.[aspect.key] || [];
 
                       return (
                         <td key={paper.id} className={`p-4 sm:p-5 border-l border-gray-100 dark:border-white/[0.04] leading-relaxed font-sans relative group/cell ${isDiff ? 'bg-amber-50/30 dark:bg-amber-900/10' : ''}`}>
                           <div className="flex flex-col gap-2">
-                            <span>{val}</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSearchQuery(`Explain the "${aspect.label}" of "${paper.title}" in simple, intuitive terms grounded in indexed excerpts.`);
-                                setActivePage('chat');
-                              }}
-                              className="hidden group-hover/cell:flex items-center gap-1 text-[11px] font-medium text-blue-600 bg-blue-50 dark:bg-blue-950/80 dark:text-blue-300 px-2 py-1 rounded w-fit mt-1 absolute bottom-2 right-2 shadow-sm"
-                            >
-                              <Sparkles className="w-3 h-3" />
-                              Explain simply
-                            </button>
+                            <span className={val === 'Not reported in the selected source' ? 'italic text-gray-400 dark:text-slate-500' : ''}>{val}</span>
+                            <div className="flex items-center justify-between gap-2 pt-1">
+                              {cellCites.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setInspectedCell({
+                                      paperId: paper.id,
+                                      paperTitle: paper.title,
+                                      aspectLabel: aspect.label,
+                                      value: val,
+                                      citationIndices: cellCites,
+                                    })
+                                  }
+                                  className="text-[10.5px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                                >
+                                  Inspect source ({cellCites.map(i => `[S${i}]`).join(', ')})
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSearchQuery(`Explain the "${aspect.label}" of "${paper.title}" based only on indexed excerpts.`);
+                                  setActivePage('chat');
+                                }}
+                                className="hidden group-hover/cell:flex items-center gap-1 text-[11px] font-medium text-blue-600 bg-blue-50 dark:bg-blue-950/80 dark:text-blue-300 px-2 py-0.5 rounded w-fit shadow-sm"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                Ask AI
+                              </button>
+                            </div>
                           </div>
                         </td>
                       );
@@ -524,6 +602,38 @@ export const ComparePage: React.FC = () => {
             </table>
           </div>
         </div>
+
+        {/* ── CELL EVIDENCE INSPECTOR MODAL/DRAWER ── */}
+        {inspectedCell && (
+          <div className="bg-white dark:bg-[#111D35] rounded-2xl p-5 border-2 border-blue-300 dark:border-blue-700 shadow-lg space-y-3 shrink-0">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                  Cell Evidence Inspector · {inspectedCell.aspectLabel}
+                </span>
+                <h3 className="text-sm font-bold text-gray-900 dark:text-white mt-0.5">{inspectedCell.paperTitle}</h3>
+              </div>
+              <button type="button" onClick={() => setInspectedCell(null)} className="p-1 text-gray-400 hover:text-gray-700 dark:hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              {inspectedCell.citationIndices.map(idx => {
+                const cit = citations.find(c => c.index === idx);
+                if (!cit) return null;
+                return (
+                  <div key={idx} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 p-3 text-xs space-y-1">
+                    <div className="flex items-center justify-between font-semibold text-blue-700 dark:text-blue-300">
+                      <span>[S{cit.index}] {cit.title}</span>
+                      <span>{cit.page != null ? `Page ${cit.page}` : cit.section || 'Passage'}</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-200 leading-relaxed">&ldquo;{cit.supporting_passage}&rdquo;</p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* ── SUPPORTING RAG PASSAGES ── */}
         {citations.length > 0 && (

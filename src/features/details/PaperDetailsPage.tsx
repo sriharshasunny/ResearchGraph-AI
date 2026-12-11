@@ -5,7 +5,7 @@ import {
   GitCompare, Network, Copy, Check, FileText, Share2,
   Sparkles, Tag, BookOpen, Download, ChevronRight, X
 } from 'lucide-react';
-import { getPaperDetails, getPaperGraph } from '../../services/api';
+import { fetchAuthorizedPdfBlob, getPaperDetails, getPaperGraph } from '../../services/api';
 import type { ResearchGraph } from '../../services/api';
 import type { Paper } from '../../types';
 
@@ -34,9 +34,44 @@ export const PaperDetailsPage: React.FC = () => {
   const [paperLoadError, setPaperLoadError] = useState<string | null>(null);
   const [paperGraph, setPaperGraph] = useState<ResearchGraph | null>(null);
   const [graphLoadError, setGraphLoadError] = useState<string | null>(null);
+  const [privatePdfUrl, setPrivatePdfUrl] = useState<string | null>(null);
+  const [privatePdfBusy, setPrivatePdfBusy] = useState(false);
+  const [privatePdfError, setPrivatePdfError] = useState<string | null>(null);
 
   const localPaper = allPapers.find(p => p.id === selectedPaperId);
   const paper = localPaper || (remotePaper?.id === selectedPaperId ? remotePaper : null);
+
+  useEffect(() => {
+    return () => {
+      if (privatePdfUrl) URL.revokeObjectURL(privatePdfUrl);
+    };
+  }, [privatePdfUrl]);
+
+  const handleOpenPrivatePdf = async (disposition: 'inline' | 'attachment') => {
+    if (!paper || privatePdfBusy) return;
+    setPrivatePdfBusy(true);
+    setPrivatePdfError(null);
+    try {
+      const blob = await fetchAuthorizedPdfBlob(paper.id, { disposition });
+      const blobUrl = URL.createObjectURL(blob);
+      if (disposition === 'attachment') {
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = paper.localFileName || `${paper.title.slice(0, 60)}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+      } else {
+        if (privatePdfUrl) URL.revokeObjectURL(privatePdfUrl);
+        setPrivatePdfUrl(blobUrl);
+      }
+    } catch (error) {
+      setPrivatePdfError(error instanceof Error ? error.message : 'Unable to load private PDF.');
+    } finally {
+      setPrivatePdfBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!selectedPaperId || localPaper) return;
@@ -143,27 +178,27 @@ export const PaperDetailsPage: React.FC = () => {
   ] as const;
 
   return (
-    <div className="relative w-full min-h-[calc(100vh-60px)] overflow-x-hidden p-4 sm:p-6 lg:p-8 pb-24 bg-transparent">
-      <div className="max-w-[1360px] mx-auto space-y-6">
+    <div className="relative w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24 bg-transparent">
+      <div className="max-w-[1620px] mx-auto space-y-6">
 
         {/* ── BREADCRUMB HEADER ── */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-2">
-          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] text-gray-500 dark:text-gray-400 font-medium">
+          <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px] text-gray-500 dark:text-gray-400 font-medium">
             <button 
               onClick={() => setActivePage('dashboard')}
-              className="hover:text-blue-600 transition-colors"
+              className="hover:text-blue-600 transition-colors shrink-0"
             >
               Home
             </button>
-            <ChevronRight className="w-3.5 h-3.5 text-gray-400" />
+            <ChevronRight className="w-3.5 h-3.5 text-gray-400 shrink-0" />
             <button 
               onClick={() => setActivePage('search')}
-              className="hover:text-blue-600 transition-colors"
+              className="hover:text-blue-600 transition-colors shrink-0"
             >
               Papers
             </button>
-            <ChevronRight className="w-3.5 h-3.5 text-gray-400" />
-            <span className="text-gray-900 dark:text-white font-semibold max-w-[280px] sm:max-w-[450px] truncate" title={paper.title}>
+            <ChevronRight className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+            <span className="min-w-0 text-gray-900 dark:text-white font-semibold max-w-[170px] sm:max-w-[450px] truncate" title={paper.title}>
               {paper.title}
             </span>
           </nav>
@@ -173,8 +208,8 @@ export const PaperDetailsPage: React.FC = () => {
               onClick={() => setReaderMode(!readerMode)}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[12px] font-semibold border transition-all ${
                 readerMode 
-                  ? 'bg-amber-50 border-amber-200 text-amber-800' 
-                  : 'bg-white dark:bg-[#111D35] hover:bg-gray-50 dark:bg-white/[0.04] border-gray-200 dark:border-white/[0.06] text-gray-600 dark:text-gray-300'
+                  ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-700/60 text-amber-800 dark:text-amber-200' 
+                  : 'rg-glass-subtle hover:bg-white/80 dark:hover:bg-white/[0.08] text-gray-600 dark:text-slate-200'
               }`}
               title="Toggle distraction-free reader mode"
             >
@@ -184,7 +219,7 @@ export const PaperDetailsPage: React.FC = () => {
 
             <button
               onClick={() => setIsExportModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-[#111D35] hover:bg-gray-50 dark:bg-white/[0.04] border border-gray-200 dark:border-white/[0.06] text-gray-700 dark:text-gray-200 text-[12px] font-semibold transition-all shadow-sm"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl rg-glass-subtle hover:bg-white/80 dark:hover:bg-white/[0.08] text-gray-700 dark:text-slate-200 text-[12px] font-semibold transition-all shadow-sm"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Cite / Export</span>
@@ -193,18 +228,18 @@ export const PaperDetailsPage: React.FC = () => {
         </div>
 
         {/* ── PAPER HERO / TITLE CONTAINER ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 sm:p-8 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-5">
+        <div className="rg-glass-elevated rounded-2xl p-6 sm:p-8 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             
             {/* Field & Venue Badges */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-blue-700 font-semibold text-[11px]">
+              <span className="px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 text-blue-700 dark:text-blue-300 font-semibold text-[11px]">
                 {paper.field || 'Artificial Intelligence'}
               </span>
-              <span className="px-2.5 py-1 rounded-full bg-gray-100 border border-gray-200 dark:border-white/[0.06] text-gray-700 dark:text-gray-200 font-mono text-[11px]">
+              <span className="px-2.5 py-1 rounded-full bg-gray-100 dark:bg-white/[0.08] border border-gray-200 dark:border-white/[0.1] text-gray-700 dark:text-slate-200 font-mono text-[11px]">
                 {paper.venue || 'arXiv'} · {paper.year}
               </span>
-              <span className="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 font-semibold text-[11px]">
+              <span className="px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[11px]">
                 {paper.citations.toLocaleString()} citations
               </span>
             </div>
@@ -212,13 +247,13 @@ export const PaperDetailsPage: React.FC = () => {
             {/* Actions: Save, Compare, Ask AI, Original PDF */}
             <div className="flex items-center gap-2 flex-wrap">
               {/* Save with Collections Dropdown */}
-              <div className="relative">
+              <div className="relative inline-flex items-center shrink-0">
                 <button
                   onClick={() => toggleSavedPaper(paper.id)}
                   className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[12px] font-semibold border transition-all ${
                     isSaved
-                      ? 'bg-blue-50 border-blue-300 text-blue-700 shadow-sm'
-                      : 'bg-white dark:bg-[#111D35] hover:bg-gray-50 dark:bg-white/[0.04] border-gray-200 dark:border-white/[0.06] text-gray-700 dark:text-gray-200'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-300 dark:border-blue-700/60 text-blue-700 dark:text-blue-200 shadow-sm'
+                      : 'rg-glass-subtle hover:bg-white/80 dark:hover:bg-white/[0.08] text-gray-700 dark:text-slate-200'
                   }`}
                 >
                   <Bookmark className="w-3.5 h-3.5" fill={isSaved ? 'currentColor' : 'none'} />
@@ -227,7 +262,7 @@ export const PaperDetailsPage: React.FC = () => {
                 {isSaved && (
                   <button
                     onClick={() => setIsCollectionMenuOpen(!isCollectionMenuOpen)}
-                    className="ml-1 px-2 py-2 rounded-xl bg-blue-50 border border-blue-300 text-blue-700 text-[11px] font-medium hover:bg-blue-100 transition-colors"
+                    className="ml-1 px-2.5 py-2 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-300 dark:border-blue-700/60 text-blue-700 dark:text-blue-200 text-[11px] font-medium hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors"
                     title="Change collection"
                   >
                     <Tag className="w-3.5 h-3.5" />
@@ -236,7 +271,7 @@ export const PaperDetailsPage: React.FC = () => {
 
                 {/* Collection selector menu */}
                 {isCollectionMenuOpen && (
-                  <div className="absolute right-0 top-full mt-2 w-56 bg-white dark:bg-[#111D35] border border-gray-200 dark:border-white/[0.06] rounded-2xl shadow-xl p-2 z-30 space-y-1">
+                  <div className="absolute right-0 top-full mt-2 w-56 rg-glass-elevated rounded-2xl shadow-xl p-2 z-30 space-y-1">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-gray-400 px-3 py-1">
                       Assign Collection
                     </div>
@@ -264,8 +299,8 @@ export const PaperDetailsPage: React.FC = () => {
                 onClick={() => toggleComparisonPaper(paper.id)}
                 className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[12px] font-semibold border transition-all ${
                   isCompared
-                    ? 'bg-purple-50 border-purple-300 text-purple-700 shadow-sm'
-                    : 'bg-white dark:bg-[#111D35] hover:bg-gray-50 dark:bg-white/[0.04] border-gray-200 dark:border-white/[0.06] text-gray-700 dark:text-gray-200'
+                    ? 'bg-purple-50 dark:bg-purple-950/60 border-purple-300 dark:border-purple-700/60 text-purple-700 dark:text-purple-200 shadow-sm'
+                    : 'rg-glass-subtle hover:bg-white/80 dark:hover:bg-white/[0.08] border-slate-200/80 dark:border-white/[0.1] text-gray-700 dark:text-slate-200'
                 }`}
               >
                 <GitCompare className="w-3.5 h-3.5" />
@@ -281,19 +316,71 @@ export const PaperDetailsPage: React.FC = () => {
                 <span>Ask AI</span>
               </button>
 
-              {paper.pdfUrl && (
-                <a
-                  href={paper.pdfUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gray-50 dark:bg-white/[0.04] hover:bg-gray-100 text-gray-700 dark:text-gray-200 text-[12px] font-semibold border border-gray-200 dark:border-white/[0.06] transition-all"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>PDF</span>
-                </a>
+              {paper.accessType === 'private_upload' ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={privatePdfBusy}
+                    onClick={() => void handleOpenPrivatePdf('inline')}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 text-[12px] font-semibold border border-emerald-200 dark:border-emerald-800/60 transition-all disabled:opacity-60"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>{privatePdfBusy ? 'Loading PDF...' : privatePdfUrl ? 'Refresh Private PDF' : 'Preview Private PDF'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={privatePdfBusy}
+                    onClick={() => void handleOpenPrivatePdf('attachment')}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl rg-glass-subtle hover:bg-white/80 dark:hover:bg-white/[0.08] text-gray-700 dark:text-slate-200 text-[12px] font-semibold transition-all disabled:opacity-60"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download PDF</span>
+                  </button>
+                </>
+              ) : (
+                paper.pdfUrl && (
+                  <a
+                    href={paper.pdfUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gray-50 dark:bg-white/[0.04] hover:bg-gray-100 text-gray-700 dark:text-gray-200 text-[12px] font-semibold border border-gray-200 dark:border-white/[0.06] transition-all"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>PDF</span>
+                  </a>
+                )
               )}
             </div>
           </div>
+
+          {privatePdfError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700">
+              {privatePdfError}
+            </div>
+          )}
+
+          {privatePdfUrl && (
+            <div className="space-y-2 rounded-2xl border border-emerald-200 dark:border-emerald-800/50 bg-slate-50 dark:bg-slate-900 p-3">
+              <div className="flex items-center justify-between text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                <span>Private PDF Preview (Authenticated Stream)</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    URL.revokeObjectURL(privatePdfUrl);
+                    setPrivatePdfUrl(null);
+                  }}
+                  className="text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                >
+                  Close Preview
+                </button>
+              </div>
+              <iframe
+                src={privatePdfUrl}
+                title={`PDF preview: ${paper.title}`}
+                className="h-[540px] w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white"
+              />
+            </div>
+          )}
 
           <div>
             <h1 className="text-xl sm:text-2xl lg:text-3xl font-extrabold text-gray-900 dark:text-white leading-snug tracking-tight">
@@ -319,23 +406,23 @@ export const PaperDetailsPage: React.FC = () => {
 
             {/* Active Collection Tag if saved */}
             {isSaved && (
-              <div className="inline-flex items-center gap-1.5 mt-3 px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 text-[11px] font-medium border border-blue-200">
-                <Tag className="w-3 h-3 text-blue-600" />
+              <div className="inline-flex items-center gap-1.5 mt-3 px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-200 text-[11px] font-medium border border-blue-200 dark:border-blue-800/60">
+                <Tag className="w-3 h-3 text-blue-600 dark:text-sky-400" />
                 <span>Collection: {selectedCollection}</span>
               </div>
             )}
           </div>
 
           {/* Navigation Tabs */}
-          <div className="flex items-center gap-1 border-t border-gray-100 dark:border-white/[0.04] pt-3 overflow-x-auto scrollbar-none">
+          <div className="flex items-center gap-1 border-t border-gray-200/60 dark:border-white/[0.06] pt-3 overflow-x-auto scrollbar-none">
             {tabs.map(tab => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
                 className={`px-4 py-2 rounded-xl text-[13px] font-semibold transition-all whitespace-nowrap ${
                   activeTab === tab.id
-                    ? 'bg-blue-50 text-blue-700 shadow-sm'
-                    : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:text-white hover:bg-gray-50 dark:bg-white/[0.04]'
+                    ? 'bg-blue-500/15 text-blue-700 dark:text-blue-200 border border-blue-500/30 shadow-sm'
+                    : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/[0.06]'
                 }`}
               >
                 {tab.label}
@@ -353,23 +440,23 @@ export const PaperDetailsPage: React.FC = () => {
             {activeTab === 'overview' && (
               <>
                 {/* ── INTERACTIVE TL;DR SECTION (SIMPLE vs EXPERT) ── */}
-                <div className="bg-gradient-to-r from-blue-50/70 via-indigo-50/50 to-cyan-50/50 rounded-2xl p-6 border border-blue-200/80 shadow-sm space-y-3">
+                <div className="rg-glass rounded-2xl p-6 border-blue-200/70 dark:border-blue-500/25 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-blue-600" />
+                      <Sparkles className="w-4 h-4 text-blue-600 dark:text-sky-400" />
                       <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
                         Executive Summary &amp; TL;DR
                       </h2>
                     </div>
 
                     {/* Mode Segmented Control */}
-                    <div className="flex items-center p-0.5 bg-white dark:bg-[#111D35] border border-gray-200 dark:border-white/[0.06] rounded-xl shadow-xs">
+                    <div className="rg-glass-subtle flex items-center p-0.5 rounded-xl">
                       <button
                         onClick={() => setTldrMode('simple')}
                         className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all ${
                           tldrMode === 'simple'
                             ? 'bg-blue-600 text-white shadow-xs'
-                            : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:text-white'
+                            : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
                         }`}
                       >
                         Simple (Intuition)
@@ -379,7 +466,7 @@ export const PaperDetailsPage: React.FC = () => {
                         className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all ${
                           tldrMode === 'expert'
                             ? 'bg-blue-600 text-white shadow-xs'
-                            : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:text-white'
+                            : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
                         }`}
                       >
                         Expert (Rigorous)
@@ -387,54 +474,54 @@ export const PaperDetailsPage: React.FC = () => {
                     </div>
                   </div>
 
-                  <p className="text-[13px] text-gray-800 leading-relaxed font-medium">
+                  <p className="text-[13px] text-gray-700 dark:text-slate-200 leading-relaxed font-medium">
                     {tldrMode === 'simple' ? tldrSimple : tldrExpert}
                   </p>
                 </div>
 
                 {/* Abstract Card */}
-                <div className={`bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-3 ${
-                  readerMode ? 'font-serif text-[15px] leading-loose max-w-[68ch] mx-auto bg-[#FCFBF8]' : ''
+                <div className={`rg-glass rounded-2xl p-6 space-y-3 ${
+                  readerMode ? 'font-serif text-[15px] leading-loose max-w-[68ch] mx-auto' : ''
                 }`}>
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
                     Abstract
                   </h2>
-                  <p className="text-[14px] text-gray-700 dark:text-gray-200 leading-relaxed max-w-[72ch]">
+                  <p className="text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed max-w-[72ch]">
                     {paper.abstract}
                   </p>
                 </div>
 
                 {/* Key Contributions & Findings */}
-                <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-3">
+                <div className="rg-glass rounded-2xl p-6 space-y-3">
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
                     Key contributions &amp; findings
                   </h2>
-                  <ul className="space-y-2 text-[14px] text-gray-700 dark:text-gray-200 leading-relaxed">
+                  <ul className="space-y-2 text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed">
                     {paper.keyFindings && paper.keyFindings.length > 0 ? (
                       paper.keyFindings.map((finding, idx) => (
                         <li key={idx} className="flex items-start gap-2.5">
-                          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 mt-2 shrink-0" />
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-sky-400 mt-2 shrink-0" />
                           <span>{finding}</span>
                         </li>
                       ))
                     ) : (
-                      <li className="text-gray-500">No verified key findings are available from the indexed paper content yet.</li>
+                      <li className="text-gray-500 dark:text-slate-400">No verified key findings are available from the indexed paper content yet.</li>
                     )}
                   </ul>
                 </div>
 
                 {/* Methodology & Benchmark Architecture */}
-                <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-3">
+                <div className="rg-glass rounded-2xl p-6 space-y-3">
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
                     Methodology &amp; benchmark architecture
                   </h2>
-                  <p className="text-[14px] text-gray-700 dark:text-gray-200 leading-relaxed">
+                  <p className="text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed">
                     Methodology details have not been extracted from this paper. Add an accessible full text to the research index to retrieve evidence-backed methods.
                   </p>
                 </div>
 
                 {/* Limitations & Future Directions */}
-                <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-3">
+                <div className="rg-glass rounded-2xl p-6 space-y-3">
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
                     Limitations &amp; future directions
                   </h2>
@@ -555,8 +642,8 @@ export const PaperDetailsPage: React.FC = () => {
           <div className="lg:col-span-4 space-y-6">
             
             {/* Paper Information Card */}
-            <div className="bg-white dark:bg-[#111D35] rounded-2xl p-5 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
-              <h3 className="text-[14px] font-bold text-gray-900 dark:text-white pb-2 border-b border-gray-100 dark:border-white/[0.04]">
+            <div className="rg-glass rounded-2xl p-5 space-y-4">
+              <h3 className="text-[14px] font-bold text-gray-900 dark:text-white pb-2 border-b border-gray-200/60 dark:border-white/[0.08]">
                 Paper information
               </h3>
 
@@ -579,7 +666,13 @@ export const PaperDetailsPage: React.FC = () => {
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-gray-500 dark:text-gray-400">Open access</span>
-                    <span className={`font-bold ${paper.openAccess ? 'text-emerald-600' : 'text-gray-500'}`}>{paper.openAccess ? 'Listed open access' : 'Not listed as open access'}</span>
+                    <span className={`font-bold ${paper.accessType === 'private_upload' ? 'text-violet-600' : paper.openAccess ? 'text-emerald-600' : 'text-gray-500'}`}>
+                      {paper.accessType === 'private_upload'
+                        ? 'Private Upload'
+                        : paper.openAccess
+                          ? 'Listed open access'
+                          : 'Not listed as open access'}
+                    </span>
                 </div>
               </div>
 
@@ -595,25 +688,25 @@ export const PaperDetailsPage: React.FC = () => {
             </div>
 
             {/* Mini Knowledge Graph Connections Card */}
-            <div className="bg-white dark:bg-[#111D35] rounded-2xl p-5 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-3">
+            <div className="rg-glass rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-[14px] font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
-                  <Share2 className="w-4 h-4 text-blue-600" />
+                  <Share2 className="w-4 h-4 text-blue-600 dark:text-sky-400" />
                   Knowledge connections
                 </h3>
               </div>
 
               <div className="space-y-2 pt-1">
-                {paperGraphEdges.slice(0, 4).map(edge => <div key={edge.id} className="rounded-xl border border-gray-100 bg-gray-50 p-2.5 text-[12px]">
-                  <div className="flex items-center justify-between gap-2"><span className="font-medium text-gray-500">{edge.relation.replaceAll('_', ' ')}</span><span className="text-right font-bold text-gray-900">{graphLabelById.get(edge.source === paper.id ? edge.target : edge.source) || graphLabelById.get(edge.target) || 'Research entity'}</span></div>
-                  {edge.evidence && <p className="mt-1 line-clamp-2 text-[11px] text-gray-500">{edge.evidence}{edge.page ? ` · page ${edge.page}` : ''}</p>}
+                {paperGraphEdges.slice(0, 4).map(edge => <div key={edge.id} className="rg-glass-subtle rounded-xl p-2.5 text-[12px]">
+                  <div className="flex items-center justify-between gap-2"><span className="font-medium text-gray-500 dark:text-slate-400">{edge.relation.replaceAll('_', ' ')}</span><span className="text-right font-bold text-gray-900 dark:text-white">{graphLabelById.get(edge.source === paper.id ? edge.target : edge.source) || graphLabelById.get(edge.target) || 'Research entity'}</span></div>
+                  {edge.evidence && <p className="mt-1 line-clamp-2 text-[11px] text-gray-500 dark:text-slate-300">{edge.evidence}{edge.page ? ` · page ${edge.page}` : ''}</p>}
                 </div>)}
-                {!paperGraphEdges.length && <p className="rounded-xl bg-gray-50 p-3 text-[12px] text-gray-500">{graphLoadError || 'No indexed graph relationships are available for this paper yet.'}</p>}
+                {!paperGraphEdges.length && <p className="rg-glass-subtle rounded-xl p-3 text-[12px] text-gray-500 dark:text-slate-300">{graphLoadError || 'No indexed graph relationships are available for this paper yet.'}</p>}
               </div>
 
               <button
                 onClick={() => setActivePage('graph')}
-                className="w-full mt-2 py-2 bg-blue-50 hover:bg-blue-100 text-blue-600 text-[12px] font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
+                className="w-full mt-2 py-2 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-sky-300 border border-blue-200/70 dark:border-blue-800/60 text-[12px] font-bold rounded-xl transition-colors flex items-center justify-center gap-1.5"
               >
                 <Network className="w-3.5 h-3.5" />
                 <span>Explore in Knowledge Graph</span>

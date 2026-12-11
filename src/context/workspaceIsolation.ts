@@ -1,4 +1,11 @@
-import type { ChatMessage, PageType, Paper, WorkspaceItem } from '../types';
+import type {
+  ChatMessage,
+  PageType,
+  Paper,
+  ProjectTaskItem,
+  WorkspaceFolderItem,
+  WorkspaceItem,
+} from '../types';
 import {
   normalizeAuthenticatedUserId,
   readUserStorageJson,
@@ -43,6 +50,12 @@ export interface WorkspaceState {
 
 export const DEFAULT_LOCAL_WORKSPACE_ID = 'local-default';
 
+export const DEFAULT_PROJECT_FOLDERS = [
+  'Core Literature',
+  'Methods & Baselines',
+  'Datasets & Evaluation',
+];
+
 export function createDefaultLocalWorkspace(): WorkspaceItem {
   return {
     id: DEFAULT_LOCAL_WORKSPACE_ID,
@@ -50,6 +63,26 @@ export function createDefaultLocalWorkspace(): WorkspaceItem {
     description: 'Primary workspace for organizing papers, uploads, and AI Q&A.',
     paperIds: [],
     isBackendSynced: false,
+    pinned: false,
+    color: 'blue',
+    folders: [...DEFAULT_PROJECT_FOLDERS],
+    folderItems: DEFAULT_PROJECT_FOLDERS.map((fname, idx) => ({
+      id: `local-folder-${idx}`,
+      workspaceId: DEFAULT_LOCAL_WORKSPACE_ID,
+      name: fname,
+      isDefault: true,
+      sortOrder: idx,
+    })),
+    paperFolders: {},
+    paperReadingStatuses: {},
+    paperNotesMap: {},
+    tasks: [
+      { id: 't-collect', label: 'Add or upload core papers to project', done: false },
+      { id: 't-index', label: 'Index open-access papers for Vector + Graph search', done: false },
+      { id: 't-compare', label: 'Compare methodologies and identify shared concepts', done: false },
+    ],
+    notes: '',
+    preferences: {},
   };
 }
 
@@ -147,6 +180,37 @@ function isWorkspaceArray(parsed: unknown): parsed is WorkspaceItem[] {
   );
 }
 
+function normalizeWorkspaceItem(ws: WorkspaceItem): WorkspaceItem {
+  const folderNames =
+    Array.isArray(ws.folders) && ws.folders.length > 0 ? ws.folders : [...DEFAULT_PROJECT_FOLDERS];
+  const folderItems =
+    Array.isArray(ws.folderItems) && ws.folderItems.length > 0
+      ? ws.folderItems
+      : folderNames.map((fname, idx) => ({
+          id: `local-folder-${ws.id}-${idx}`,
+          workspaceId: ws.id,
+          name: fname,
+          isDefault: DEFAULT_PROJECT_FOLDERS.includes(fname),
+          sortOrder: idx,
+        }));
+  return {
+    ...ws,
+    pinned: Boolean(ws.pinned),
+    color: ws.color || 'blue',
+    folders: folderItems.map(f => f.name),
+    folderItems,
+    paperFolders: ws.paperFolders && typeof ws.paperFolders === 'object' ? ws.paperFolders : {},
+    paperReadingStatuses:
+      ws.paperReadingStatuses && typeof ws.paperReadingStatuses === 'object'
+        ? ws.paperReadingStatuses
+        : {},
+    paperNotesMap: ws.paperNotesMap && typeof ws.paperNotesMap === 'object' ? ws.paperNotesMap : {},
+    tasks: Array.isArray(ws.tasks) ? ws.tasks : [],
+    notes: typeof ws.notes === 'string' ? ws.notes : '',
+    preferences: ws.preferences && typeof ws.preferences === 'object' ? ws.preferences : {},
+  };
+}
+
 export function loadWorkspaceStateForUser(
   userId: string | null | undefined,
   storage: StorageLike | null = resolveBrowserStorage(),
@@ -195,7 +259,7 @@ export function loadWorkspaceStateForUser(
     storage,
   );
   const savedPaperIdList = savedPapers.map((paper) => paper.id);
-  const workspaces =
+  const workspaces = (
     storedWorkspaces.length > 0
       ? storedWorkspaces
       : [
@@ -203,7 +267,8 @@ export function loadWorkspaceStateForUser(
             ...createDefaultLocalWorkspace(),
             paperIds: savedPaperIdList,
           },
-        ];
+        ]
+  ).map(normalizeWorkspaceItem);
   const activeWorkspace =
     workspaces.find((ws) => ws.id === storedActiveWorkspaceId) || workspaces[0];
 
@@ -355,4 +420,182 @@ export function saveLiteratureDraftForUser(
     },
     storage,
   );
+}
+
+export interface LegacyMigrationResult {
+  migrated: boolean;
+  migratedWorkspaceId: string | null;
+  reason?: 'unauthenticated' | 'already_migrated' | 'no_cloud_workspace' | 'nothing_to_migrate' | 'cloud_notes_present';
+}
+
+export async function migrateLegacyWorkspaceDataOnce(params: {
+  userId: string | null | undefined;
+  cloudWorkspaces: Array<{ id: string; notes?: string }>;
+  saveWorkspaceNotes: (workspaceId: string, notes: string) => Promise<void>;
+  storage?: StorageLike | null;
+}): Promise<LegacyMigrationResult> {
+  const storage = params.storage ?? resolveBrowserStorage();
+  const normalizedUserId = normalizeAuthenticatedUserId(params.userId);
+  if (!normalizedUserId) {
+    return { migrated: false, migratedWorkspaceId: null, reason: 'unauthenticated' };
+  }
+  const marker = readUserStorageString(normalizedUserId, 'cloud_migration_v1', storage);
+  if (marker === 'done') {
+    return { migrated: false, migratedWorkspaceId: null, reason: 'already_migrated' };
+  }
+  if (!params.cloudWorkspaces.length) {
+    return { migrated: false, migratedWorkspaceId: null, reason: 'no_cloud_workspace' };
+  }
+
+  const localScratchpad = readUserStorageString(normalizedUserId, 'scratchpad', storage);
+  const trimmedLocal = localScratchpad?.trim() || '';
+  if (!trimmedLocal || trimmedLocal === DEFAULT_SCRATCHPAD.trim()) {
+    writeUserStorageString(normalizedUserId, 'cloud_migration_v1', 'done', storage);
+    return { migrated: false, migratedWorkspaceId: null, reason: 'nothing_to_migrate' };
+  }
+
+  // Never copy a single legacy global scratchpad into every workspace:
+  // attach only to the primary workspace if it has no cloud notes yet.
+  const primaryWorkspace = params.cloudWorkspaces[0];
+  if (primaryWorkspace.notes && primaryWorkspace.notes.trim().length > 0) {
+    writeUserStorageString(normalizedUserId, 'cloud_migration_v1', 'done', storage);
+    return { migrated: false, migratedWorkspaceId: null, reason: 'cloud_notes_present' };
+  }
+
+  await params.saveWorkspaceNotes(primaryWorkspace.id, localScratchpad!);
+  writeUserStorageString(normalizedUserId, 'cloud_migration_v1', 'done', storage);
+  return { migrated: true, migratedWorkspaceId: primaryWorkspace.id };
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export interface CloudOrganizerMergeInput {
+  workspaceId: string;
+  activeWorkspaceId: string;
+  aborted?: boolean;
+  cloudWorkspace: WorkspaceItem;
+  folders: WorkspaceFolderItem[];
+  paperIds: string[];
+  paperFolders: Record<string, string>;
+  paperReadingStatuses: Record<string, ReadingStatus>;
+  paperNotesMap: Record<string, string>;
+  tasks: ProjectTaskItem[];
+}
+
+export function applyCloudOrganizerBundle<T extends WorkspaceState>(
+  prev: T,
+  input: CloudOrganizerMergeInput,
+): T {
+  // Guard against aborted/stale responses overwriting newly selected workspace state
+  if (input.aborted || input.activeWorkspaceId !== input.workspaceId) {
+    return prev;
+  }
+
+  const nextWorkspaces = prev.workspaces.map((ws) => {
+    if (ws.id !== input.workspaceId) return ws;
+    const extraLocalIds = (ws.paperIds || []).filter(
+      (pid) => !input.paperIds.includes(pid) && !UUID_PATTERN.test(pid),
+    );
+    const localOnlyPaperFolders: Record<string, string> = {};
+    for (const [pid, fid] of Object.entries(ws.paperFolders || {})) {
+      if (!UUID_PATTERN.test(pid) && extraLocalIds.includes(pid)) {
+        localOnlyPaperFolders[pid] = fid;
+      }
+    }
+    return {
+      ...input.cloudWorkspace,
+      paperIds: Array.from(new Set([...input.paperIds, ...extraLocalIds])),
+      folders: input.folders.map((f) => f.name),
+      folderItems: input.folders,
+      paperFolders: { ...localOnlyPaperFolders, ...input.paperFolders },
+      paperReadingStatuses: input.paperReadingStatuses,
+      paperNotesMap: input.paperNotesMap,
+      tasks: input.tasks,
+    };
+  });
+
+  return {
+    ...prev,
+    workspaces: nextWorkspaces,
+    paperReadingStatus: { ...prev.paperReadingStatus, ...input.paperReadingStatuses },
+    paperNotes: { ...prev.paperNotes, ...input.paperNotesMap },
+  };
+}
+
+export function resolveCloudReadFailure<T extends WorkspaceState>(
+  prev: T,
+  error: unknown,
+  fallbackMessage: string,
+): { state: T; errorMessage: string } {
+  const errorMessage =
+    error instanceof Error && error.message.trim().length > 0 ? error.message : fallbackMessage;
+  return {
+    state: prev,
+    errorMessage,
+  };
+}
+
+export type UploadLifecyclePhase =
+  | 'idle'
+  | 'selected'
+  | 'validating'
+  | 'uploading'
+  | 'uploaded'
+  | 'processing'
+  | 'indexed'
+  | 'failed';
+
+export function resolveUploadLifecyclePhase(
+  backendStatus: string | undefined | null,
+  processingStatus?: string | undefined | null,
+): UploadLifecyclePhase {
+  if (processingStatus === 'indexed' || backendStatus === 'ready') {
+    return 'indexed';
+  }
+  if (processingStatus === 'failed' || backendStatus === 'failed') {
+    return 'failed';
+  }
+  if (
+    processingStatus === 'processing' ||
+    backendStatus === 'downloading' ||
+    backendStatus === 'extracting' ||
+    backendStatus === 'indexing' ||
+    backendStatus === 'metadata_available'
+  ) {
+    return 'processing';
+  }
+  return 'uploaded';
+}
+
+export function buildPrivateUploadFormData(input: {
+  file: Blob;
+  fileName?: string;
+  title?: string;
+  authors?: string;
+  publicationYear?: string;
+  abstract?: string;
+  externalId?: string;
+  folderId?: string | null;
+}): FormData {
+  const formData = new FormData();
+  const explicitName = input.fileName || (input.file as File).name || 'paper.pdf';
+  formData.append('file', input.file, explicitName);
+  if (input.title?.trim()) formData.append('title', input.title.trim());
+  if (input.authors?.trim()) formData.append('authors', input.authors.trim());
+  if (input.publicationYear?.trim()) formData.append('publication_year', input.publicationYear.trim());
+  if (input.abstract?.trim()) formData.append('abstract', input.abstract.trim());
+  if (input.externalId?.trim()) formData.append('external_id', input.externalId.trim());
+  if (input.folderId?.trim()) formData.append('folder_id', input.folderId.trim());
+  return formData;
+}
+
+export function buildAuthorizedPdfPath(
+  paperId: string,
+  options: { workspaceId?: string; disposition?: 'inline' | 'attachment' } = {},
+): string {
+  const disposition = options.disposition === 'attachment' ? 'attachment' : 'inline';
+  if (options.workspaceId && options.workspaceId.trim()) {
+    return `/api/workspaces/${encodeURIComponent(options.workspaceId.trim())}/papers/${encodeURIComponent(paperId)}/pdf?disposition=${disposition}`;
+  }
+  return `/api/papers/${encodeURIComponent(paperId)}/pdf?disposition=${disposition}`;
 }

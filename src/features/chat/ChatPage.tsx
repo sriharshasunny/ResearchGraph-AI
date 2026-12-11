@@ -8,7 +8,7 @@ import {
   Pin, Edit2, RotateCcw, X, GitCompare, Printer
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { askResearchQuestion } from '../../services/api';
+import { askResearchQuestion, runResearchWorkflow, type WorkflowType } from '../../services/api';
 
 interface SessionItem {
   id: string;
@@ -42,6 +42,8 @@ export const ChatPage: React.FC = () => {
   const [showMobileSources, setShowMobileSources] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState('s1');
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [workflowMode, setWorkflowMode] = useState<'rag_qa' | WorkflowType>('rag_qa');
+  const [followUpSuggestions, setFollowUpSuggestions] = useState<string[]>([]);
   
   // Research Context Papers
   const [contextPaperIds, setContextPaperIds] = useState<string[]>(() => selectedPaperId ? [selectedPaperId] : []);
@@ -97,24 +99,79 @@ export const ChatPage: React.FC = () => {
     try {
       const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
       const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
-      const response = await askResearchQuestion(content.trim(), contextPaperIds, controller.signal, backendWsId);
-      addChatMessage({
-        id: `ai-${Date.now()}`,
-        sender: 'assistant',
-        content: response.answer,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        answerType: response.answer_type,
-        citations: response.citations.map(citation => ({
-          id: citation.paper_id,
-          index: citation.index,
-          title: citation.title,
-          url: citation.url || undefined,
-          doi: citation.doi || undefined,
-          page: citation.page,
-          section: citation.section,
-          supportingPassage: citation.supporting_passage,
-        })),
-      });
+      if (workflowMode === 'rag_qa') {
+        const response = await askResearchQuestion(content.trim(), contextPaperIds, controller.signal, backendWsId);
+        setFollowUpSuggestions([]);
+        addChatMessage({
+          id: `ai-${Date.now()}`,
+          sender: 'assistant',
+          content: response.answer,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          answerType: response.answer_type,
+          graphPartial: Boolean(response.graph_partial ?? response.rag_metadata?.graph_partial),
+          graphEvidence: response.graph_evidence,
+          retryQuestion: content.trim(),
+          ragMetadata: response.rag_metadata
+            ? {
+                retrievalMode: response.rag_metadata.retrieval_mode,
+                retrievedCount: response.rag_metadata.retrieved_count,
+                distinctPapers: response.rag_metadata.distinct_papers,
+                graphPartial: response.rag_metadata.graph_partial,
+                llmUnavailable: response.rag_metadata.llm_unavailable,
+                invalidCitationsRejected: response.rag_metadata.invalid_citations_rejected,
+              }
+            : undefined,
+          citations: response.citations.map(citation => ({
+            id: citation.paper_id,
+            paperId: citation.paper_id,
+            chunkId: citation.chunk_id,
+            index: citation.index,
+            title: citation.title,
+            url: citation.url || undefined,
+            doi: citation.doi || undefined,
+            doiUrl: citation.doi_url || undefined,
+            page: citation.page,
+            section: citation.section,
+            supportingPassage: citation.supporting_passage,
+            accessType: citation.access_type,
+            score: citation.score,
+          })),
+        });
+      } else {
+        const wf = await runResearchWorkflow({
+          workflow_type: workflowMode,
+          question: content.trim(),
+          workspace_id: backendWsId,
+          paper_ids: contextPaperIds.length > 0 ? contextPaperIds : undefined,
+        }, controller.signal);
+        setFollowUpSuggestions(wf.follow_up_questions || []);
+        const formattedAnswer = wf.sections.length > 0
+          ? wf.sections.map(sec => `**${sec.title}**\n${sec.content}`).join('\n\n')
+          : wf.key_findings.join('\n');
+        addChatMessage({
+          id: `ai-${Date.now()}`,
+          sender: 'assistant',
+          content: formattedAnswer || 'No grounded workflow evidence available for this workspace selection.',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          answerType: wf.status === 'insufficient_evidence' ? 'insufficient_context' : (wf.status === 'partial' ? 'retrieval_only' : 'grounded_generation'),
+          retryQuestion: content.trim(),
+          citations: (wf.citations || []).map(citation => ({
+            id: citation.paper_id,
+            paperId: citation.paper_id,
+            chunkId: citation.chunk_id,
+            index: citation.index,
+            title: citation.title,
+            url: citation.url || undefined,
+            doi: citation.doi || undefined,
+            doiUrl: citation.doi_url || undefined,
+            page: citation.page,
+            section: citation.section,
+            supportingPassage: citation.supporting_passage,
+            accessType: citation.access_type,
+            score: citation.score,
+          })),
+        });
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       addChatMessage({
@@ -123,20 +180,28 @@ export const ChatPage: React.FC = () => {
         content: error instanceof Error ? error.message : 'The research backend could not answer this question.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         answerType: 'error',
+        retryQuestion: content.trim(),
       });
     } finally {
       if (requestControllerRef.current === controller) requestControllerRef.current = null;
       setIsTyping(false);
       setIsStreaming(false);
     }
-  }, [activeWorkspace.id, activeWorkspace.isBackendSynced, addChatMessage, contextPaperIds, isStreaming, prompt]);
+  }, [activeWorkspace.id, activeWorkspace.isBackendSynced, addChatMessage, contextPaperIds, isStreaming, prompt, workflowMode]);
 
   // Handle incoming query from other pages.
   useEffect(() => {
-    if (searchQuery && searchQuery.trim().length > 0) {
-      void handleSendMessage(searchQuery);
+    const incoming = searchQuery?.trim();
+    if (!incoming) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      void handleSendMessage(incoming);
       setSearchQuery('');
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [searchQuery, setSearchQuery, handleSendMessage]);
 
   const handleStopStreaming = () => {
@@ -242,10 +307,10 @@ export const ChatPage: React.FC = () => {
   ];
 
   return (
-    <div className="flex h-[calc(100vh-56px)] w-full overflow-hidden bg-transparent">
+    <div className="flex h-[calc(100vh-64px)] w-full overflow-hidden bg-transparent">
       
       {/* ── LEFT PANEL: RESEARCH SESSIONS (260px) ── */}
-      <aside className="w-64 shrink-0 bg-white dark:bg-[#0E172A] border-r border-gray-200 dark:border-slate-800 flex flex-col justify-between hidden md:flex transition-colors duration-200">
+      <aside className="w-64 shrink-0 rg-glass-elevated border-r border-slate-200/60 dark:border-white/[0.08] flex flex-col justify-between hidden md:flex transition-colors duration-200">
         <div className="p-4 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-[13px] font-bold text-gray-900 dark:text-white">
@@ -358,7 +423,7 @@ export const ChatPage: React.FC = () => {
         </div>
 
         {/* Bottom Actions */}
-        <div className="p-3 border-t border-gray-100 dark:border-slate-800 flex items-center gap-1.5 bg-gray-50 dark:bg-[#080E1A]/60 transition-colors duration-200">
+        <div className="p-3 border-t border-slate-200/60 dark:border-white/[0.08] flex items-center gap-1.5 bg-transparent transition-colors duration-200">
           <button
             onClick={handleExportChat}
             className="flex-1 py-1.5 px-2 rounded-lg hover:bg-gray-200/60 dark:hover:bg-slate-800 text-gray-600 dark:text-slate-300 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
@@ -388,8 +453,8 @@ export const ChatPage: React.FC = () => {
       <main className="flex-1 flex flex-col h-full overflow-hidden bg-transparent relative">
         
         {/* Chat Header */}
-        <div className="px-6 py-3.5 bg-white dark:bg-[#0E172A] border-b border-gray-200 dark:border-slate-800 flex items-center justify-between shrink-0 transition-colors duration-200">
-          <div>
+        <div className="px-4 sm:px-6 py-3.5 rg-glass-elevated border-b border-slate-200/60 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0 transition-colors duration-200">
+          <div className="min-w-0">
             <h1 className="text-[16px] font-bold text-gray-900 dark:text-white flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
               AI Research Assistant
@@ -480,16 +545,48 @@ export const ChatPage: React.FC = () => {
               >
                 {/* Assistant Label Header */}
                 {msg.sender === 'assistant' && (
-                  <div className="flex items-center justify-between gap-2 mb-2 pb-2 border-b border-gray-100 dark:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] font-bold text-blue-600 dark:text-blue-400 tracking-wider">
-                        {msg.answerType === 'retrieval_only' ? 'Retrieved research evidence' : msg.answerType === 'insufficient_context' ? 'Evidence check' : msg.answerType === 'error' ? 'Research service' : 'ResearchGraph grounded answer'}
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2 pb-2 border-b border-gray-100 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`text-[10.5px] font-bold tracking-wider px-2 py-0.5 rounded-full border ${
+                          msg.answerType === 'retrieval_only'
+                            ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
+                            : msg.answerType === 'insufficient_context'
+                              ? 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                              : msg.answerType === 'error'
+                                ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60'
+                                : 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60'
+                        }`}
+                      >
+                        {msg.answerType === 'retrieval_only'
+                          ? 'Retrieval Only'
+                          : msg.answerType === 'insufficient_context'
+                            ? 'Insufficient Evidence'
+                            : msg.answerType === 'error'
+                              ? 'Service Error'
+                              : 'Grounded Answer'}
                       </span>
+                      {msg.graphPartial && (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60">
+                          Partial Graph Evidence
+                        </span>
+                      )}
                       <span className="text-[11px] text-gray-400 dark:text-slate-500">· {msg.timestamp}</span>
                     </div>
 
                     {/* Message Actions */}
                     <div className="flex items-center gap-1">
+                      {(msg.answerType === 'error' || msg.answerType === 'retrieval_only') && (
+                        <button
+                          type="button"
+                          onClick={() => handleSendMessage(prompt || 'Retry previous question')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded transition-colors"
+                          title="Retry query"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      )}
                       <button
                         onClick={() => handleCopyMessage(msg.id, msg.content)}
                         className="p-1 text-gray-400 dark:text-slate-500 hover:text-gray-700 dark:hover:text-slate-200 rounded transition-colors"
@@ -529,11 +626,36 @@ export const ChatPage: React.FC = () => {
                   <div className="flex flex-col gap-2">
                     {msg.citations.map(citation => <div key={`${msg.id}-${citation.index}`} className="rounded-lg border border-blue-100 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/40 p-2.5 text-[11px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <button type="button" onClick={() => handleOpenSource(citation.id)} className="text-left font-semibold text-blue-800 dark:text-blue-300 hover:underline">[{citation.index}] {citation.title}</button>
-                        <span className="text-gray-500 dark:text-slate-400">{citation.page ? `Page ${citation.page}` : citation.section || 'Paper passage'}</span>
+                        <button type="button" onClick={() => handleOpenSource(citation.paperId || citation.id)} className="text-left font-semibold text-blue-800 dark:text-blue-300 hover:underline">[S{citation.index}] {citation.title}</button>
+                        <div className="flex items-center gap-1.5 text-[10px] text-gray-500 dark:text-slate-400">
+                          {citation.accessType && (
+                            <span className="rounded bg-white/80 dark:bg-slate-800 px-1.5 py-0.5 font-semibold border border-blue-100 dark:border-slate-700">
+                              {citation.accessType === 'private_upload' ? 'Private PDF' : citation.accessType === 'abstract_only' ? 'Abstract' : 'Open Access'}
+                            </span>
+                          )}
+                          <span>{citation.page ? `Page ${citation.page}` : citation.section || 'Paper passage'}</span>
+                        </div>
                       </div>
-                      {citation.supportingPassage && <p className="mt-1 line-clamp-3 text-gray-600 dark:text-slate-300">{citation.supportingPassage}</p>}
-                      {citation.url && <a href={citation.url} target="_blank" rel="noreferrer" className="mt-1 inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline"><ExternalLink className="h-3 w-3" /> Original source</a>}
+                      {citation.supportingPassage && (
+                        <details className="mt-1.5 group">
+                          <summary className="cursor-pointer font-medium text-blue-700 dark:text-blue-300 hover:underline select-none">
+                            Inspect supporting passage
+                          </summary>
+                          <p className="mt-1.5 rounded-md bg-white/80 dark:bg-slate-900/70 p-2 leading-relaxed text-gray-700 dark:text-slate-300 border border-blue-100/70 dark:border-slate-800">
+                            {citation.supportingPassage}
+                          </p>
+                        </details>
+                      )}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                        <button type="button" onClick={() => handleOpenSource(citation.paperId || citation.id)} className="text-blue-700 dark:text-blue-400 font-semibold hover:underline">
+                          Open source paper
+                        </button>
+                        {(citation.doiUrl || citation.url) && (
+                          <a href={citation.doiUrl || citation.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline">
+                            <ExternalLink className="h-3 w-3" /> {citation.doi ? `DOI ${citation.doi}` : 'Original source'}
+                          </a>
+                        )}
+                      </div>
                     </div>)}
                   </div>
                 </div>}
@@ -629,6 +751,47 @@ export const ChatPage: React.FC = () => {
           </div>
         </div>
 
+        {/* ── WORKFLOW MODE & FOLLOW-UPS BAR ── */}
+        <div className="px-4 sm:px-6 pt-2 flex flex-wrap items-center gap-1.5 shrink-0">
+          {([
+            { id: 'rag_qa', label: 'RAG Q&A' },
+            { id: 'research_question_analysis', label: 'Question Analysis' },
+            { id: 'research_gap_analysis', label: 'Gap Candidates' },
+            { id: 'methodology_discovery', label: 'Methods Discovery' },
+            { id: 'dataset_discovery', label: 'Dataset Discovery' },
+            { id: 'model_analysis', label: 'Model Analysis' },
+          ] as const).map(item => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setWorkflowMode(item.id)}
+              className={`px-2.5 py-1 rounded-lg text-[10.5px] font-semibold border transition ${
+                workflowMode === item.id
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                  : 'bg-white dark:bg-[#0E172A] border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-300 hover:border-blue-300'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {followUpSuggestions.length > 0 && (
+          <div className="px-4 sm:px-6 pt-1.5 flex flex-wrap items-center gap-1.5 shrink-0">
+            <span className="text-[10px] font-bold uppercase text-gray-400">Follow-up:</span>
+            {followUpSuggestions.map((q, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => void handleSendMessage(q)}
+                className="text-[11px] rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50/70 dark:bg-blue-950/30 px-2.5 py-0.5 text-blue-700 dark:text-blue-300 hover:underline truncate max-w-xs"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* ── CHAT INPUT COMPONENT ── */}
         <div className="p-4 sm:p-6 shrink-0">
           <form
@@ -636,7 +799,7 @@ export const ChatPage: React.FC = () => {
               e.preventDefault();
               handleSendMessage();
             }}
-            className="relative flex items-center bg-white dark:bg-[#0E172A] border border-gray-200 dark:border-slate-800 rounded-2xl p-2 shadow-sm focus-within:border-blue-500 dark:focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100 dark:focus-within:ring-blue-500/20 transition-all"
+            className="relative flex items-center rg-glass-elevated rounded-2xl p-2 focus-within:border-blue-500 dark:focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100/80 dark:focus-within:ring-blue-500/20 transition-all"
           >
             <textarea
               rows={1}
@@ -685,7 +848,7 @@ export const ChatPage: React.FC = () => {
       </main>
 
       {/* ── RIGHT PANEL: GROUNDED SOURCES (300px) ── */}
-      <aside className={`w-72 shrink-0 bg-white dark:bg-[#0E172A] border-l border-gray-200 dark:border-slate-800 p-5 flex flex-col justify-between overflow-y-auto scrollbar-thin transition-colors duration-200 ${
+      <aside className={`w-72 shrink-0 rg-glass-elevated border-l border-slate-200/60 dark:border-white/[0.08] p-5 flex flex-col justify-between overflow-y-auto scrollbar-thin transition-colors duration-200 ${
         showMobileSources ? 'fixed inset-y-0 right-0 z-40 shadow-2xl block' : 'hidden lg:flex'
       }`}>
         <div className="space-y-4">
@@ -729,19 +892,38 @@ export const ChatPage: React.FC = () => {
                   {src.title}
                 </h4>
 
-                {src.supportingPassage && <p className="line-clamp-4 text-[11px] leading-relaxed text-gray-600 dark:text-slate-300">{src.supportingPassage}</p>}
+                {src.supportingPassage && (
+                  <details className="text-[11px]">
+                    <summary className="cursor-pointer font-semibold text-blue-600 dark:text-blue-400 hover:underline select-none">
+                      Expand passage
+                    </summary>
+                    <p className="mt-1.5 leading-relaxed text-gray-600 dark:text-slate-300">{src.supportingPassage}</p>
+                  </details>
+                )}
 
                 <div className="flex items-center justify-between pt-1">
-                  <span className="text-[10px] font-medium text-gray-400 dark:text-slate-500">Indexed evidence passage</span>
+                  <span className="text-[10px] font-medium text-gray-400 dark:text-slate-500">
+                    {src.accessType === 'private_upload' ? 'Private upload evidence' : 'Indexed evidence passage'}
+                  </span>
                   <div className="flex items-center gap-2">
+                    {(src.doiUrl || src.url) && (
+                      <a
+                        href={src.doiUrl || src.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] font-medium text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
+                      >
+                        DOI
+                      </a>
+                    )}
                     <button
-                      onClick={() => toggleComparisonPaper(src.id)}
+                      onClick={() => toggleComparisonPaper(src.paperId || src.id)}
                       className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:text-purple-700 dark:hover:text-purple-300 transition-colors"
                     >
-                      {comparisonPaperIds.includes(src.id) ? 'In Compare' : '+ Compare'}
+                      {comparisonPaperIds.includes(src.paperId || src.id) ? 'In Compare' : '+ Compare'}
                     </button>
                     <button
-                      onClick={() => handleOpenSource(src.id)}
+                      onClick={() => handleOpenSource(src.paperId || src.id)}
                       className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300"
                     >
                       <span>Open</span>
