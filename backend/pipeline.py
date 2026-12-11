@@ -28,7 +28,13 @@ from urllib.parse import quote, urlparse
 import requests
 
 try:
-    from .config import load_settings, redacted_config_summary
+    from .config import (
+        AppSettings,
+        ConfigurationError,
+        load_settings,
+        redacted_config_summary,
+        validate_runtime_configuration,
+    )
     from .identifiers import (
         InvalidIdentifierError,
         NormalizedIdentifier,
@@ -40,7 +46,13 @@ try:
         serialize_identifier_records,
     )
 except ImportError:  # Supports backend-root execution: uvicorn main:app
-    from config import load_settings, redacted_config_summary
+    from config import (
+        AppSettings,
+        ConfigurationError,
+        load_settings,
+        redacted_config_summary,
+        validate_runtime_configuration,
+    )
     from identifiers import (
         InvalidIdentifierError,
         NormalizedIdentifier,
@@ -1898,11 +1910,13 @@ class EmbeddingProvider:
         configuration_error: str,
         *,
         max_retries: int | None = None,
+        timeout: tuple[float, float] | float | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
     ) -> dict[str, Any]:
         if not api_key:
             raise PipelineError(configuration_error)
         retries = max(0, int(os.getenv("RAG_AI_MAX_RETRIES", "2") if max_retries is None else max_retries))
+        req_timeout = (8, 90) if timeout is None else timeout
         sleeper = sleep_fn or time.sleep
         last_exc: Exception | None = None
         for attempt in range(retries + 1):
@@ -1911,7 +1925,7 @@ class EmbeddingProvider:
                     f"{self.base_url}/{endpoint}",
                     json=payload,
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    timeout=(8, 90),
+                    timeout=req_timeout,
                 )
                 if response.status_code in self._RETRYABLE_STATUS_CODES and attempt < retries:
                     retry_after_raw = response.headers.get("Retry-After") if hasattr(response, "headers") else None
@@ -1945,6 +1959,8 @@ class EmbeddingProvider:
         *,
         batch_size: int | None = None,
         expected_dimension: int | None = None,
+        max_retries: int | None = None,
+        timeout: tuple[float, float] | float | None = None,
     ) -> list[list[float]]:
         if not texts:
             return []
@@ -1957,6 +1973,11 @@ class EmbeddingProvider:
 
         all_vectors: list[list[float]] = []
         observed_dim: int | None = explicit_dim
+        post_kwargs: dict[str, Any] = {}
+        if max_retries is not None:
+            post_kwargs["max_retries"] = max_retries
+        if timeout is not None:
+            post_kwargs["timeout"] = timeout
         for start in range(0, len(texts), bsize):
             batch = texts[start : start + bsize]
             body = self._post(
@@ -1964,6 +1985,7 @@ class EmbeddingProvider:
                 {"model": self.model, "input": batch},
                 self.embedding_api_key,
                 "EMBEDDING_API_KEY (or LLM_API_KEY) is required to create and query real embeddings.",
+                **post_kwargs,
             )
             data = body.get("data")
             if not isinstance(data, list) or len(data) != len(batch):
@@ -1994,11 +2016,32 @@ class EmbeddingProvider:
                 all_vectors.append([float(v) for v in vec])
         return all_vectors
 
-    def complete(self, messages: list[dict[str, str]], *, json_mode: bool = False) -> str:
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        json_mode: bool = False,
+        max_tokens: int | None = None,
+        max_retries: int | None = None,
+        timeout: tuple[float, float] | float | None = None,
+    ) -> str:
         payload: dict[str, Any] = {"model": self.chat_model, "messages": messages, "temperature": 0.1}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        data = self._post("chat/completions", payload, self.llm_api_key, "LLM_API_KEY is required for grounded answer generation.")
+        if max_tokens is not None:
+            payload["max_tokens"] = max(1, int(max_tokens))
+        post_kwargs: dict[str, Any] = {}
+        if max_retries is not None:
+            post_kwargs["max_retries"] = max_retries
+        if timeout is not None:
+            post_kwargs["timeout"] = timeout
+        data = self._post(
+            "chat/completions",
+            payload,
+            self.llm_api_key,
+            "LLM_API_KEY is required for grounded answer generation.",
+            **post_kwargs,
+        )
         try:
             return data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -2040,6 +2083,33 @@ def _validate_chroma_collection_compatibility(
         )
 
 
+def _apply_remote_chroma_client_timeouts(client: Any, timeout_seconds: float) -> None:
+    """Apply finite connect/read timeouts to Chroma HTTP/Cloud httpx transports when present."""
+    try:
+        import httpx
+
+        server = getattr(client, "_server", None)
+        session = getattr(server, "_session", None)
+        if session is not None and hasattr(session, "timeout"):
+            session.timeout = httpx.Timeout(timeout_seconds, connect=min(2.5, timeout_seconds))
+    except Exception:
+        pass
+
+
+def _remote_chroma_auth_headers() -> dict[str, str]:
+    """Build Chroma HTTP client auth headers for self-hosted token auth without mutating HttpClient defaults."""
+    token = (
+        os.getenv("CHROMA_CLIENT_AUTH_CREDENTIALS", "").strip()
+        or os.getenv("CHROMA_AUTH_TOKEN", "").strip()
+    )
+    if not token:
+        return {}
+    transport = (os.getenv("CHROMA_AUTH_TOKEN_TRANSPORT_HEADER", "Authorization").strip() or "Authorization")
+    if transport.lower() == "x-chroma-token":
+        return {"X-Chroma-Token": token}
+    return {"Authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}"}
+
+
 def _chroma_collection(
     expected_model: str | None = None,
     expected_dimension: int | None = None,
@@ -2057,6 +2127,8 @@ def _chroma_collection(
     }
     try:
         import chromadb
+
+        timeout_s = max(1.0, min(60.0, float(os.getenv("RG_CHROMA_REQUEST_TIMEOUT_SECONDS", "15.0"))))
         cloud_settings = [os.getenv("CHROMA_API_KEY"), os.getenv("CHROMA_TENANT"), os.getenv("CHROMA_DATABASE")]
         if any(cloud_settings):
             if not all(cloud_settings):
@@ -2066,10 +2138,20 @@ def _chroma_collection(
                 tenant=cloud_settings[1],
                 database=cloud_settings[2],
             )
+            _apply_remote_chroma_client_timeouts(client, timeout_s)
         else:
             host = os.getenv("CHROMA_HOST")
             if host:
-                client = chromadb.HttpClient(host=host, port=int(os.getenv("CHROMA_PORT", "8000")), ssl=os.getenv("CHROMA_SSL", "true").lower() == "true")
+                auth_headers = _remote_chroma_auth_headers()
+                http_kwargs: dict[str, Any] = {
+                    "host": host,
+                    "port": int(os.getenv("CHROMA_PORT", "8000")),
+                    "ssl": os.getenv("CHROMA_SSL", "true").lower() == "true",
+                }
+                if auth_headers:
+                    http_kwargs["headers"] = auth_headers
+                client = chromadb.HttpClient(**http_kwargs)
+                _apply_remote_chroma_client_timeouts(client, timeout_s)
             else:
                 client = chromadb.PersistentClient(path=str(_root() / "chroma"))
         collection = client.get_or_create_collection(
@@ -2087,6 +2169,9 @@ def _chroma_collection(
         raise
     except Exception as exc:
         raise PipelineError("ChromaDB is unavailable. Check the Chroma Cloud credentials, CHROMA_HOST connection, or local storage configuration.") from exc
+
+
+_ORIGINAL_CHROMA_COLLECTION = _chroma_collection
 
 
 def _neo4j_query_timeout_seconds() -> float:
@@ -7333,66 +7418,759 @@ def liveness_status() -> dict[str, Any]:
     return {"status": "ok", "service": "researchgraph-api"}
 
 
-def readiness_status() -> tuple[int, dict[str, Any]]:
-    """Readiness probe reporting dependency health without exposing secrets."""
-    cfg = load_settings()
-    base = health_status()
-    services = dict(base.get("services") or {})
-    services["supabase"] = {
-        "configured": bool(cfg.supabase_url and cfg.supabase_publishable_key),
-    }
+def _safe_probe_json(response: Any) -> dict[str, Any]:
+    try:
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _check_supabase_auth_readiness(cfg: AppSettings) -> dict[str, Any]:
+    """Verify Supabase Auth JWKS reachability; does not establish PostgREST/Postgres readiness."""
     strict = cfg.app_env in {"staging", "production"}
-    chroma_ok = bool((services.get("chromadb") or {}).get("available"))
-    supabase_ok = bool(services["supabase"]["configured"])
-    ready = chroma_ok and (supabase_ok if strict else True)
+    if not cfg.supabase_url or not cfg.supabase_publishable_key:
+        return {
+            "configured": False,
+            "available": False,
+            "required": strict,
+            "reason": "SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required.",
+        }
+    parsed = urlparse(cfg.supabase_url)
+    valid_scheme = parsed.scheme == "https" if strict else parsed.scheme in {"https", "http"}
+    if not valid_scheme or not parsed.netloc:
+        return {
+            "configured": False,
+            "available": False,
+            "required": strict,
+            "reason": "SUPABASE_URL must be a valid HTTPS URL." if strict else "SUPABASE_URL is invalid.",
+        }
+
+    jwks_url = f"{cfg.supabase_url}/auth/v1/.well-known/jwks.json"
+    try:
+        resp = requests.get(
+            jwks_url,
+            headers={"Accept": "application/json", "apikey": cfg.supabase_publishable_key},
+            timeout=(2, 4),
+        )
+    except requests.RequestException as exc:
+        return {
+            "configured": True,
+            "available": False,
+            "required": strict,
+            "reason": f"Supabase Auth JWKS endpoint unreachable ({exc.__class__.__name__}).",
+        }
+
+    if resp.status_code != 200:
+        return {
+            "configured": True,
+            "available": False,
+            "required": strict,
+            "reason": f"Supabase Auth JWKS probe failed (HTTP {resp.status_code}).",
+        }
+
+    payload = _safe_probe_json(resp)
+    keys = payload.get("keys")
+    if not isinstance(keys, list) or not keys:
+        return {
+            "configured": True,
+            "available": False,
+            "required": strict,
+            "reason": "Supabase Auth JWKS response did not contain signing keys.",
+        }
+
+    return {"configured": True, "available": True, "required": strict, "reason": None}
+
+
+def _check_supabase_postgrest_readiness(cfg: AppSettings) -> dict[str, Any]:
+    """Verify Supabase PostgREST/DB HTTP endpoint availability independently of Auth JWKS."""
+    strict = cfg.app_env in {"staging", "production"}
+    if not cfg.supabase_url or not cfg.supabase_publishable_key:
+        return {
+            "configured": False,
+            "available": False,
+            "required": strict,
+            "reason": "SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required.",
+        }
+    parsed = urlparse(cfg.supabase_url)
+    valid_scheme = parsed.scheme == "https" if strict else parsed.scheme in {"https", "http"}
+    if not valid_scheme or not parsed.netloc:
+        return {
+            "configured": False,
+            "available": False,
+            "required": strict,
+            "reason": "SUPABASE_URL must be a valid HTTPS URL." if strict else "SUPABASE_URL is invalid.",
+        }
+
+    root_url = f"{cfg.supabase_url}/rest/v1/"
+    headers = {
+        "Accept": "application/json",
+        "apikey": cfg.supabase_publishable_key,
+        "Authorization": f"Bearer {cfg.supabase_publishable_key}",
+    }
+    try:
+        resp = requests.get(root_url, headers=headers, timeout=(2, 4))
+    except requests.RequestException as exc:
+        return {
+            "configured": True,
+            "available": False,
+            "required": strict,
+            "reason": f"Supabase PostgREST endpoint unreachable ({exc.__class__.__name__}).",
+        }
+
+    if resp.status_code == 200:
+        return {"configured": True, "available": True, "required": strict, "reason": None}
+
+    body = _safe_probe_json(resp)
+    msg = str(body.get("message") or body.get("error") or "").lower()
+    if resp.status_code in {401, 403} or "invalid api key" in msg or "invalid jwt" in msg:
+        return {
+            "configured": True,
+            "available": False,
+            "required": strict,
+            "reason": f"Supabase PostgREST rejected credentials (HTTP {resp.status_code}).",
+        }
+    return {
+        "configured": True,
+        "available": False,
+        "required": strict,
+        "reason": f"Supabase PostgREST probe failed (HTTP {resp.status_code}).",
+    }
+
+
+def _check_supabase_readiness(cfg: AppSettings) -> dict[str, Any]:
+    """Combined Supabase check requiring both Auth JWKS and PostgREST/DB availability."""
+    auth_status = _check_supabase_auth_readiness(cfg)
+    postgrest_status = _check_supabase_postgrest_readiness(cfg)
+    reasons = [r for r in (auth_status.get("reason"), postgrest_status.get("reason")) if r]
+    return {
+        "configured": bool(auth_status["configured"] and postgrest_status["configured"]),
+        "available": bool(auth_status["available"] and postgrest_status["available"]),
+        "required": bool(auth_status["required"] or postgrest_status["required"]),
+        "auth_available": bool(auth_status["available"]),
+        "postgrest_available": bool(postgrest_status["available"]),
+        "reason": "; ".join(reasons) if reasons else None,
+    }
+
+
+def _check_private_uploads_readiness(
+    cfg: AppSettings,
+    *,
+    postgrest_available: bool,
+) -> dict[str, Any]:
+    """Probe paper_assets schema and private Storage bucket honestly under callerless anon boundaries."""
+    bucket = cfg.supabase_private_bucket
+    required = bool(cfg.private_uploads_required)
+    if not (cfg.supabase_url and cfg.supabase_publishable_key):
+        return {
+            "configured": False,
+            "available": False,
+            "required": required,
+            "schema_available": False,
+            "schema_verified": False,
+            "schema_missing": False,
+            "bucket_available": False,
+            "bucket_verified": False,
+            "bucket_misconfigured": False,
+            "bucket": bucket,
+            "reason": "Supabase configuration is required for private uploads.",
+        }
+    if not postgrest_available:
+        return {
+            "configured": True,
+            "available": False,
+            "required": required,
+            "schema_available": False,
+            "schema_verified": False,
+            "schema_missing": False,
+            "bucket_available": False,
+            "bucket_verified": False,
+            "bucket_misconfigured": False,
+            "bucket": bucket,
+            "reason": "Supabase PostgREST/DB dependency is unavailable.",
+        }
+
+    headers = {
+        "apikey": cfg.supabase_publishable_key,
+        "Authorization": f"Bearer {cfg.supabase_publishable_key}",
+        "Accept": "application/json",
+    }
+
+    schema_available = False
+    schema_verified = False
+    schema_missing = False
+    schema_reason: str | None = None
+    schema_url = (
+        f"{cfg.supabase_url}/rest/v1/paper_assets"
+        "?select=id,processing_status,published_generation_id&limit=0"
+    )
+    try:
+        s_resp = requests.get(schema_url, headers=headers, timeout=(2, 4))
+        s_body = _safe_probe_json(s_resp)
+        s_code = str(s_body.get("code") or "").strip()
+        s_msg = str(s_body.get("message") or s_body.get("error") or "").lower()
+        if s_resp.status_code == 200:
+            schema_available = True
+            schema_verified = True
+        elif s_resp.status_code in {400, 404} or s_code in {"PGRST205", "42P01", "42703", "PGRST204"} or "does not exist" in s_msg or "could not find" in s_msg:
+            schema_verified = True
+            schema_missing = True
+            schema_reason = "Required paper_assets database schema or columns are missing."
+        elif s_resp.status_code in {401, 403}:
+            if "invalid api key" in s_msg or ("jwt" in s_msg and s_code != "42501"):
+                schema_verified = True
+                schema_missing = True
+                schema_reason = "Supabase publishable key was rejected by PostgREST."
+            elif s_code == "42501" or "permission denied" in s_msg:
+                schema_reason = (
+                    "paper_assets schema could not be verified with anon key under RLS/privilege isolation (42501)."
+                )
+            else:
+                schema_reason = (
+                    f"paper_assets schema check denied under RLS/privilege isolation (HTTP {s_resp.status_code})."
+                )
+        else:
+            schema_missing = True
+            schema_reason = f"PostgREST schema check failed (HTTP {s_resp.status_code})."
+    except requests.RequestException as exc:
+        schema_missing = True
+        schema_reason = f"PostgREST schema probe unreachable ({exc.__class__.__name__})."
+
+    bucket_available = False
+    bucket_verified = False
+    bucket_misconfigured = False
+    bucket_reason: str | None = None
+    bucket_url = f"{cfg.supabase_url}/storage/v1/bucket/{quote(bucket, safe='')}"
+    try:
+        b_resp = requests.get(bucket_url, headers=headers, timeout=(2, 4))
+        b_body = _safe_probe_json(b_resp)
+        b_msg = str(b_body.get("message") or b_body.get("error") or "").lower()
+        b_code = str(b_body.get("statusCode") or b_resp.status_code)
+        if b_resp.status_code == 200:
+            bucket_verified = True
+            if b_body.get("public") is True:
+                bucket_misconfigured = True
+                bucket_reason = f"Storage bucket '{bucket}' must not be public."
+            else:
+                bucket_available = True
+        elif "invalid api key" in b_msg or "invalid jwt" in b_msg:
+            bucket_verified = True
+            bucket_misconfigured = True
+            bucket_reason = "Supabase publishable key was rejected by Storage."
+        elif b_resp.status_code == 404 or b_code == "404" or "bucket not found" in b_msg or "not found" in b_msg:
+            bucket_reason = (
+                f"Private storage bucket '{bucket}' could not be verified via anon key "
+                "(404 may indicate missing bucket or private RLS visibility)."
+            )
+        elif b_resp.status_code in {401, 403}:
+            bucket_reason = f"Private storage bucket '{bucket}' denied anon metadata read (HTTP {b_resp.status_code})."
+        else:
+            bucket_misconfigured = True
+            bucket_reason = f"Private storage bucket probe failed (HTTP {b_resp.status_code})."
+    except requests.RequestException as exc:
+        bucket_misconfigured = True
+        bucket_reason = f"Storage bucket probe unreachable ({exc.__class__.__name__})."
+
+    reasons = [r for r in (schema_reason, bucket_reason) if r]
+    return {
+        "configured": True,
+        "available": bool(schema_available and bucket_available),
+        "required": required,
+        "schema_available": schema_available,
+        "schema_verified": schema_verified,
+        "schema_missing": schema_missing,
+        "bucket_available": bucket_available,
+        "bucket_verified": bucket_verified,
+        "bucket_misconfigured": bucket_misconfigured,
+        "bucket": bucket,
+        "reason": "; ".join(reasons) if reasons else None,
+    }
+
+
+class _ChromaProbeState:
+    __slots__ = ("event", "started_at", "ok", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.started_at = time.monotonic()
+        self.ok = False
+        self.error: Exception | None = None
+
+
+_CHROMA_PROBE_STATE_LOCK = threading.Lock()
+_CHROMA_INFLIGHT_PROBE: _ChromaProbeState | None = None
+
+
+def _remote_chroma_base_url(cfg: AppSettings) -> tuple[str, dict[str, str]]:
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if cfg.chroma_api_key_set:
+        api_key = os.getenv("CHROMA_API_KEY", "").strip()
+        if api_key:
+            headers["X-Chroma-Token"] = api_key
+        host = os.getenv("CHROMA_CLOUD_HOST", "api.trychroma.com").strip() or "api.trychroma.com"
+        port = 443
+        ssl_enabled = True
+    else:
+        host = cfg.chroma_host.strip()
+        port = cfg.chroma_port
+        ssl_enabled = cfg.chroma_ssl
+        headers.update(_remote_chroma_auth_headers())
+
+    if host.startswith(("http://", "https://")):
+        parsed = urlparse(host)
+        scheme = "https" if (ssl_enabled and parsed.scheme != "http") else parsed.scheme
+        netloc = parsed.netloc
+        raw_path = parsed.path.rstrip("/")
+        if raw_path.endswith(("/api/v2", "/api/v1")):
+            base_path = raw_path
+        elif raw_path:
+            base_path = f"{raw_path}/api/v2"
+        else:
+            base_path = "/api/v2"
+    else:
+        scheme = "https" if ssl_enabled else "http"
+        default_port = 443 if scheme == "https" else 80
+        netloc = host if port == default_port else f"{host}:{port}"
+        base_path = "/api/v2"
+    return f"{scheme}://{netloc}{base_path}", headers
+
+
+def _probe_remote_chroma_readiness(cfg: AppSettings, timeout_seconds: float) -> None:
+    """Probe remote ChromaDB HTTP/Cloud /heartbeat using native connect/read socket timeouts (no writes)."""
+    base_url, headers = _remote_chroma_base_url(cfg)
+    req_timeout = (min(2.0, timeout_seconds), timeout_seconds)
+    resp = requests.get(f"{base_url}/heartbeat", headers=headers, timeout=req_timeout)
+    if resp.status_code in {404, 410} and base_url.endswith("/api/v2"):
+        v1_url = base_url[:-3] + "/v1"
+        resp = requests.get(f"{v1_url}/heartbeat", headers=headers, timeout=req_timeout)
+        base_url = v1_url
+    if resp.status_code != 200:
+        raise PipelineError(f"ChromaDB heartbeat failed (HTTP {resp.status_code}).")
+    hb_body = _safe_probe_json(resp)
+    if "nanosecond heartbeat" not in hb_body:
+        raise PipelineError("ChromaDB heartbeat returned an unexpected payload.")
+
+    tenant = quote((os.getenv("CHROMA_TENANT") or "default_tenant").strip() or "default_tenant", safe="")
+    database = quote((os.getenv("CHROMA_DATABASE") or "default_database").strip() or "default_database", safe="")
+    collection_name = quote(cfg.chroma_collection, safe="")
+    coll_resp = requests.get(
+        f"{base_url}/tenants/{tenant}/databases/{database}/collections/{collection_name}",
+        headers=headers,
+        timeout=req_timeout,
+    )
+    if coll_resp.status_code == 404:
+        return
+    if coll_resp.status_code != 200:
+        raise PipelineError(f"ChromaDB metadata probe failed (HTTP {coll_resp.status_code}).")
+    coll_body = _safe_probe_json(coll_resp)
+    if "metadata" in coll_body:
+        expected_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
+        expected_dim = _configured_embedding_dimension(expected_model, cfg.embedding_dimension)
+        expected_schema = _configured_chroma_schema_version(None)
+
+        class _RemoteCollectionMeta:
+            metadata = coll_body.get("metadata")
+
+        _validate_chroma_collection_compatibility(
+            _RemoteCollectionMeta(),
+            expected_model=expected_model,
+            expected_dimension=expected_dim,
+            expected_schema_version=expected_schema,
+        )
+
+
+def _probe_local_chroma_readiness(cfg: AppSettings) -> None:
+    """Inspect local ChromaDB filesystem state and heartbeat cleanly without writing data or collections."""
+    data_root = _root()
+    if data_root.exists() and not data_root.is_dir():
+        raise PipelineError("RESEARCHGRAPH_DATA_DIR is not a directory.")
+
+    chroma_dir = data_root / "chroma"
+    if chroma_dir.exists() and not chroma_dir.is_dir():
+        raise PipelineError("ChromaDB local path is not a directory.")
+
+    probe_dir = chroma_dir if chroma_dir.exists() else (data_root if data_root.exists() else None)
+    if probe_dir is None:
+        candidate = data_root.parent
+        while not candidate.exists() and candidate != candidate.parent:
+            candidate = candidate.parent
+        probe_dir = candidate
+    if not probe_dir.is_dir() or not os.access(probe_dir, os.R_OK | os.W_OK):
+        raise PipelineError("ChromaDB local storage directory is not readable and writable.")
+
+    import chromadb
+
+    sqlite_file = chroma_dir / "chroma.sqlite3"
+    if not sqlite_file.is_file():
+        return
+
+    client = chromadb.PersistentClient(path=str(chroma_dir))
+    client.heartbeat()
+    try:
+        collection = client.get_collection(name=cfg.chroma_collection)
+    except Exception as exc:
+        if "does not exist" in str(exc).lower() or "not found" in str(exc).lower() or exc.__class__.__name__ == "NotFoundError":
+            return
+        raise
+    expected_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
+    expected_dim = _configured_embedding_dimension(expected_model, cfg.embedding_dimension)
+    expected_schema = _configured_chroma_schema_version(None)
+    _validate_chroma_collection_compatibility(
+        collection,
+        expected_model=expected_model,
+        expected_dimension=expected_dim,
+        expected_schema_version=expected_schema,
+    )
+
+
+def _probe_chroma_readiness(cfg: AppSettings | None = None) -> None:
+    """Verify ChromaDB connectivity and compatibility metadata without scanning full collections or writing data."""
+    active_cfg = cfg or load_settings()
+    if _chroma_collection is not _ORIGINAL_CHROMA_COLLECTION:
+        collection = _chroma_collection()
+        client = getattr(collection, "_client", None)
+        if client is not None and callable(getattr(client, "heartbeat", None)):
+            client.heartbeat()
+            return
+        if callable(getattr(collection, "get", None)):
+            collection.get(limit=1, include=[])
+            return
+        raise PipelineError("ChromaDB health probe method is unavailable.")
+
+    if active_cfg.chroma_api_key_set or active_cfg.chroma_host:
+        _probe_remote_chroma_readiness(active_cfg, active_cfg.chroma_readiness_timeout_seconds)
+        return
+    _probe_local_chroma_readiness(active_cfg)
+
+
+def _run_bounded_chroma_readiness(cfg: AppSettings) -> tuple[bool, str | None]:
+    """Run Chroma readiness using single-flight coalescing (<=1 active daemon thread) so hangs never leak threads.
+
+    Note: Python threads cannot be forcibly terminated via Future.cancel(). If a local filesystem/client
+    operation wedges permanently in C/OS I/O, this coordinator bounds background threads to at most one
+    in-flight daemon worker and returns 503 promptly until the operation unblocks or the process recovers.
+    """
+    global _CHROMA_INFLIGHT_PROBE
+    timeout = cfg.chroma_readiness_timeout_seconds
+
+    # For direct unmocked remote HTTP/Cloud probes, requests.get enforces native socket timeouts directly.
+    if _chroma_collection is _ORIGINAL_CHROMA_COLLECTION and (cfg.chroma_api_key_set or cfg.chroma_host):
+        try:
+            _probe_remote_chroma_readiness(cfg, timeout)
+            return True, None
+        except requests.Timeout:
+            return False, "ChromaDB readiness probe timed out."
+        except Exception as exc:
+            return False, (str(exc) if isinstance(exc, PipelineError) else "ChromaDB is unavailable.")
+
+    probe_fn = _probe_chroma_readiness
+    for attempt in range(2):
+        with _CHROMA_PROBE_STATE_LOCK:
+            state = _CHROMA_INFLIGHT_PROBE
+            if state is None:
+                state = _ChromaProbeState()
+                _CHROMA_INFLIGHT_PROBE = state
+
+                def _worker(target_state: _ChromaProbeState) -> None:
+                    global _CHROMA_INFLIGHT_PROBE
+                    try:
+                        probe_fn(cfg)
+                        target_state.ok = True
+                    except Exception as exc:
+                        target_state.error = exc
+                    finally:
+                        with _CHROMA_PROBE_STATE_LOCK:
+                            if _CHROMA_INFLIGHT_PROBE is target_state:
+                                _CHROMA_INFLIGHT_PROBE = None
+                        target_state.event.set()
+
+                threading.Thread(
+                    target=_worker,
+                    args=(state,),
+                    daemon=True,
+                    name="rg-chroma-readiness",
+                ).start()
+                reused_inflight = False
+            else:
+                reused_inflight = True
+
+        remaining = max(0.0, (state.started_at + timeout) - time.monotonic())
+        completed = state.event.wait(timeout=remaining)
+        if not completed:
+            return False, "ChromaDB readiness probe timed out."
+        if reused_inflight and attempt == 0 and not state.ok and (time.monotonic() - state.started_at) >= timeout:
+            # An expired prior hang just finished clearing; take one fresh reading now that slot is free.
+            continue
+        if state.ok:
+            return True, None
+        exc = state.error
+        return False, (str(exc) if isinstance(exc, PipelineError) else "ChromaDB is unavailable.")
+    return False, "ChromaDB readiness probe timed out."
+
+
+def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
+    """Collect real availability and configuration status for all core backend services."""
+    strict = cfg.app_env in {"staging", "production"}
+    config_valid = True
+    config_error: str | None = None
+    try:
+        validate_runtime_configuration(cfg)
+    except ConfigurationError as exc:
+        config_valid = False
+        config_error = str(exc)
+
+    chroma_cloud_flags = (cfg.chroma_api_key_set, cfg.chroma_tenant_set, cfg.chroma_database_set)
+    chroma_partial = any(chroma_cloud_flags) and not all(chroma_cloud_flags)
+    chroma_mode = "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local persistent")
+    chroma_available = False
+    chroma_reason: str | None = None
+    if chroma_partial:
+        chroma_reason = "Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE together."
+    else:
+        chroma_available, chroma_reason = _run_bounded_chroma_readiness(cfg)
+
+    neo4j_flags = (bool(cfg.neo4j_uri), cfg.neo4j_username_set, cfg.neo4j_password_set)
+    neo4j_partial = any(neo4j_flags) and not all(neo4j_flags)
+    neo4j_configured = all(neo4j_flags)
+    neo4j_available = False
+    neo4j_reason: str | None = None
+    if neo4j_partial:
+        neo4j_reason = "Partial Neo4j configuration: NEO4J_URI, NEO4J_USERNAME, and NEO4J_PASSWORD are all required."
+    elif not neo4j_configured:
+        neo4j_reason = "Neo4j is required in strict mode but not configured." if cfg.neo4j_required else None
+    else:
+        try:
+            driver = _neo4j_driver()
+            driver.close()
+            neo4j_available = True
+        except Exception as exc:
+            neo4j_reason = str(exc) if isinstance(exc, PipelineError) else "Neo4j could not be reached."
+
+    supabase_auth = _check_supabase_auth_readiness(cfg)
+    supabase_postgrest = _check_supabase_postgrest_readiness(cfg)
+    supabase_combined_reasons = [r for r in (supabase_auth.get("reason"), supabase_postgrest.get("reason")) if r]
+    supabase_status = {
+        "configured": bool(supabase_auth["configured"] and supabase_postgrest["configured"]),
+        "available": bool(supabase_auth["available"] and supabase_postgrest["available"]),
+        "required": bool(supabase_auth["required"] or supabase_postgrest["required"]),
+        "auth_available": bool(supabase_auth["available"]),
+        "postgrest_available": bool(supabase_postgrest["available"]),
+        "reason": "; ".join(supabase_combined_reasons) if supabase_combined_reasons else None,
+    }
+    private_uploads_status = _check_private_uploads_readiness(
+        cfg,
+        postgrest_available=bool(supabase_postgrest["available"]),
+    )
+
+    supabase_schema_status = {
+        "configured": private_uploads_status["configured"],
+        "available": private_uploads_status["schema_available"],
+        "required": private_uploads_status["required"],
+        "verified": private_uploads_status["schema_verified"],
+        "reason": private_uploads_status["reason"] if not private_uploads_status["schema_available"] else None,
+    }
+    private_storage_status = {
+        "configured": private_uploads_status["configured"],
+        "available": private_uploads_status["bucket_available"],
+        "required": private_uploads_status["required"],
+        "verified": private_uploads_status["bucket_verified"],
+        "bucket": private_uploads_status["bucket"],
+        "reason": private_uploads_status["reason"] if not private_uploads_status["bucket_available"] else None,
+    }
+
+    emb_configured = bool(os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"))
+    llm_configured = bool(os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"))
+
+    services: dict[str, Any] = {
+        "openalex": {
+            "configured": True,
+            "connection": "not_checked",
+            "description": "Public scholarly metadata search",
+        },
+        "embeddings": {
+            "configured": emb_configured,
+            "provider": "custom OpenAI-compatible API" if os.getenv("LLM_BASE_URL") else "OpenAI-compatible API",
+            "model": cfg.embedding_model,
+            "probe": "explicit_smoke_only",
+        },
+        "llm": {
+            "configured": llm_configured,
+            "model": cfg.llm_model,
+            "probe": "explicit_smoke_only",
+        },
+        "chromadb": {
+            "configured": not chroma_partial,
+            "available": chroma_available,
+            "required": True,
+            "mode": chroma_mode,
+            "reason": chroma_reason,
+        },
+        "neo4j": {
+            "configured": neo4j_configured,
+            "available": neo4j_available,
+            "required": cfg.neo4j_required,
+            "reason": neo4j_reason,
+        },
+        "supabase_auth": supabase_auth,
+        "supabase_postgrest": supabase_postgrest,
+        "supabase_schema": supabase_schema_status,
+        "private_storage": private_storage_status,
+        "supabase": supabase_status,
+        "private_uploads": private_uploads_status,
+    }
+
+    telemetry = get_reconciler_telemetry()
+
+    failing: list[str] = []
+    if not config_valid:
+        failing.append("config")
+    if not chroma_available:
+        failing.append("chromadb")
+    if (strict or supabase_auth["configured"]) and not supabase_auth["available"]:
+        failing.append("supabase_auth")
+    if (strict or supabase_postgrest["configured"]) and not supabase_postgrest["available"]:
+        failing.append("supabase_postgrest")
+    if (cfg.neo4j_required or neo4j_configured or neo4j_partial) and not neo4j_available:
+        failing.append("neo4j")
+    if private_uploads_status["schema_missing"] and "supabase_schema" not in failing:
+        failing.append("supabase_schema")
+    if private_uploads_status["bucket_misconfigured"] and "private_storage" not in failing:
+        failing.append("private_storage")
+    if (
+        cfg.private_uploads_required
+        or private_uploads_status["schema_missing"]
+        or private_uploads_status["bucket_misconfigured"]
+    ) and not private_uploads_status["available"]:
+        failing.append("private_uploads")
+
+    ready = len(failing) == 0
+    partially_available = bool(
+        not ready
+        or (neo4j_configured and not neo4j_available)
+        or (supabase_status["configured"] and not private_uploads_status["available"])
+    )
+    return {
+        "strict": strict,
+        "config_valid": config_valid,
+        "config_error": config_error,
+        "services": services,
+        "reconciler": telemetry,
+        "private_uploads": bool(private_uploads_status["available"]),
+        "ready": ready,
+        "failing_dependencies": failing,
+        "partially_available": partially_available,
+    }
+
+
+def readiness_status() -> tuple[int, dict[str, Any]]:
+    """Readiness probe verifying runtime configuration and live required dependencies."""
+    cfg = load_settings()
+    snapshot = _collect_dependency_health(cfg)
+    ready = bool(snapshot["ready"])
     payload = {
         "status": "ready" if ready else "not_ready",
+        "config_valid": snapshot["config_valid"],
+        "config_error": snapshot["config_error"],
         "config": redacted_config_summary(cfg),
-        "services": services,
-        "reconciler": base.get("reconciler", {}),
+        "services": snapshot["services"],
+        "private_uploads": snapshot["private_uploads"],
+        "failing_dependencies": snapshot["failing_dependencies"],
+        "partially_available": snapshot["partially_available"],
+        "reconciler": snapshot["reconciler"],
     }
     return (200 if ready else 503), payload
 
 
 def health_status() -> dict[str, Any]:
-    chroma_available = False
-    try:
-        _chroma_collection().count()
-        chroma_available = True
-    except PipelineError:
-        pass
-    neo4j_configured = bool(os.getenv("NEO4J_URI") and os.getenv("NEO4J_USERNAME") and os.getenv("NEO4J_PASSWORD"))
-    neo4j_available = False
-    if neo4j_configured:
-        try:
-            driver = _neo4j_driver()
-            driver.close()
-            neo4j_available = True
-        except PipelineError:
-            pass
-    telemetry = get_reconciler_telemetry()
+    cfg = load_settings()
+    snapshot = _collect_dependency_health(cfg)
+    telemetry = snapshot["reconciler"]
     try:
         alert_threshold = max(1, int(os.getenv("RG_RECONCILE_ALERT_THRESHOLD", "3")))
     except ValueError:
         alert_threshold = 3
-    overall_status = (
-        "degraded"
-        if int(telemetry.get("consecutive_failures") or 0) >= alert_threshold
-        else "ok"
-    )
+    if int(telemetry.get("consecutive_failures") or 0) >= alert_threshold or not snapshot["ready"]:
+        overall_status = "degraded"
+    else:
+        overall_status = "ok"
     return {
         "status": overall_status,
-        "services": {
-            "openalex": {"configured": True, "connection": "not_checked", "description": "Public scholarly metadata search"},
-            "embeddings": {"configured": bool(os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")), "provider": "custom OpenAI-compatible API" if os.getenv("LLM_BASE_URL") else "OpenAI-compatible API", "model": os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")},
-            "llm": {"configured": bool(os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")), "model": os.getenv("LLM_MODEL", "gpt-4o-mini")},
-            "chromadb": {
-                "configured": True,
-                "available": chroma_available,
-                "mode": "cloud" if os.getenv("CHROMA_API_KEY") else ("http" if os.getenv("CHROMA_HOST") else "local persistent"),
-            },
-            "neo4j": {"configured": neo4j_configured, "available": neo4j_available},
-        },
+        "services": snapshot["services"],
         "reconciler": telemetry,
-        "private_uploads": True,
+        "private_uploads": snapshot["private_uploads"],
+    }
+
+
+def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) -> dict[str, Any]:
+    """Explicit opt-in smoke test verifying live embedding and LLM provider calls with strict caps."""
+    cfg = load_settings()
+    provider = EmbeddingProvider()
+    emb_result: dict[str, Any] = {
+        "requested": bool(test_embeddings),
+        "configured": bool(provider.embedding_api_key),
+        "available": False,
+        "model": provider.model,
+        "dimension": provider.dimension,
+        "latency_ms": None,
+        "reason": None,
+    }
+    if test_embeddings:
+        if not provider.embedding_api_key:
+            emb_result["reason"] = "EMBEDDING_API_KEY (or LLM_API_KEY) is not configured."
+        else:
+            t0 = time.perf_counter()
+            try:
+                vecs = provider.embed(
+                    ["ResearchGraph AI smoke check"],
+                    max_retries=0,
+                    timeout=(4.0, 12.0),
+                )
+                emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                emb_result["dimension"] = len(vecs[0]) if vecs and vecs[0] else provider.dimension
+                emb_result["available"] = bool(vecs and vecs[0])
+                if not emb_result["available"]:
+                    emb_result["reason"] = "Embedding provider returned an empty vector."
+            except Exception as exc:
+                emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                emb_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "Embedding smoke request failed."
+
+    max_tokens = min(32, max(1, int(cfg.smoke_ai_max_tokens)))
+    llm_result: dict[str, Any] = {
+        "requested": bool(test_llm),
+        "configured": bool(provider.llm_api_key),
+        "available": False,
+        "model": provider.chat_model,
+        "max_tokens": max_tokens,
+        "latency_ms": None,
+        "reason": None,
+    }
+    if test_llm:
+        if not provider.llm_api_key:
+            llm_result["reason"] = "LLM_API_KEY is not configured."
+        else:
+            t0 = time.perf_counter()
+            try:
+                reply = provider.complete(
+                    [
+                        {"role": "system", "content": "Respond with a single short word: ok."},
+                        {"role": "user", "content": "ping"},
+                    ],
+                    json_mode=False,
+                    max_tokens=max_tokens,
+                    max_retries=0,
+                    timeout=(4.0, 12.0),
+                )
+                llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                llm_result["available"] = bool(str(reply or "").strip())
+                if not llm_result["available"]:
+                    llm_result["reason"] = "LLM provider returned an empty completion."
+            except Exception as exc:
+                llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                llm_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "LLM smoke request failed."
+
+    checks_ok = (not test_embeddings or emb_result["available"]) and (not test_llm or llm_result["available"])
+    return {
+        "ok": bool(checks_ok),
+        "embeddings": emb_result,
+        "llm": llm_result,
     }

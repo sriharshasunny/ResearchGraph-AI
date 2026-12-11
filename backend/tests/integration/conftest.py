@@ -14,9 +14,16 @@ def reject_production_environment() -> None:
         raise RuntimeError(
             "SAFETY BLOCK: Refusing to execute staging integration suite against APP_ENV=production."
         )
-    safety = staging_preflight.verify_non_production_staging_target()
-    if safety.get("supabase_project_configured") and not safety.get("verified_non_production"):
+    safety = staging_preflight.verify_non_production_staging_target(require_allowlist=True, require_dsn=True)
+    if (safety.get("supabase_project_configured") or has_live_staging_supabase()) and not safety.get("verified_non_production"):
         raise RuntimeError(f"SAFETY BLOCK: {safety.get('reason')}")
+
+
+def strict_live_tests_enabled() -> bool:
+    return (
+        os.getenv("RG_STRICT_LIVE_TESTS", "").strip().lower() in {"1", "true", "yes"}
+        or os.getenv("REQUIRE_LIVE_IDENTITY_TESTS", "").strip() == "1"
+    )
 
 
 def has_live_staging_supabase() -> bool:

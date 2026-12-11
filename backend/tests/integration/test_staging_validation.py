@@ -166,14 +166,24 @@ def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypa
 # Live Staging Gates (Executed ONLY when dedicated non-production staging env vars exist)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not has_live_staging_supabase(), reason="Live staging Supabase TEST_SUPABASE_* variables not configured.")
+def _strict_live_mode() -> bool:
+    return (
+        os.getenv("RG_STRICT_LIVE_TESTS", "").strip().lower() in {"1", "true", "yes"}
+        or os.getenv("REQUIRE_LIVE_IDENTITY_TESTS", "").strip() == "1"
+    )
+
+
+@pytest.mark.skipif(
+    not has_live_staging_supabase() and not _strict_live_mode(),
+    reason="Live staging Supabase TEST_SUPABASE_* variables not configured.",
+)
 def test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monkeypatch):
-    url = os.environ["TEST_SUPABASE_URL"].strip()
-    key = os.environ["TEST_SUPABASE_PUBLISHABLE_KEY"].strip()
-    jwt_a = os.environ["TEST_SUPABASE_USER_A_JWT"].strip()
-    jwt_b = os.environ["TEST_SUPABASE_USER_B_JWT"].strip()
+    url = os.environ.get("TEST_SUPABASE_URL", "").strip()
+    key = os.environ.get("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+    jwt_a = os.environ.get("TEST_SUPABASE_USER_A_JWT", "").strip()
+    jwt_b = os.environ.get("TEST_SUPABASE_USER_B_JWT", "").strip()
     if not (url.startswith("https://") and key and jwt_a and jwt_b):
-        pytest.fail("Invalid TEST_SUPABASE_* staging credentials.")
+        pytest.fail("Invalid or incomplete TEST_SUPABASE_* staging credentials.")
 
     monkeypatch.setenv("SUPABASE_URL", url)
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", key)
@@ -208,20 +218,35 @@ def test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monk
                 pass
 
 
-@pytest.mark.skipif(not has_live_staging_neo4j(), reason="Live staging Neo4j TEST_NEO4J_* variables not configured.")
+@pytest.mark.skipif(
+    not has_live_staging_neo4j() and not _strict_live_mode(),
+    reason="Live staging Neo4j TEST_NEO4J_* variables not configured.",
+)
 def test_live_staging_neo4j_connectivity_and_constraints(monkeypatch):
-    monkeypatch.setenv("NEO4J_URI", os.environ["TEST_NEO4J_URI"].strip())
-    monkeypatch.setenv("NEO4J_USERNAME", os.environ["TEST_NEO4J_USER"].strip())
-    monkeypatch.setenv("NEO4J_PASSWORD", os.environ["TEST_NEO4J_PASSWORD"].strip())
+    uri = os.environ.get("TEST_NEO4J_URI", "").strip()
+    user = os.environ.get("TEST_NEO4J_USER", "").strip()
+    password = os.environ.get("TEST_NEO4J_PASSWORD", "").strip()
+    if not (uri and user and password):
+        pytest.fail("Live staging Neo4j TEST_NEO4J_* variables missing in strict live mode.")
+    monkeypatch.setenv("NEO4J_URI", uri)
+    monkeypatch.setenv("NEO4J_USERNAME", user)
+    monkeypatch.setenv("NEO4J_PASSWORD", password)
     driver = pipeline._neo4j_driver()
     try:
-        pipeline._ensure_neo4j_constraints(driver)
+        with driver.session() as session:
+            edition = pipeline._ensure_neo4j_schema(session)
+            assert edition in {"community", "enterprise", "auradb"}
     finally:
         driver.close()
 
 
-@pytest.mark.skipif(not has_live_staging_ai(), reason="Live external EMBEDDING_API_KEY / LLM_API_KEY not configured.")
+@pytest.mark.skipif(
+    not has_live_staging_ai() and not _strict_live_mode(),
+    reason="Live external EMBEDDING_API_KEY / LLM_API_KEY not configured.",
+)
 def test_live_staging_external_embeddings_smoke():
+    if not has_live_staging_ai():
+        pytest.fail("Live external EMBEDDING_API_KEY / LLM_API_KEY missing in strict live mode.")
     provider = pipeline.EmbeddingProvider()
     vecs = provider.embed(["ResearchGraph AI Phase 10B staging verification probe."])
     assert len(vecs) == 1 and len(vecs[0]) > 0

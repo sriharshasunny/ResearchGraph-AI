@@ -48,7 +48,8 @@ def test_public_endpoints_remain_accessible_without_authentication(monkeypatch, 
 
     health_res = client.get("/api/health")
     assert health_res.status_code == 200
-    assert health_res.json()["private_uploads"] is True
+    assert health_res.json()["private_uploads"] is False
+    assert health_res.json()["services"]["private_uploads"]["available"] is False
     assert "chromadb" in health_res.json()["services"]
     assert health_res.json()["services"]["chromadb"]["available"] is True
     assert "neo4j" in health_res.json()["services"]

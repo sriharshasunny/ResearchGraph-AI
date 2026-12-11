@@ -95,6 +95,7 @@ class AppSettings:
     neo4j_username_set: bool
     neo4j_password_set: bool
     neo4j_database: str
+    neo4j_required: bool
     neo4j_connection_timeout_seconds: float
     neo4j_query_timeout_seconds: float
     max_pdf_bytes: int
@@ -111,14 +112,39 @@ class AppSettings:
     rate_limit_heavy_per_window: int
     rate_limit_query_per_window: int
     max_concurrent_heavy_requests: int
+    operator_user_ids: tuple[str, ...] = ()
+    smoke_ai_max_tokens: int = 16
+    smoke_ai_global_per_window: int = 10
+    private_uploads_required: bool = False
+    chroma_readiness_timeout_seconds: float = 5.0
+
+
+def _parse_operator_user_ids() -> tuple[str, ...]:
+    raw = os.getenv("RG_OPERATOR_USER_IDS", "")
+    ids: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in ids:
+            ids.append(cleaned)
+    return tuple(ids)
 
 
 def load_settings() -> AppSettings:
     app_env = normalize_app_env()
-    cors_raw = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+    cors_env = os.getenv("CORS_ORIGINS")
+    if cors_env is None:
+        cors_raw = "" if app_env in _STRICT_ENVS else "http://localhost:5173,http://127.0.0.1:5173"
+    else:
+        cors_raw = cors_env
     cors_origins = tuple(origin.strip().rstrip("/") for origin in cors_raw.split(",") if origin.strip())
     emb_dim_raw = os.getenv("EMBEDDING_DIMENSION", "").strip()
     emb_dim = _parse_int_env("EMBEDDING_DIMENSION", 0, minimum=1, maximum=16384) if emb_dim_raw else None
+    neo4j_required_raw = os.getenv("NEO4J_REQUIRED", "").strip()
+    neo4j_required = (
+        _parse_bool_env("NEO4J_REQUIRED", app_env in _STRICT_ENVS)
+        if neo4j_required_raw
+        else (app_env in _STRICT_ENVS)
+    )
 
     return AppSettings(
         app_env=app_env,
@@ -148,6 +174,7 @@ def load_settings() -> AppSettings:
         neo4j_username_set=bool(os.getenv("NEO4J_USERNAME", "").strip()),
         neo4j_password_set=bool(os.getenv("NEO4J_PASSWORD", "").strip()),
         neo4j_database=os.getenv("NEO4J_DATABASE", "neo4j").strip() or "neo4j",
+        neo4j_required=neo4j_required,
         neo4j_connection_timeout_seconds=_parse_float_env("NEO4J_CONNECTION_TIMEOUT_SECONDS", 8.0, minimum=1.0, maximum=60.0),
         neo4j_query_timeout_seconds=_parse_float_env("NEO4J_QUERY_TIMEOUT_SECONDS", 15.0, minimum=1.0, maximum=120.0),
         max_pdf_bytes=_parse_int_env("MAX_PDF_BYTES", 40 * 1024 * 1024, minimum=1024, maximum=250 * 1024 * 1024),
@@ -164,6 +191,13 @@ def load_settings() -> AppSettings:
         rate_limit_heavy_per_window=_parse_int_env("RATE_LIMIT_HEAVY_PER_WINDOW", 30, minimum=1, maximum=1000),
         rate_limit_query_per_window=_parse_int_env("RATE_LIMIT_QUERY_PER_WINDOW", 60, minimum=1, maximum=2000),
         max_concurrent_heavy_requests=_parse_int_env("RG_MAX_CONCURRENT_HEAVY_REQUESTS", 12, minimum=1, maximum=256),
+        operator_user_ids=_parse_operator_user_ids(),
+        smoke_ai_max_tokens=_parse_int_env("RG_SMOKE_AI_MAX_TOKENS", 16, minimum=1, maximum=32),
+        smoke_ai_global_per_window=_parse_int_env("RG_SMOKE_AI_GLOBAL_LIMIT", 10, minimum=1, maximum=100),
+        private_uploads_required=_parse_bool_env("PRIVATE_UPLOADS_REQUIRED", False),
+        chroma_readiness_timeout_seconds=_parse_float_env(
+            "RG_CHROMA_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0
+        ),
     )
 
 
@@ -202,6 +236,11 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
             raise ConfigurationError("CORS_ORIGINS must define at least one explicit origin in staging/production.")
         if "*" in cfg.cors_origins:
             raise ConfigurationError("Wildcard CORS_ORIGINS='*' is forbidden in staging/production.")
+        if cfg.app_env == "production" and any(
+            (urlparse(origin).hostname or "").lower() in {"localhost", "127.0.0.1", "0.0.0.0"}
+            for origin in cfg.cors_origins
+        ):
+            raise ConfigurationError("Localhost origins in CORS_ORIGINS are forbidden in production.")
         if parsed_llm.scheme != "https":
             raise ConfigurationError("LLM_BASE_URL must use HTTPS in staging/production.")
 
@@ -222,7 +261,11 @@ def redacted_config_summary(settings: AppSettings | None = None) -> dict[str, ob
         "llm_model": cfg.llm_model,
         "chroma_mode": "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local_persistent"),
         "neo4j_configured": bool(cfg.neo4j_uri and cfg.neo4j_username_set and cfg.neo4j_password_set),
+        "neo4j_required": cfg.neo4j_required,
+        "strict_env": cfg.app_env in _STRICT_ENVS,
         "rate_limit_enabled": cfg.rate_limit_enabled,
         "max_pdf_bytes": cfg.max_pdf_bytes,
         "max_pdf_pages": cfg.max_pdf_pages,
+        "operator_allowlist_configured": bool(cfg.operator_user_ids),
+        "private_uploads_required": cfg.private_uploads_required,
     }

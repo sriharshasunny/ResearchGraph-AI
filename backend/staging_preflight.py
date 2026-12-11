@@ -59,7 +59,11 @@ def _extract_supabase_project_ref(url: str) -> str | None:
     return m.group(1) if m else None
 
 
-def verify_non_production_staging_target() -> dict[str, Any]:
+def verify_non_production_staging_target(
+    *,
+    require_allowlist: bool | None = None,
+    require_dsn: bool | None = None,
+) -> dict[str, Any]:
     """Positively check that live staging targets are distinct non-production databases."""
     app_env = config.normalize_app_env()
     test_sb_url = os.getenv("TEST_SUPABASE_URL", "").strip().rstrip("/")
@@ -77,6 +81,16 @@ def verify_non_production_staging_target() -> dict[str, Any]:
         for r in os.getenv("RG_STAGING_PROJECT_ALLOWLIST", "").split(",")
         if r.strip()
     }
+    must_require_allowlist = (
+        require_allowlist
+        if require_allowlist is not None
+        else (os.getenv("RG_REQUIRE_STAGING_ALLOWLIST", "1").strip().lower() in {"1", "true", "yes"})
+    )
+    must_require_dsn = (
+        require_dsn
+        if require_dsn is not None
+        else (os.getenv("RG_REQUIRE_STAGING_DSN", "1").strip().lower() in {"1", "true", "yes"})
+    )
     confirmed_marker = os.getenv("RG_STAGING_CONFIRMED", "").strip().lower() in {"1", "true", "yes"}
 
     test_ref = _extract_supabase_project_ref(test_sb_url)
@@ -106,6 +120,22 @@ def verify_non_production_staging_target() -> dict[str, Any]:
             "dsn_project_match": None,
         }
 
+    if must_require_allowlist and not allowlist_refs:
+        return {
+            "verified_non_production": False,
+            "reason": "RG_STAGING_PROJECT_ALLOWLIST is required and must not be empty.",
+            "supabase_project_configured": True,
+            "dsn_project_match": None,
+        }
+
+    if allowlist_refs and (allowlist_refs & disallowed_refs):
+        return {
+            "verified_non_production": False,
+            "reason": "RG_STAGING_PROJECT_ALLOWLIST must not contain production Supabase project refs.",
+            "supabase_project_configured": True,
+            "dsn_project_match": None,
+        }
+
     if runtime_sb_url and test_sb_url == runtime_sb_url and not confirmed_marker:
         return {
             "verified_non_production": False,
@@ -130,9 +160,41 @@ def verify_non_production_staging_target() -> dict[str, Any]:
             "dsn_project_match": None,
         }
 
+    if not test_ref:
+        return {
+            "verified_non_production": False,
+            "reason": "TEST_SUPABASE_URL is malformed or missing a Supabase project ref.",
+            "supabase_project_configured": True,
+            "dsn_project_match": None,
+        }
+
     dsn_match: bool | None = None
-    if dsn and test_ref:
-        parsed_dsn = urlparse(dsn)
+    if must_require_dsn and not dsn:
+        return {
+            "verified_non_production": False,
+            "reason": "TEST_POSTGRES_DSN is required and must not be empty for strict staging verification.",
+            "supabase_project_configured": True,
+            "dsn_project_match": False,
+        }
+
+    if dsn:
+        try:
+            parsed_dsn = urlparse(dsn)
+            _ = parsed_dsn.port
+        except ValueError:
+            return {
+                "verified_non_production": False,
+                "reason": "TEST_POSTGRES_DSN is malformed.",
+                "supabase_project_configured": True,
+                "dsn_project_match": False,
+            }
+        if parsed_dsn.scheme.lower() not in {"postgres", "postgresql"} or not (parsed_dsn.hostname or "").strip():
+            return {
+                "verified_non_production": False,
+                "reason": "TEST_POSTGRES_DSN is malformed (expected postgresql:// URI with hostname).",
+                "supabase_project_configured": True,
+                "dsn_project_match": False,
+            }
         dsn_blob = f"{parsed_dsn.hostname or ''} {parsed_dsn.username or ''}".lower()
         dsn_match = test_ref in dsn_blob
         if not dsn_match:
@@ -151,7 +213,7 @@ def verify_non_production_staging_target() -> dict[str, Any]:
     }
 
 
-def run_staging_preflight() -> dict[str, Any]:
+def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn: bool | None = None) -> dict[str, Any]:
     """Evaluate safe staging readiness across all subsystems without exposing secret values."""
     app_env = config.normalize_app_env()
     config_valid = True
@@ -163,7 +225,7 @@ def run_staging_preflight() -> dict[str, Any]:
         config_valid = False
         config_error = str(exc)
 
-    target_safety = verify_non_production_staging_target()
+    target_safety = verify_non_production_staging_target(require_allowlist=require_allowlist, require_dsn=require_dsn)
 
     env_presence = {
         "TEST_SUPABASE_URL": _is_set("TEST_SUPABASE_URL"),
@@ -293,9 +355,22 @@ def run_staging_preflight() -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _ = argv
-    report = run_staging_preflight()
+    args = set(argv or ())
+    if "--smoke-ai" in args:
+        from backend import pipeline
+
+        smoke = pipeline.run_ai_smoke_test()
+        print(json.dumps(smoke, indent=2))
+        return 0 if smoke.get("ok") else 1
+
+    require_allowlist = True if "--require-allowlist" in args or "--require-live" in args else None
+    require_dsn = True if "--require-live" in args else None
+    report = run_staging_preflight(require_allowlist=require_allowlist, require_dsn=require_dsn)
     print(json.dumps(report, indent=2))
+    if "--require-live" in args:
+        target_ok = bool((report.get("staging_target_identity") or {}).get("verified_non_production"))
+        if not target_ok or report.get("blockers"):
+            return 1
     return 0
 
 

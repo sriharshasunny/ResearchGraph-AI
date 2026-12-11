@@ -348,14 +348,26 @@ def test_graph_eval_harness_reports_accurate_metrics():
     assert report["graph_result_coverage"] == 1.0
 
 
+_STRICT_LIVE_MODE = (
+    os.getenv("RG_STRICT_LIVE_TESTS", "").strip().lower() in {"1", "true", "yes"}
+    or os.getenv("REQUIRE_LIVE_IDENTITY_TESTS", "").strip() == "1"
+)
+
+
 @pytest.mark.skipif(
-    not (os.getenv("TEST_NEO4J_URI") and os.getenv("TEST_NEO4J_USER") and os.getenv("TEST_NEO4J_PASSWORD")),
+    not (os.getenv("TEST_NEO4J_URI") and os.getenv("TEST_NEO4J_USER") and os.getenv("TEST_NEO4J_PASSWORD"))
+    and not _STRICT_LIVE_MODE,
     reason="[SKIPPED - NOT LIVE VERIFIED] Requires dedicated local/staging TEST_NEO4J_URI, TEST_NEO4J_USER, and TEST_NEO4J_PASSWORD.",
 )
 def test_local_neo4j_schema_and_roundtrip_isolation(monkeypatch, tmp_path):
-    monkeypatch.setenv("NEO4J_URI", os.environ["TEST_NEO4J_URI"])
-    monkeypatch.setenv("NEO4J_USER", os.environ["TEST_NEO4J_USER"])
-    monkeypatch.setenv("NEO4J_PASSWORD", os.environ["TEST_NEO4J_PASSWORD"])
+    uri = os.environ.get("TEST_NEO4J_URI", "").strip()
+    user = os.environ.get("TEST_NEO4J_USER", "").strip()
+    password = os.environ.get("TEST_NEO4J_PASSWORD", "").strip()
+    if not (uri and user and password):
+        pytest.fail("Strict live test mode enabled, but TEST_NEO4J_* staging credentials are incomplete.")
+    monkeypatch.setenv("NEO4J_URI", uri)
+    monkeypatch.setenv("NEO4J_USERNAME", user)
+    monkeypatch.setenv("NEO4J_PASSWORD", password)
     driver = pipeline._neo4j_driver()
     try:
         with driver.session() as session:

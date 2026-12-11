@@ -62,8 +62,8 @@ jobs:
         run: npm run lint
       - name: Build production bundle
         run: npm run build
-      - name: Run frontend isolation & auth lifecycle tests
-        run: node --test tests/phase2Isolation.test.ts tests/authLifecycle.test.ts
+      - name: Run frontend isolation, auth lifecycle, and UI routing tests
+        run: node --test tests/phase2Isolation.test.ts tests/authLifecycle.test.ts tests/phase11UiRouting.test.ts
 
   live-staging-integration:
     name: Opt-In Live Staging Verification
@@ -78,9 +78,12 @@ jobs:
           cache: "pip"
       - name: Install dependencies
         run: pip install -r backend/requirements.txt pytest
-      - name: Run live non-production integration tests
+      - name: Enforce mandatory non-production staging target and preflight
         env:
           APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_USER_A_JWT: ${{ secrets.TEST_SUPABASE_USER_A_JWT }}
@@ -89,4 +92,41 @@ jobs:
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-        run: python -m pytest backend/tests/test_paper_identity.py backend/tests/test_private_assets.py backend/tests/test_graph_phase9b.py -q -rs
+          CHROMA_API_KEY: ${{ secrets.CHROMA_API_KEY }}
+          CHROMA_TENANT: ${{ secrets.CHROMA_TENANT }}
+          CHROMA_DATABASE: ${{ secrets.CHROMA_DATABASE }}
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: |
+          if [ -z "${RG_STAGING_PROJECT_ALLOWLIST:-}" ]; then
+            echo "::error::RG_STAGING_PROJECT_ALLOWLIST secret must be set and non-empty for live staging tests."
+            exit 1
+          fi
+          python -m backend.staging_preflight --require-live
+      - name: Run complete live non-production integration suite
+        env:
+          APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          RG_STRICT_LIVE_TESTS: "1"
+          REQUIRE_LIVE_IDENTITY_TESTS: "1"
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_USER_A_JWT: ${{ secrets.TEST_SUPABASE_USER_A_JWT }}
+          TEST_SUPABASE_USER_B_JWT: ${{ secrets.TEST_SUPABASE_USER_B_JWT }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          CHROMA_API_KEY: ${{ secrets.CHROMA_API_KEY }}
+          CHROMA_TENANT: ${{ secrets.CHROMA_TENANT }}
+          CHROMA_DATABASE: ${{ secrets.CHROMA_DATABASE }}
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: |
+          python -m pytest backend/tests/integration/ backend/tests/test_paper_identity.py backend/tests/test_private_assets.py backend/tests/test_graph_phase9b.py backend/tests/test_production_hardening.py --strict-markers --junitxml=/tmp/live-staging-junit.xml -q -rs
+          python -c "import xml.etree.ElementTree as ET, sys; root = ET.parse('/tmp/live-staging-junit.xml').getroot(); suite = root.find('testsuite') if root.tag == 'testsuites' else root; skipped = int((suite.attrib if suite is not None else {}).get('skipped', '0')); print(f'live_staging_skipped={skipped}'); sys.exit(1 if skipped > 0 else 0)"

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,8 +13,9 @@ import uuid
 
 from fastapi.testclient import TestClient
 import pytest
+import requests
 
-from backend import auth, config, main, observability, pipeline, private_assets
+from backend import auth, config, main, observability, pipeline, private_assets, staging_preflight
 from backend.evaluation import run_real_eval
 
 
@@ -280,3 +282,793 @@ def test_real_world_eval_readiness_reports_exact_blockers_without_fake_metrics()
     # In offline environment without staged PDFs, readiness fails cleanly with explicit blockers
     assert readiness["ready_for_full_real_eval"] is False
     assert len(readiness["blockers"]) >= 3
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 12 — Readiness Dependency Probes, Private Uploads, Smoke AI, SQL/CI/Env
+# ---------------------------------------------------------------------------
+
+def _fake_http_response(status_code: int, payload: dict | None = None):
+    return SimpleNamespace(
+        status_code=status_code,
+        headers={},
+        json=lambda: (payload if payload is not None else {}),
+    )
+
+
+def _mock_production_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("SUPABASE_URL", "https://stageprodcheck.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+    monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
+    monkeypatch.setenv("NEO4J_URI", "neo4j+s://graph.example.neo4j.io")
+    monkeypatch.setenv("NEO4J_USERNAME", "neo4j")
+    monkeypatch.setenv("NEO4J_PASSWORD", "neo4j-test-password")
+    monkeypatch.delenv("CHROMA_API_KEY", raising=False)
+    monkeypatch.delenv("CHROMA_HOST", raising=False)
+
+
+def test_readiness_healthy_production_verifies_real_probes_without_ai_spend(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    def _fake_get(url: str, **_kw):
+        assert _kw.get("timeout") is not None
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/research-papers" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": False})
+        raise AssertionError(f"Unexpected readiness probe URL: {url}")
+
+    fake_coll = SimpleNamespace(
+        _client=SimpleNamespace(heartbeat=lambda: 123456),
+        count=lambda: (_ for _ in ()).throw(AssertionError("Readiness must not call full-collection count()")),
+    )
+    fake_driver = SimpleNamespace(close=lambda: None)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_fake_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
+        patch.object(pipeline.EmbeddingProvider, "embed", side_effect=AssertionError("Readiness must not embed")),
+        patch.object(pipeline.EmbeddingProvider, "complete", side_effect=AssertionError("Readiness must not call LLM")),
+    ):
+        res = client.get("/api/health/ready")
+        health = client.get("/api/health")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ready"
+    assert body["private_uploads"] is True
+    assert body["failing_dependencies"] == []
+    assert body["partially_available"] is False
+    assert body["services"]["supabase_auth"]["available"] is True
+    assert body["services"]["supabase_postgrest"]["available"] is True
+    assert body["services"]["supabase_schema"]["available"] is True
+    assert body["services"]["private_storage"]["available"] is True
+    assert body["services"]["supabase"]["available"] is True
+    assert body["services"]["neo4j"]["available"] is True
+    assert body["services"]["private_uploads"]["schema_available"] is True
+    assert body["services"]["private_uploads"]["bucket_available"] is True
+    assert health.status_code == 200
+    assert health.json()["private_uploads"] is True
+
+
+def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    client = TestClient(main.app, raise_server_exceptions=False)
+    fake_coll = SimpleNamespace(
+        get=lambda limit=1, include=None: {"ids": []},
+        count=lambda: (_ for _ in ()).throw(AssertionError("Readiness must not scan via count()")),
+    )
+    fake_driver = SimpleNamespace(close=lambda: None)
+
+    # 1. Env vars set, but Supabase Auth unreachable -> 503 (env vars alone never prove readiness)
+    with (
+        patch("backend.pipeline.requests.get", side_effect=requests.ConnectionError("dns failure")),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
+    ):
+        res_sb_down = client.get("/api/health/ready")
+    assert res_sb_down.status_code == 503
+    b1 = res_sb_down.json()
+    assert b1["status"] == "not_ready"
+    assert "supabase_auth" in b1["failing_dependencies"]
+    assert "supabase_postgrest" in b1["failing_dependencies"]
+    assert b1["services"]["supabase_auth"]["available"] is False
+    assert b1["services"]["supabase_postgrest"]["available"] is False
+    assert b1["private_uploads"] is False
+    assert b1["partially_available"] is True
+
+    # 1b. Auth JWKS is 200, but PostgREST /rest/v1/ fails -> 503 (JWKS never proves Postgres!)
+    def _jwks_only_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(503, {"message": "postgres offline"})
+        raise AssertionError(f"Unexpected URL when PostgREST root failed: {url}")
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_jwks_only_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
+    ):
+        res_pg_down = client.get("/api/health/ready")
+    assert res_pg_down.status_code == 503
+    b1b = res_pg_down.json()
+    assert "supabase_postgrest" in b1b["failing_dependencies"]
+    assert b1b["services"]["supabase_auth"]["available"] is True
+    assert b1b["services"]["supabase_postgrest"]["available"] is False
+    assert b1b["services"]["supabase"]["available"] is False
+
+    # 1c. Honest anon RLS boundary: 42501 schema + 404 storage NEVER claim private_uploads=True
+    def _anon_rls_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(403, {"code": "42501", "message": "permission denied for table paper_assets"})
+        if "/storage/v1/bucket/research-papers" in url:
+            return _fake_http_response(404, {"statusCode": "404", "error": "Bucket not found"})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_anon_rls_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
+    ):
+        res_rls_honest = client.get("/api/health/ready")
+        assert res_rls_honest.status_code == 200
+        b_honest = res_rls_honest.json()
+        assert b_honest["private_uploads"] is False
+        assert b_honest["services"]["private_uploads"]["schema_available"] is False
+        assert b_honest["services"]["private_uploads"]["bucket_available"] is False
+        assert b_honest["partially_available"] is True
+
+        monkeypatch.setenv("PRIVATE_UPLOADS_REQUIRED", "true")
+        res_rls_strict = client.get("/api/health/ready")
+        assert res_rls_strict.status_code == 503
+        assert "private_uploads" in res_rls_strict.json()["failing_dependencies"]
+    monkeypatch.delenv("PRIVATE_UPLOADS_REQUIRED", raising=False)
+
+    # 2. Missing paper_assets schema (PGRST205) -> schema_missing=True -> private_uploads=False & 503
+    def _missing_schema_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(404, {"code": "PGRST205", "message": "Could not find the table public.paper_assets"})
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(404, {"statusCode": "404", "error": "Bucket not found", "message": "Bucket not found"})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_missing_schema_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
+    ):
+        res_missing_assets = client.get("/api/health/ready")
+    assert res_missing_assets.status_code == 503
+    b2 = res_missing_assets.json()
+    assert b2["private_uploads"] is False
+    assert "supabase_schema" in b2["failing_dependencies"]
+    assert b2["services"]["private_uploads"]["schema_available"] is False
+    assert b2["services"]["private_uploads"]["bucket_available"] is False
+
+    # 3. Misconfigured public bucket (public=True) -> rejected fail-closed
+    def _public_bucket_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": True})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_public_bucket_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
+    ):
+        res_public = client.get("/api/health/ready")
+    assert res_public.status_code == 503
+    b3 = res_public.json()
+    assert b3["private_uploads"] is False
+    assert "private_storage" in b3["failing_dependencies"]
+    assert "must not be public" in (b3["services"]["private_uploads"]["reason"] or "")
+
+    # 4. Partial availability: Chroma + Supabase healthy, Neo4j unreachable when required -> 503 partially_available
+    def _healthy_supabase_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": False})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_neo4j_driver", side_effect=pipeline.PipelineError("Neo4j offline")),
+    ):
+        res_partial = client.get("/api/health/ready")
+    assert res_partial.status_code == 503
+    b4 = res_partial.json()
+    assert b4["partially_available"] is True
+    assert b4["failing_dependencies"] == ["neo4j"]
+    assert b4["services"]["chromadb"]["available"] is True
+    assert b4["services"]["supabase"]["available"] is True
+    assert b4["services"]["neo4j"]["available"] is False
+
+    # 5. Misconfigured partial Neo4j credentials -> 503 with explicit neo4j configuration reason
+    monkeypatch.delenv("NEO4J_USERNAME", raising=False)
+    monkeypatch.delenv("NEO4J_PASSWORD", raising=False)
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_neo_partial = client.get("/api/health/ready")
+    assert res_neo_partial.status_code == 503
+    b5 = res_neo_partial.json()
+    assert "neo4j" in b5["failing_dependencies"]
+    assert "Partial Neo4j configuration" in (b5["services"]["neo4j"]["reason"] or "")
+
+    # 6. Production with NEO4J_REQUIRED=false and Neo4j unconfigured -> 200 ready
+    monkeypatch.delenv("NEO4J_URI", raising=False)
+    monkeypatch.setenv("NEO4J_REQUIRED", "false")
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_no_neo = client.get("/api/health/ready")
+    assert res_no_neo.status_code == 200
+    assert res_no_neo.json()["status"] == "ready"
+    assert res_no_neo.json()["services"]["neo4j"]["required"] is False
+
+    # 7. Missing CORS_ORIGINS or localhost in production fails configuration validation cleanly
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    with pytest.raises(config.ConfigurationError, match="CORS_ORIGINS"):
+        config.validate_runtime_configuration()
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
+    with pytest.raises(config.ConfigurationError, match="Localhost"):
+        config.validate_runtime_configuration()
+
+
+def test_explicit_ai_smoke_endpoint_is_gated_and_validates_providers():
+    observability.RATE_LIMITER.reset()
+    client = TestClient(main.app, raise_server_exceptions=False)
+    assert client.post("/api/diagnostics/smoke-ai").status_code == 401
+
+    caller_a = main.AuthenticatedCaller(user_id=USER_A, access_token="tok-a")
+    caller_b = main.AuthenticatedCaller(user_id=USER_B, access_token="tok-b")
+    active_caller = caller_a
+    main.app.dependency_overrides[main.get_authenticated_caller] = lambda: active_caller
+    try:
+        with patch.dict(os.environ, {"RG_DIAGNOSTICS_ENABLED": "false"}):
+            assert client.post("/api/diagnostics/smoke-ai").status_code == 404
+
+        # Unconfigured RG_OPERATOR_USER_IDS fails closed (403)
+        with patch.dict(os.environ, {"RG_DIAGNOSTICS_ENABLED": "true", "RG_OPERATOR_USER_IDS": ""}):
+            assert client.post("/api/diagnostics/smoke-ai").status_code == 403
+
+        # Non-operator caller fails closed (403)
+        active_caller = caller_b
+        with patch.dict(os.environ, {"RG_DIAGNOSTICS_ENABLED": "true", "RG_OPERATOR_USER_IDS": USER_A}):
+            assert client.post("/api/diagnostics/smoke-ai").status_code == 403
+
+        # Operator caller succeeds with capped tokens/retries and no secret/prompt leakage
+        active_caller = caller_a
+        captured_complete_kwargs: dict[str, object] = {}
+
+        def _fake_complete(messages, **kwargs):
+            captured_complete_kwargs.update(kwargs)
+            return "SECRET_CANARY_COMPLETION"
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "RG_DIAGNOSTICS_ENABLED": "true",
+                    "RG_OPERATOR_USER_IDS": USER_A,
+                    "RG_SMOKE_AI_GLOBAL_LIMIT": "2",
+                    "EMBEDDING_API_KEY": "sk-emb-secret",
+                    "LLM_API_KEY": "sk-llm-secret",
+                },
+            ),
+            patch.object(pipeline.EmbeddingProvider, "embed", return_value=[[0.1, 0.2, 0.3]]),
+            patch.object(pipeline.EmbeddingProvider, "complete", side_effect=_fake_complete),
+        ):
+            res = client.post("/api/diagnostics/smoke-ai")
+            res2 = client.post("/api/diagnostics/smoke-ai")
+            res3 = client.post("/api/diagnostics/smoke-ai")
+        assert res.status_code == 200
+        assert res2.status_code == 200
+        assert res3.status_code == 429
+        body = res.json()
+        assert body["ok"] is True
+        assert body["embeddings"]["available"] is True
+        assert body["embeddings"]["dimension"] == 3
+        assert body["llm"]["available"] is True
+        assert body["llm"]["max_tokens"] <= 16
+        assert captured_complete_kwargs.get("max_tokens") == 16
+        assert captured_complete_kwargs.get("max_retries") == 0
+        raw_text = res.text
+        assert "SECRET_CANARY_COMPLETION" not in raw_text
+        assert "sk-emb-secret" not in raw_text
+        assert "sk-llm-secret" not in raw_text
+    finally:
+        main.app.dependency_overrides.clear()
+        observability.RATE_LIMITER.reset()
+
+
+def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
+    # Mandatory allowlist enforcement fails closed when empty or mismatched by default
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("TEST_SUPABASE_URL", "https://stagingproj123456.supabase.co")
+    monkeypatch.setenv(
+        "TEST_POSTGRES_DSN",
+        "postgresql://postgres.stagingproj123456:pw@aws-0-us.pooler.supabase.com:6543/postgres",
+    )
+    monkeypatch.delenv("RG_STAGING_PROJECT_ALLOWLIST", raising=False)
+    res_empty = staging_preflight.verify_non_production_staging_target()
+    assert res_empty["verified_non_production"] is False
+    assert "RG_STAGING_PROJECT_ALLOWLIST" in res_empty["reason"]
+
+    # Production ref cannot be bypassed even when listed in allowlist AND RG_STAGING_CONFIRMED=1
+    monkeypatch.setenv("TEST_SUPABASE_URL", "https://uhwsbovuzmwvbgrynfiy.supabase.co")
+    monkeypatch.setenv("RG_STAGING_PROJECT_ALLOWLIST", "uhwsbovuzmwvbgrynfiy")
+    monkeypatch.setenv("RG_STAGING_CONFIRMED", "1")
+    res_prod_ref = staging_preflight.verify_non_production_staging_target()
+    assert res_prod_ref["verified_non_production"] is False
+    assert "production" in res_prod_ref["reason"].lower()
+
+    # Custom disallowed production ref cannot be bypassed with RG_STAGING_CONFIRMED=1
+    monkeypatch.setenv("TEST_SUPABASE_URL", "https://customprodref999.supabase.co")
+    monkeypatch.setenv("RG_DISALLOWED_PRODUCTION_REFS", "customprodref999")
+    monkeypatch.setenv("RG_STAGING_PROJECT_ALLOWLIST", "customprodref999")
+    res_custom_prod = staging_preflight.verify_non_production_staging_target()
+    assert res_custom_prod["verified_non_production"] is False
+    monkeypatch.delenv("RG_DISALLOWED_PRODUCTION_REFS", raising=False)
+    monkeypatch.delenv("RG_STAGING_CONFIRMED", raising=False)
+
+    # Missing, empty, or malformed TEST_POSTGRES_DSN fails strict staging target verification
+    monkeypatch.setenv("TEST_SUPABASE_URL", "https://stagingproj123456.supabase.co")
+    monkeypatch.setenv("RG_STAGING_PROJECT_ALLOWLIST", "stagingproj123456")
+    monkeypatch.delenv("TEST_POSTGRES_DSN", raising=False)
+    res_missing_dsn = staging_preflight.verify_non_production_staging_target()
+    assert res_missing_dsn["verified_non_production"] is False
+    assert "TEST_POSTGRES_DSN" in res_missing_dsn["reason"]
+
+    monkeypatch.setenv("TEST_POSTGRES_DSN", "   ")
+    res_empty_dsn = staging_preflight.verify_non_production_staging_target()
+    assert res_empty_dsn["verified_non_production"] is False
+
+    for bad_dsn in (
+        "not-a-valid-dsn",
+        "https://stagingproj123456.supabase.co",
+        "postgresql://user:pw@bad[host:5432/postgres",
+    ):
+        monkeypatch.setenv("TEST_POSTGRES_DSN", bad_dsn)
+        res_bad_dsn = staging_preflight.verify_non_production_staging_target()
+        assert res_bad_dsn["verified_non_production"] is False
+        assert res_bad_dsn["dsn_project_match"] is False
+
+    monkeypatch.setenv(
+        "TEST_POSTGRES_DSN",
+        "postgresql://postgres.stagingproj123456:pw@aws-0-us.pooler.supabase.com:6543/postgres",
+    )
+    res_ok = staging_preflight.verify_non_production_staging_target()
+    assert res_ok["verified_non_production"] is True
+
+    root = Path(__file__).resolve().parents[2]
+    verify_sql = (root / "supabase" / "verification" / "verify_full_staging_schema.sql").read_text(encoding="utf-8")
+    assert "paper_ingestion_status" in verify_sql
+    assert "CHECK_2B_AUTHENTICATED_PRIVS" in verify_sql
+    assert "('workspace_chat_messages', 'DELETE, INSERT, SELECT')" in verify_sql
+    assert "resolve_or_create_paper" in verify_sql
+    assert "WHEN mp.prosecdef THEN 'FAIL'" in verify_sql
+    assert "WHEN NOT mp.prosecdef THEN 'WARNING'" not in verify_sql
+    assert "LEFT JOIN storage.buckets" in verify_sql
+    assert "policy_roles" in verify_sql
+    assert "WITH CHECK" in verify_sql or "with_check_expr" in verify_sql
+    assert "'WARNING'" in verify_sql and "'FAIL'" in verify_sql and "'PASS'" in verify_sql
+    for write_kw in ("INSERT INTO", "CREATE TABLE", "ALTER TABLE", "DROP TABLE"):
+        assert write_kw not in verify_sql.upper()
+
+    ci_yml = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "tests/phase2Isolation.test.ts tests/authLifecycle.test.ts tests/phase11UiRouting.test.ts" in ci_yml
+    assert "RG_STAGING_PROJECT_ALLOWLIST" in ci_yml
+    assert "RG_REQUIRE_STAGING_ALLOWLIST" in ci_yml
+    assert "RG_REQUIRE_STAGING_DSN" in ci_yml
+    assert "RG_STRICT_LIVE_TESTS" in ci_yml
+    assert "backend/tests/integration/" in ci_yml
+    assert "backend/tests/test_production_hardening.py" in ci_yml
+    assert "REQUIRE_LIVE_IDENTITY_TESTS" in ci_yml
+    assert "live_staging_skipped=" in ci_yml
+
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "uhwsbovuzmwvbgrynfiy" not in env_example
+    assert "https://your-project-ref.supabase.co" in env_example
+    assert "NEO4J_REQUIRED" in env_example
+    assert "RG_OPERATOR_USER_IDS" in env_example
+    assert "PRIVATE_UPLOADS_REQUIRED" in env_example
+    assert "RG_CHROMA_READINESS_TIMEOUT_SECONDS" in env_example
+
+
+def test_liveness_makes_zero_external_or_store_calls(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    client = TestClient(main.app, raise_server_exceptions=False)
+    with (
+        patch("backend.pipeline.requests.get", side_effect=AssertionError("Liveness must not perform HTTP requests")),
+        patch("backend.pipeline.requests.post", side_effect=AssertionError("Liveness must not perform HTTP posts")),
+        patch.object(pipeline, "_chroma_collection", side_effect=AssertionError("Liveness must not touch ChromaDB")),
+        patch.object(pipeline, "_neo4j_driver", side_effect=AssertionError("Liveness must not touch Neo4j")),
+        patch.object(pipeline.EmbeddingProvider, "embed", side_effect=AssertionError("Liveness must not embed")),
+        patch.object(pipeline.EmbeddingProvider, "complete", side_effect=AssertionError("Liveness must not call LLM")),
+    ):
+        res = client.get("/api/health/live")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok", "service": "researchgraph-api"}
+
+
+def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch):
+    from backend.tests.integration import test_staging_validation
+
+    monkeypatch.setenv("RG_STRICT_LIVE_TESTS", "1")
+    for var in (
+        "TEST_SUPABASE_URL",
+        "TEST_SUPABASE_PUBLISHABLE_KEY",
+        "TEST_SUPABASE_USER_A_JWT",
+        "TEST_SUPABASE_USER_B_JWT",
+        "TEST_NEO4J_URI",
+        "TEST_NEO4J_USER",
+        "TEST_NEO4J_PASSWORD",
+        "EMBEDDING_API_KEY",
+        "LLM_API_KEY",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    with pytest.raises(BaseException, match="TEST_SUPABASE"):
+        test_staging_validation.test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monkeypatch)
+    with pytest.raises(BaseException, match="TEST_NEO4J"):
+        test_staging_validation.test_live_staging_neo4j_connectivity_and_constraints(monkeypatch)
+    with pytest.raises(BaseException, match="EMBEDDING_API_KEY"):
+        test_staging_validation.test_live_staging_external_embeddings_smoke()
+
+
+def test_readiness_chroma_hang_times_out_promptly(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("NEO4J_REQUIRED", "false")
+    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("RG_CHROMA_READINESS_TIMEOUT_SECONDS", "0.15")
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    def _healthy_supabase_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": False})
+        raise AssertionError(url)
+
+    release_init = threading.Event()
+    init_exited = threading.Event()
+    release_heartbeat = threading.Event()
+    hb_exited = threading.Event()
+    init_calls = {"count": 0}
+    healthy_coll = SimpleNamespace(_client=SimpleNamespace(heartbeat=lambda: 1))
+
+    def _hanging_chroma_init(**_kw):
+        init_calls["count"] += 1
+        try:
+            release_init.wait(timeout=3.0)
+            return healthy_coll
+        finally:
+            init_exited.set()
+
+    try:
+        # 1. Repeated hanging _chroma_collection() probes (15 requests) coalesce into <=1 daemon thread & fail fast
+        with (
+            patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+            patch.object(pipeline, "_chroma_collection", side_effect=_hanging_chroma_init),
+        ):
+            t0 = time.perf_counter()
+            statuses = []
+            max_probe_threads = 0
+            for _ in range(15):
+                res_init = client.get("/api/health/ready")
+                statuses.append(res_init.status_code)
+                assert res_init.json()["services"]["chromadb"]["available"] is False
+                assert "timed out" in (res_init.json()["services"]["chromadb"]["reason"] or "").lower()
+                active_probe_threads = sum(1 for th in threading.enumerate() if th.name == "rg-chroma-readiness")
+                max_probe_threads = max(max_probe_threads, active_probe_threads)
+            elapsed_repeated = time.perf_counter() - t0
+        assert statuses == [503] * 15
+        assert init_calls["count"] == 1
+        assert max_probe_threads <= 1
+        assert elapsed_repeated < 0.8
+
+        # 2. Normal recovery once ChromaDB unblocks and becomes healthy again
+        release_init.set()
+        assert init_exited.wait(timeout=1.0)
+        for th in list(threading.enumerate()):
+            if th.name == "rg-chroma-readiness":
+                th.join(timeout=0.5)
+        with (
+            patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+            patch.object(pipeline, "_chroma_collection", return_value=healthy_coll),
+        ):
+            res_recovered = client.get("/api/health/ready")
+        assert res_recovered.status_code == 200, res_recovered.json()
+        assert res_recovered.json()["status"] == "ready"
+        assert res_recovered.json()["services"]["chromadb"]["available"] is True
+
+        # 3. Hang during client.heartbeat() also times out cleanly without spawning extra threads and recovers
+        def _hanging_heartbeat():
+            try:
+                release_heartbeat.wait(timeout=3.0)
+                return 1
+            finally:
+                hb_exited.set()
+
+        hanging_coll = SimpleNamespace(_client=SimpleNamespace(heartbeat=_hanging_heartbeat))
+        with (
+            patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+            patch.object(pipeline, "_chroma_collection", return_value=hanging_coll),
+        ):
+            t1 = time.perf_counter()
+            res_hb = client.get("/api/health/ready")
+            res_hb2 = client.get("/api/health/ready")
+            elapsed_hb = time.perf_counter() - t1
+        assert res_hb.status_code == 503 and res_hb2.status_code == 503
+        assert elapsed_hb < 0.6
+        assert "timed out" in (res_hb.json()["services"]["chromadb"]["reason"] or "").lower()
+
+        release_heartbeat.set()
+        assert hb_exited.wait(timeout=1.0)
+        for th in list(threading.enumerate()):
+            if th.name == "rg-chroma-readiness":
+                th.join(timeout=0.5)
+        with (
+            patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+            patch.object(pipeline, "_chroma_collection", return_value=healthy_coll),
+        ):
+            res_recovered2 = client.get("/api/health/ready")
+        assert res_recovered2.status_code == 200
+        assert res_recovered2.json()["services"]["chromadb"]["available"] is True
+    finally:
+        release_init.set()
+        release_heartbeat.set()
+        for th in list(threading.enumerate()):
+            if th.name == "rg-chroma-readiness":
+                th.join(timeout=0.5)
+
+
+def test_chroma_remote_native_http_timeout_and_local_filesystem_readiness(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("NEO4J_REQUIRED", "false")
+    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    # 1. Local PersistentClient readiness inspects directory without creating collections or sqlite files
+    def _supa_ok(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": False})
+        raise AssertionError(url)
+
+    with patch("backend.pipeline.requests.get", side_effect=_supa_ok):
+        res_empty_local = client.get("/api/health/ready")
+    assert res_empty_local.status_code == 200, res_empty_local.json()
+    assert res_empty_local.json()["services"]["chromadb"]["available"] is True
+    assert not (tmp_path / "chroma").exists()
+
+    # Corrupted non-directory file at chroma/ fails readiness cleanly
+    (tmp_path / "chroma").write_text("not-a-directory", encoding="utf-8")
+    with patch("backend.pipeline.requests.get", side_effect=_supa_ok):
+        res_bad_local = client.get("/api/health/ready")
+    assert res_bad_local.status_code == 503
+    assert res_bad_local.json()["services"]["chromadb"]["available"] is False
+    (tmp_path / "chroma").unlink()
+
+    # 2. Remote CHROMA_HOST uses native HTTP socket timeouts (0 extra probe threads) and recovers cleanly
+    monkeypatch.setenv("CHROMA_HOST", "chroma.internal")
+    monkeypatch.setenv("CHROMA_PORT", "8000")
+    monkeypatch.setenv("CHROMA_SSL", "true")
+
+    observed_timeouts: list[object] = []
+
+    def _remote_timeout_get(url: str, **kw):
+        if "chroma.internal" in url:
+            observed_timeouts.append(kw.get("timeout"))
+            raise requests.Timeout("connect timed out")
+        return _supa_ok(url, **kw)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_remote_timeout_get),
+        patch("backend.pipeline.threading.Thread", side_effect=AssertionError("Remote HTTP probe should use native timeouts without spawning threads")),
+    ):
+        res_remote_to = client.get("/api/health/ready")
+    assert res_remote_to.status_code == 503
+    assert "timed out" in (res_remote_to.json()["services"]["chromadb"]["reason"] or "").lower()
+    assert observed_timeouts and isinstance(observed_timeouts[0], tuple)
+
+    def _remote_ok_get(url: str, **kw):
+        if url == "https://chroma.internal:8000/api/v2/heartbeat":
+            assert isinstance(kw.get("timeout"), tuple)
+            return _fake_http_response(200, {"nanosecond heartbeat": 123456})
+        if "/api/v2/tenants/" in url and "/collections/" in url:
+            return _fake_http_response(404, {"error": "NotFound"})
+        return _supa_ok(url, **kw)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_remote_ok_get),
+        patch("backend.pipeline.threading.Thread", side_effect=AssertionError("Remote HTTP probe should not spawn threads")),
+    ):
+        res_remote_ok = client.get("/api/health/ready")
+    assert res_remote_ok.status_code == 200
+    assert res_remote_ok.json()["services"]["chromadb"]["available"] is True
+
+
+def test_chroma_cloud_and_self_hosted_compatibility_and_auth(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("NEO4J_REQUIRED", "false")
+    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    client = TestClient(main.app, raise_server_exceptions=False)
+
+    def _supa_ok(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if url.endswith("/rest/v1/"):
+            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": False})
+        raise AssertionError(url)
+
+    # 1. Chroma Cloud verifies X-Chroma-Token, tenant/database routing, metadata, and never leaks secret token
+    monkeypatch.setenv("CHROMA_API_KEY", "secret-cloud-token-xyz")
+    monkeypatch.setenv("CHROMA_TENANT", "tenant_alpha")
+    monkeypatch.setenv("CHROMA_DATABASE", "db_beta")
+    cloud_calls: list[tuple[str, dict[str, str], object]] = []
+
+    def _cloud_ok_get(url: str, **kw):
+        if "api.trychroma.com" in url:
+            cloud_calls.append((url, dict(kw.get("headers") or {}), kw.get("timeout")))
+            if url == "https://api.trychroma.com/api/v2/heartbeat":
+                return _fake_http_response(200, {"nanosecond heartbeat": 999})
+            if url == "https://api.trychroma.com/api/v2/tenants/tenant_alpha/databases/db_beta/collections/researchgraph_public":
+                return _fake_http_response(
+                    200,
+                    {
+                        "id": "c1",
+                        "metadata": {
+                            "hnsw:space": "cosine",
+                            "rg:embedding_model": "text-embedding-3-small",
+                            "rg:embedding_dimension": 1536,
+                            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
+                        },
+                    },
+                )
+            raise AssertionError(f"Unexpected Cloud URL: {url}")
+        return _supa_ok(url, **kw)
+
+    with patch("backend.pipeline.requests.get", side_effect=_cloud_ok_get):
+        res_cloud = client.get("/api/health/ready")
+    assert res_cloud.status_code == 200
+    assert "secret-cloud-token-xyz" not in res_cloud.text
+    assert [u for u, _, _ in cloud_calls] == [
+        "https://api.trychroma.com/api/v2/heartbeat",
+        "https://api.trychroma.com/api/v2/tenants/tenant_alpha/databases/db_beta/collections/researchgraph_public",
+    ]
+    assert all(hdrs.get("X-Chroma-Token") == "secret-cloud-token-xyz" for _, hdrs, _ in cloud_calls)
+    assert all("Authorization" not in hdrs for _, hdrs, _ in cloud_calls)
+    assert all(isinstance(to, tuple) and len(to) == 2 for _, _, to in cloud_calls)
+
+    # Cloud auth/TLS failure must not expose API key
+    def _cloud_err_get(url: str, **kw):
+        if "api.trychroma.com" in url:
+            raise requests.ConnectionError("failed with header X-Chroma-Token=secret-cloud-token-xyz")
+        return _supa_ok(url, **kw)
+
+    with patch("backend.pipeline.requests.get", side_effect=_cloud_err_get):
+        res_cloud_err = client.get("/api/health/ready")
+    assert res_cloud_err.status_code == 503
+    assert "secret-cloud-token-xyz" not in res_cloud_err.text
+    assert res_cloud_err.json()["services"]["chromadb"]["available"] is False
+
+    # 2. Self-hosted HTTP ChromaDB handles custom URL path -> /api/v2, /api/v1 fallback, and auth headers
+    for k in ("CHROMA_API_KEY", "CHROMA_TENANT", "CHROMA_DATABASE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CHROMA_HOST", "https://chroma.selfhosted.local:8443/prefix")
+    monkeypatch.setenv("CHROMA_SSL", "true")
+    monkeypatch.setenv("CHROMA_AUTH_TOKEN", "selfhosted-secret-99")
+    monkeypatch.setenv("CHROMA_AUTH_TOKEN_TRANSPORT_HEADER", "Authorization")
+
+    self_urls: list[tuple[str, dict[str, str]]] = []
+
+    def _self_hosted_v1_fallback_get(url: str, **kw):
+        if "chroma.selfhosted.local" in url:
+            self_urls.append((url, dict(kw.get("headers") or {})))
+            if url == "https://chroma.selfhosted.local:8443/prefix/api/v2/heartbeat":
+                return _fake_http_response(404, {"detail": "Not Found"})
+            if url == "https://chroma.selfhosted.local:8443/prefix/api/v1/heartbeat":
+                return _fake_http_response(200, {"nanosecond heartbeat": 42})
+            if url == "https://chroma.selfhosted.local:8443/prefix/api/v1/tenants/default_tenant/databases/default_database/collections/researchgraph_public":
+                return _fake_http_response(404, {"detail": "Not Found"})
+            raise AssertionError(f"Unexpected self-hosted URL: {url}")
+        return _supa_ok(url, **kw)
+
+    with patch("backend.pipeline.requests.get", side_effect=_self_hosted_v1_fallback_get):
+        res_self = client.get("/api/health/ready")
+    assert res_self.status_code == 200
+    assert "selfhosted-secret-99" not in res_self.text
+    assert [u for u, _ in self_urls] == [
+        "https://chroma.selfhosted.local:8443/prefix/api/v2/heartbeat",
+        "https://chroma.selfhosted.local:8443/prefix/api/v1/heartbeat",
+        "https://chroma.selfhosted.local:8443/prefix/api/v1/tenants/default_tenant/databases/default_database/collections/researchgraph_public",
+    ]
+    assert all(h.get("Authorization") == "Bearer selfhosted-secret-99" for _, h in self_urls)
+
+    # Also verify self-hosted X-Chroma-Token header mode passes into HttpClient construction
+    monkeypatch.setenv("CHROMA_AUTH_TOKEN_TRANSPORT_HEADER", "X-Chroma-Token")
+    assert pipeline._remote_chroma_auth_headers() == {"X-Chroma-Token": "selfhosted-secret-99"}
+
+
+def test_smoke_ai_process_local_aggregate_limit_across_operators():
+    observability.RATE_LIMITER.reset()
+    client = TestClient(main.app, raise_server_exceptions=False)
+    op_a = main.AuthenticatedCaller(user_id=USER_A, access_token="tok-a")
+    op_b = main.AuthenticatedCaller(user_id=USER_B, access_token="tok-b")
+    active = op_a
+    main.app.dependency_overrides[main.get_authenticated_caller] = lambda: active
+    try:
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "RG_DIAGNOSTICS_ENABLED": "true",
+                    "RG_OPERATOR_USER_IDS": f"{USER_A},{USER_B}",
+                    "RG_SMOKE_AI_GLOBAL_LIMIT": "2",
+                    "EMBEDDING_API_KEY": "sk-emb",
+                    "LLM_API_KEY": "sk-llm",
+                },
+            ),
+            patch.object(pipeline.EmbeddingProvider, "embed", return_value=[[0.1, 0.2]]),
+            patch.object(pipeline.EmbeddingProvider, "complete", return_value="ok"),
+        ):
+            active = op_a
+            assert client.post("/api/diagnostics/smoke-ai").status_code == 200
+            active = op_b
+            assert client.post("/api/diagnostics/smoke-ai").status_code == 200
+            r3 = client.post("/api/diagnostics/smoke-ai")
+        assert r3.status_code == 429
+        assert "process-local aggregate" in r3.json()["detail"].lower()
+    finally:
+        main.app.dependency_overrides.clear()
+        observability.RATE_LIMITER.reset()

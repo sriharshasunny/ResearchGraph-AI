@@ -783,19 +783,37 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     # 26. Unauthorized User B cannot retrieve User A's private chunks
     assert pipeline._query_chunks(USER_B, "MultiHopQA retrieval", [paper_id], limit=5) == []
 
-    # Health status accurately advertises private_uploads enabled
+    # Health status advertises private_uploads only when Supabase schema & private bucket checks pass
+    from types import SimpleNamespace
+
+    def _fake_probe_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return SimpleNamespace(status_code=200, json=lambda: {"keys": [{"kid": "fake"}]})
+        if url.endswith("/rest/v1/"):
+            return SimpleNamespace(status_code=200, json=lambda: {})
+        if "/rest/v1/paper_assets" in url:
+            return SimpleNamespace(status_code=200, json=lambda: [])
+        if "/storage/v1/bucket/research-papers" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"id": "research-papers", "public": False})
+        raise AssertionError(f"Unexpected probe URL: {url}")
+
+    monkeypatch.setattr(pipeline.requests, "get", _fake_probe_get)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: (_ for _ in ()).throw(pipeline.PipelineError("offline")))
     health_res = client.get("/api/health")
     assert health_res.status_code == 200
     assert health_res.json()["private_uploads"] is True
 
 
+_STRICT_LIVE_MODE = (
+    os.getenv("RG_STRICT_LIVE_TESTS", "").strip().lower() in {"1", "true", "yes"}
+    or os.getenv("REQUIRE_LIVE_IDENTITY_TESTS", "").strip() == "1"
+)
 _LIVE_MISSING = not (
     os.getenv("TEST_SUPABASE_URL")
     and os.getenv("TEST_SUPABASE_PUBLISHABLE_KEY")
     and os.getenv("TEST_SUPABASE_USER_A_JWT")
     and os.getenv("TEST_SUPABASE_USER_B_JWT")
-)
+) and not _STRICT_LIVE_MODE
 
 
 @pytest.mark.skipif(
@@ -803,10 +821,12 @@ _LIVE_MISSING = not (
     reason="[SKIPPED - NOT LIVE VERIFIED] Requires TEST_SUPABASE_URL, TEST_SUPABASE_PUBLISHABLE_KEY, TEST_SUPABASE_USER_A_JWT, and TEST_SUPABASE_USER_B_JWT.",
 )
 def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
-    url = os.environ["TEST_SUPABASE_URL"].strip().rstrip("/")
-    key = os.environ["TEST_SUPABASE_PUBLISHABLE_KEY"].strip()
-    jwt_a = os.environ["TEST_SUPABASE_USER_A_JWT"].strip()
-    jwt_b = os.environ["TEST_SUPABASE_USER_B_JWT"].strip()
+    url = os.environ.get("TEST_SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+    jwt_a = os.environ.get("TEST_SUPABASE_USER_A_JWT", "").strip()
+    jwt_b = os.environ.get("TEST_SUPABASE_USER_B_JWT", "").strip()
+    if not (url and key and jwt_a and jwt_b):
+        pytest.fail("Strict live test mode enabled, but TEST_SUPABASE_* staging credentials are incomplete.")
     monkeypatch.setenv("SUPABASE_URL", url)
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", key)
 

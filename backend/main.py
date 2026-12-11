@@ -184,6 +184,7 @@ try:
         query_research,
         readiness_status,
         release_failed_claim,
+        run_ai_smoke_test,
         search_openalex,
     )
     from .reconciler import ReconciliationRunner
@@ -241,6 +242,7 @@ except ImportError:  # Supports Render's backend-root command: uvicorn main:app
         query_research,
         readiness_status,
         release_failed_claim,
+        run_ai_smoke_test,
         search_openalex,
     )
     from reconciler import ReconciliationRunner
@@ -545,7 +547,7 @@ async def request_context_and_security_headers(request: Request, call_next):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
+    allow_origins=list(load_settings().cors_origins),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
@@ -976,6 +978,65 @@ def diagnostics(caller: AuthenticatedCaller = Depends(get_authenticated_caller))
     return {
         "caller_id": caller.user_id,
         "metrics": METRICS.snapshot(),
+    }
+
+
+def _enforce_smoke_ai_controls(caller: AuthenticatedCaller) -> None:
+    """Enforce operator allowlist and process-local per-user + aggregate rate caps for AI smoke checks."""
+    cfg = load_settings()
+    if not cfg.operator_user_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Operator allowlist (RG_OPERATOR_USER_IDS) is not configured; AI smoke checks are disabled.",
+        )
+    if caller.user_id.strip().lower() not in cfg.operator_user_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Operator authorization is required to run AI smoke checks.",
+        )
+    if os.getenv("RATE_LIMIT_ENABLED", "").strip().lower() == "false":
+        return
+    user_allowed, user_retry = RATE_LIMITER.check(
+        bucket="smoke_ai_user",
+        subject=caller.user_id.strip().lower(),
+        limit=min(cfg.rate_limit_heavy_per_window, 5),
+        window_seconds=cfg.rate_limit_window_seconds,
+    )
+    if not user_allowed:
+        METRICS.inc("rate_limited_total")
+        raise HTTPException(
+            status_code=429,
+            detail="User rate limit exceeded for AI smoke checks.",
+            headers={"Retry-After": str(user_retry)},
+        )
+    aggregate_allowed, aggregate_retry = RATE_LIMITER.check(
+        bucket="smoke_ai_process_aggregate",
+        subject="process_local",
+        limit=cfg.smoke_ai_global_per_window,
+        window_seconds=cfg.rate_limit_window_seconds,
+    )
+    if not aggregate_allowed:
+        METRICS.inc("rate_limited_total")
+        raise HTTPException(
+            status_code=429,
+            detail="Process-local aggregate rate limit exceeded for AI smoke checks.",
+            headers={"Retry-After": str(aggregate_retry)},
+        )
+
+
+@app.post("/api/diagnostics/smoke-ai")
+def diagnostics_smoke_ai(
+    test_embeddings: bool = Query(default=True),
+    test_llm: bool = Query(default=True),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    """Explicit operator-authorized smoke check for embedding and LLM provider calls."""
+    if os.getenv("RG_DIAGNOSTICS_ENABLED", "false").strip().lower() != "true":
+        raise HTTPException(status_code=404, detail="Diagnostics endpoint is disabled.")
+    _enforce_smoke_ai_controls(caller)
+    return {
+        "caller_id": caller.user_id,
+        **run_ai_smoke_test(test_embeddings=test_embeddings, test_llm=test_llm),
     }
 
 

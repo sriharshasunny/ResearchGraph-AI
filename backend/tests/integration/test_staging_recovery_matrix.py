@@ -29,18 +29,26 @@ def test_non_production_target_safety_gate_blocks_production_and_mismatched_dsn(
     # 1. Known production ref uhwsbovuzmwvbgrynfiy blocked even when APP_ENV=staging
     monkeypatch.setenv("APP_ENV", "staging")
     monkeypatch.setenv("TEST_SUPABASE_URL", "https://uhwsbovuzmwvbgrynfiy.supabase.co")
+    monkeypatch.setenv("RG_STAGING_PROJECT_ALLOWLIST", "uhwsbovuzmwvbgrynfiy")
     res_prod = staging_preflight.verify_non_production_staging_target()
     assert res_prod["verified_non_production"] is False
     assert "production" in res_prod["reason"].lower()
 
-    # 2. Mismatched Postgres DSN blocked cleanly
+    # 1b. Missing allowlist fails closed by default
     monkeypatch.setenv("TEST_SUPABASE_URL", "https://stagingproj123456.supabase.co")
+    monkeypatch.delenv("RG_STAGING_PROJECT_ALLOWLIST", raising=False)
+    res_no_allowlist = staging_preflight.verify_non_production_staging_target()
+    assert res_no_allowlist["verified_non_production"] is False
+    assert "RG_STAGING_PROJECT_ALLOWLIST" in res_no_allowlist["reason"]
+
+    # 2. Mismatched Postgres DSN blocked cleanly even when allowlist matches staging project
+    monkeypatch.setenv("RG_STAGING_PROJECT_ALLOWLIST", "stagingproj123456")
     monkeypatch.setenv("TEST_POSTGRES_DSN", "postgresql://postgres.otherproj999999:pw@aws-0-us.pooler.supabase.com:6543/postgres")
     res_dsn = staging_preflight.verify_non_production_staging_target()
     assert res_dsn["verified_non_production"] is False
     assert res_dsn["dsn_project_match"] is False
 
-    # 3. Matching dedicated staging project + DSN passes safety gate
+    # 3. Matching dedicated staging project + allowlist + DSN passes safety gate
     monkeypatch.setenv("TEST_POSTGRES_DSN", "postgresql://postgres.stagingproj123456:pw@aws-0-us.pooler.supabase.com:6543/postgres")
     res_ok = staging_preflight.verify_non_production_staging_target()
     assert res_ok["verified_non_production"] is True

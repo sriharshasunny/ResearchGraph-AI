@@ -7,40 +7,58 @@
 - **Relational DB, Auth & Private Storage:** Supabase (PostgreSQL + RLS, JWKS ES256/RS256 & Auth HS256 verification, private `research-papers` bucket).
 - **Vector Store:** ChromaDB (`CloudClient` for Chroma Cloud, `HttpClient` for dedicated server, or `PersistentClient` locally).
 - **Knowledge Graph:** Neo4j Aura or Community Edition with evidence-centric `Paper` / `Chunk` / `Entity` / `Evidence` schema.
-- **Ingestion State & Reconciliation:** Local SQLite ingestion ledger (`RESEARCHGRAPH_DATA_DIR`) plus background `ReconciliationRunner` (`backend/reconciler.py`).
+- **Ingestion State & Reconciliation:** SQLite ingestion/lease ledger (`RESEARCHGRAPH_DATA_DIR`) plus background `ReconciliationRunner` (`backend/reconciler.py`).
 
-## 2. Frontend Configuration (Vercel)
+## 2. Environment Variables & Dependency Configuration
 
-- **Build command:** `npm run build` (`tsc -b && vite build`)
-- **Output directory:** `dist`
-- **SPA routing:** `vercel.json` rewrites all non-file routes to `/index.html`.
-- **Public environment variables (`VITE_*` only):**
-  - `VITE_SUPABASE_URL`
-  - `VITE_SUPABASE_ANON_KEY` (public anon/publishable key only)
-  - `VITE_API_BASE_URL` (e.g., `https://your-api.onrender.com`)
+See [`.env.example`](../.env.example) for the complete placeholder template. **Never commit secrets or place backend credentials in `VITE_*` variables.**
+
+### Frontend Variables (Vercel / Public Browser Bundle)
+- `VITE_SUPABASE_URL` *(required in all environments)* — Supabase project HTTPS URL.
+- `VITE_SUPABASE_ANON_KEY` *(required in all environments)* — Public Supabase anon/publishable key only.
+- `VITE_API_BASE_URL` *(required in all environments)* — FastAPI origin (e.g., `https://your-api.onrender.com` in staging/production).
 - **Supabase Auth Redirect URLs:** Add your Vercel preview/production URLs and `/auth` callback paths in Supabase Authentication URL Configuration.
 
-## 3. Backend Configuration (Render)
+### Backend Variables (FastAPI / Render)
+- **Runtime & Security (`APP_ENV=staging` or `production` fails closed when invalid):**
+  - `APP_ENV`: `development` | `test` | `staging` | `production`
+  - `SUPABASE_URL` *(required HTTPS)*, `SUPABASE_PUBLISHABLE_KEY` *(required)*, `SUPABASE_PRIVATE_BUCKET` *(default `research-papers`)*
+  - `CORS_ORIGINS` *(required exact comma-separated HTTPS origins, e.g. `https://your-app.vercel.app`; wildcard `*` fails startup)*
+- **AI Providers:**
+  - `LLM_API_KEY`, `EMBEDDING_API_KEY`, `LLM_BASE_URL` *(must use HTTPS in staging/production)*, `LLM_MODEL`, `EMBEDDING_MODEL`, optional `EMBEDDING_DIMENSION`
+- **Vector & Graph Stores:**
+  - ChromaDB: `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE` (Chroma Cloud) or `CHROMA_HOST`/`CHROMA_PORT`/`CHROMA_SSL`, plus `CHROMA_COLLECTION`
+  - Neo4j: `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`, `NEO4J_REQUIRED` *(defaults to `true` in `staging`/`production`, `false` in `development`/`test`)*, `NEO4J_CONNECTION_TIMEOUT_SECONDS` (default `8.0`), `NEO4J_QUERY_TIMEOUT_SECONDS` (default `15.0`)
+- **Storage, Quotas & Diagnostics:**
+  - `RESEARCHGRAPH_DATA_DIR` *(local/persistent disk directory for SQLite ingestion & lease ledger)*
+  - `MAX_PDF_BYTES` (`41943040`), `MAX_PDF_PAGES` (`250`), `MAX_PDF_EXTRACTED_CHARS` (`1500000`)
+  - `RATE_LIMIT_ENABLED`, `RATE_LIMIT_WINDOW_SECONDS`, `RATE_LIMIT_UPLOAD_PER_WINDOW`, `RATE_LIMIT_HEAVY_PER_WINDOW`, `RATE_LIMIT_QUERY_PER_WINDOW`
+  - `RG_DIAGNOSTICS_ENABLED` *(keep `false` unless running diagnostics)*, `RG_OPERATOR_USER_IDS` *(required comma-separated operator UUIDs for `POST /api/diagnostics/smoke-ai` — fails closed `403` when empty)*, `RG_SMOKE_AI_MAX_TOKENS` *(default `16`, max `32`)*, `RG_SMOKE_AI_GLOBAL_LIMIT` *(default `10`, process-local single-worker aggregate cap — requires Redis/gateway for multi-instance enforcement)*, `RG_CHROMA_READINESS_TIMEOUT_SECONDS` *(default `5.0`)*
+  - `PRIVATE_UPLOADS_REQUIRED` *(default `false` so strict RLS/404 anon boundaries do not falsely block `/api/health/ready`; set `true` when readiness probes can verify schema + private bucket directly)*
 
-- **Root directory:** `backend`
-- **Build command:** `pip install -r requirements.txt`
-- **Start command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
-- **Health checks:**
-  - **Liveness probe (recommended for Render `healthCheckPath`):** `/api/health/live` (non-blocking, does not fail if Neo4j/Chroma blips temporarily).
-  - **Readiness probe:** `/api/health/ready` (validates ChromaDB & required config without leaking secrets; returns `503` when dependencies fail in staging/production).
-  - **Compatibility health summary:** `/api/health`.
-- **Mandatory Staging/Production Variables (`APP_ENV=staging` or `production`):**
-  - `SUPABASE_URL` (HTTPS)
-  - `SUPABASE_PUBLISHABLE_KEY`
-  - `CORS_ORIGINS` (comma-separated exact origins, e.g. `https://researchgraph-ai.vercel.app`; wildcard `*` fails startup)
-  - `LLM_API_KEY`, `EMBEDDING_API_KEY`, `LLM_BASE_URL` (HTTPS)
-- **Single-Instance & Durability Note:**
-  - Because `SlidingWindowRateLimiter` (`backend/observability.py`) stores sliding-window counters in in-process memory (single-worker only, NOT distributed) and ingestion leases live in SQLite under `RESEARCHGRAPH_DATA_DIR`, run `uvicorn` as a single worker on a persistent disk, **and** attach an upstream API gateway/edge/shared rate limiter before scaling horizontally or increasing `--workers`.
-  - **Render Free Plan Warning (`render.yaml`):** `render.yaml` currently specifies `plan: free` with ephemeral `RESEARCHGRAPH_DATA_DIR=/tmp/researchgraph-data`. On ephemeral storage, local `PersistentClient` ChromaDB data and SQLite ingestion state are lost on restart; therefore Chroma Cloud (`CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`) is mandatory for staging/production vector persistence, and upgrading to a persistent disk is recommended for SQLite lease continuity.
+## 3. Liveness vs. Readiness (and Readiness Limits)
 
-## 4. Supabase Migrations & Verification
+- **Liveness (`GET /api/health/live`):** Lightweight process heartbeat returning `{"status": "ok", "service": "researchgraph-api"}` (`200`). It **never** queries external services or spends AI tokens. Use `/api/health/live` for Render's container `healthCheckPath` so transient upstream blips do not trigger restart loops.
+- **Readiness (`GET /api/health/ready`):** Validates runtime configuration invariants (`validate_runtime_configuration`) and verifies live reachability for required dependencies **without** relying solely on environment-variable presence and **without** spending LLM/embedding tokens:
+  - **Supabase Auth JWKS (`supabase_auth`):** Probes `/auth/v1/.well-known/jwks.json` (`timeout=(2, 4)`). Proves Auth key serving only, **not** Postgres availability.
+  - **Supabase PostgREST / DB (`supabase_postgrest`):** Probes `/rest/v1/` (`timeout=(2, 4)`) independently of Auth JWKS to confirm PostgREST gateway & database connectivity.
+  - **ChromaDB (`chromadb`):** In remote HTTP/Cloud mode, executes native socket-timed HTTP `/api/v2/heartbeat` (with `/api/v1/heartbeat` fallback on 404/410) and read-only collection metadata validation without scanning or creating collections. In local `PersistentClient` mode, inspects directory permissions and runs lightweight `client.heartbeat()` (when `chroma.sqlite3` exists) inside a single-flight bounded daemon worker (`<= 1` concurrent worker thread, `RG_CHROMA_READINESS_TIMEOUT_SECONDS`); permanently wedged OS/filesystem calls are not cancellable via `Future.cancel()` and require process restart/recovery.
+  - **Neo4j (`neo4j`):** Executes `verify_connectivity()` with configured connection timeouts when configured or required (`NEO4J_REQUIRED=true`, default in `staging`/`production`). Partial credentials fail immediately.
+  - **Private Uploads (`supabase_schema`, `private_storage`, `private_uploads`):** Probes `paper_assets` schema and private `research-papers` Storage bucket (`public = false`) **without** hard-coding `true` and **without** weakening RLS. When callerless `anon` keys encounter RLS/privilege denials (`42501`) or hidden-bucket Storage `404`s, `available` stays honestly `false` with `partially_available=true` and an explicit reason; definite schema defects (`PGRST205`/`PGRST204`/`400`/`404` on `paper_assets`), insecure public buckets (`public=true`), or setting `PRIVATE_UPLOADS_REQUIRED=true` force `503 not_ready`.
+  - Returns `200 ready` only when all required checks succeed; otherwise returns `503 not_ready` with `failing_dependencies`, `partially_available`, and per-service failure reasons.
+- **Important Caveat — Readiness Does Not Prove Full End-to-End Application Readiness:**
+  - `/api/health/ready` intentionally avoids burning embedding/LLM quota or creating test records in Postgres, Storage, ChromaDB, or Neo4j. A `200 ready` response **does not** replace applying and verifying Supabase SQL migrations, checking user JWT authentication, testing private PDF upload/download, or running explicit AI/RAG/Graph smoke tests.
 
-Apply migrations in strict chronological order to non-production staging first:
+## 4. Render Persistent-Storage & Scaling Requirements
+
+- **Render Free Plan Warning (`render.yaml`):** `render.yaml` specifies `plan: free` with ephemeral `RESEARCHGRAPH_DATA_DIR=/tmp/researchgraph-data`. On ephemeral `/tmp` storage:
+  - Any local `PersistentClient` ChromaDB data is wiped on every deploy/restart — therefore **Chroma Cloud** (`CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`) or an external persistent Chroma server is mandatory in staging/production.
+  - The SQLite ingestion ledger & lease/generation state under `RESEARCHGRAPH_DATA_DIR` are also lost on container restart if `/tmp` is used, which can reset active lease state and generation counters. **Attach a Render Persistent Disk (e.g. mounted at `/var/data/researchgraph`) before production reliance.**
+- **Single-Worker & Rate Limiting:** `SlidingWindowRateLimiter` (`backend/observability.py`) stores sliding-window counters (including `smoke_ai_user` and `smoke_ai_process_aggregate`) strictly in **in-process memory** (process-local, single worker only) and SQLite coordinates leases on local disk. It does **not** enforce cross-instance limits across multiple workers or replicas. Run `uvicorn main:app --host 0.0.0.0 --port $PORT` as a single worker, and add an upstream API gateway or shared Redis rate limiter before scaling horizontally or increasing `--workers`.
+
+## 5. Correct Supabase Migration Order (Staging & Production)
+
+First inspect applied migration history (`supabase_migrations.schema_migrations`) to ensure you do not re-apply conflicting DDL, then apply pending migrations to a dedicated non-production **staging** project first, verify cleanly, and promote to production in strict chronological order:
 
 1. `20261125171558_unified_research_data_model.sql`
 2. `20261125171721_restrict_authenticated_table_privileges.sql`
@@ -49,15 +67,19 @@ Apply migrations in strict chronological order to non-production staging first:
 5. `20261206000001_private_pdf_upload_storage.sql`
 6. `20261207000001_research_workflow_deliverables.sql`
 
-Then run all read-only SQL checks under `supabase/verification/` to confirm RLS enablement, owner-scoped policies, grants, and private bucket settings.
+After applying migrations, execute the read-only suite under `supabase/verification/` (starting with `supabase/verification/verify_full_staging_schema.sql`) and confirm every check reports `PASS` with zero `FAIL` rows.
 
-## 5. ChromaDB & Neo4j Settings
+## 6. Post-Deploy Smoke Tests (AI, RAG, Neo4j, ChromaDB, Private PDF Upload)
 
-- **ChromaDB:** Production staging should use **Chroma Cloud** (`CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`) or a persistent remote Chroma HTTP service (`CHROMA_HOST`). Do **not** rely on `/tmp` ephemeral `PersistentClient` storage across redeploys.
-- **Neo4j:** Configure `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`. Driver pools use `NEO4J_CONNECTION_TIMEOUT_SECONDS` (default `8.0`) and `NEO4J_QUERY_TIMEOUT_SECONDS` (default `15.0`) via parameterized `neo4j.Query` without APOC dependencies.
+Run these explicit smoke checks after readiness passes:
 
-## 6. AI Providers & Quotas
-
-- Configure `LLM_MODEL`, `EMBEDDING_MODEL`, and optional `EMBEDDING_DIMENSION`.
-- `EmbeddingProvider` retries HTTP `429`/`5xx`/timeouts cleanly with bounded exponential backoff + jitter and honors `Retry-After` capped at `5s`.
-- Per-user sliding-window quotas (`RATE_LIMIT_UPLOAD_PER_WINDOW=12`, `RATE_LIMIT_HEAVY_PER_WINDOW=30`, `RATE_LIMIT_QUERY_PER_WINDOW=60` per `RATE_LIMIT_WINDOW_SECONDS=60`) protect expensive endpoints inside a single worker instance. **Mandatory multi-instance requirement:** in-memory rate limits do not synchronize across multiple Uvicorn workers or containers; configure upstream edge/reverse-proxy/Redis rate limiting prior to multi-worker or multi-instance scaling.
+1. **Embedding & LLM Smoke Test (explicit, never on `/api/health/ready`):**
+   - CLI: `python -m backend.staging_preflight --smoke-ai`
+   - Or operator API (only when `RG_DIAGNOSTICS_ENABLED=true` AND caller UUID is listed in `RG_OPERATOR_USER_IDS`; ordinary authenticated users and empty allowlists fail closed with `403`): `POST /api/diagnostics/smoke-ai` (bounded `max_tokens<=16`, `max_retries=0`, process-local per-user and single-worker aggregate rate caps — single-instance unless backed by gateway/Redis). Verify both `embeddings.available=true` and `llm.available=true` with non-zero embedding dimension.
+2. **Private PDF Upload & Signed Access Smoke Test:**
+   - Upload a small `<40 MB` selectable-text PDF via `POST /api/workspaces/{workspace_id}/papers/upload`.
+   - Poll `GET /api/workspaces/{workspace_id}/papers/{paper_id}/asset` until `processing_status == "indexed"` and `published_generation_id` is populated.
+   - Verify authenticated PDF streaming (`GET /api/workspaces/{workspace_id}/papers/{paper_id}/pdf`) succeeds for the owner and returns `404` for a second user.
+3. **ChromaDB, Neo4j & RAG End-to-End Smoke Test:**
+   - Query `POST /api/rag/query` scoped to the uploaded paper/workspace and verify grounded `[S#]` chunk citations and graph triples.
+   - Query `GET /api/graph/paper?paper_id=...` (and `GET /api/graph`) to confirm Neo4j `Paper`/`Chunk`/`Entity`/`Evidence` nodes were published cleanly.
