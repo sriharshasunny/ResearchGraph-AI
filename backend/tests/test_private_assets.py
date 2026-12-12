@@ -840,7 +840,6 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
         tf.write(pdf_bytes)
         temp_path = Path(tf.name)
-    uploaded = False
     cleanup_error: Exception | None = None
     try:
         private_assets.upload_private_pdf_object(
@@ -849,7 +848,6 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
             object_path=obj_path,
             file_path=temp_path,
         )
-        uploaded = True
 
         # Owner A can read the uploaded object through the application storage helper.
         owner_copy = private_assets.download_private_pdf_to_temp(
@@ -931,22 +929,23 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
             owner_copy_after_denial.unlink(missing_ok=True)
     finally:
         temp_path.unlink(missing_ok=True)
-        if uploaded:
-            try:
-                private_assets.delete_private_pdf_object(
-                    caller_a,
-                    bucket=private_assets.PRIVATE_STORAGE_BUCKET,
-                    object_path=obj_path,
-                )
-            except Exception as exc:
-                cleanup_error = exc
-                import warnings
+        # Always attempt deletion: the upload may have succeeded remotely even if its
+        # client request timed out before the response was received. A 404 is idempotent.
+        try:
+            private_assets.delete_private_pdf_object(
+                caller_a,
+                bucket=private_assets.PRIVATE_STORAGE_BUCKET,
+                object_path=obj_path,
+            )
+        except Exception as exc:
+            cleanup_error = exc
+            import warnings
 
-                warnings.warn(
-                    f"Live staging private Storage cleanup failed for {obj_path}: {exc}",
-                    RuntimeWarning,
-                    stacklevel=1,
-                )
+            warnings.warn(
+                f"Live staging private Storage cleanup failed for {obj_path}: {exc}",
+                RuntimeWarning,
+                stacklevel=1,
+            )
     if cleanup_error is not None:
         raise AssertionError(
             f"Live staging private Storage cleanup failed for {obj_path}: {cleanup_error}"
