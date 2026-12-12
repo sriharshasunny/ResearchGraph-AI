@@ -191,23 +191,23 @@ export const SearchPage: React.FC = () => {
   const hasFilters = Boolean(year || author || venue || openAccessOnly || sort !== 'relevance');
 
   return (
-    <div className="min-h-full overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8 lg:py-8 transition-colors duration-200">
-      <div className="mx-auto max-w-[1240px] space-y-6">
-        <header className="flex flex-wrap items-end justify-between gap-4">
+    <div className="min-h-full overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8 lg:py-8 bg-transparent transition-colors duration-200">
+      <div className="mx-auto max-w-[1620px] space-y-6">
+        <header className="rg-glass-elevated rounded-2xl px-6 py-5 flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="mb-2 inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-blue-700 dark:text-blue-400">
               <FileSearch className="h-4 w-4" /> Research library
             </div>
             <h1 className="text-[26px] font-bold tracking-tight text-slate-950 dark:text-white sm:text-[30px]">Research Search</h1>
-            <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-400">Discover academic papers, explore research methods and find connections across published studies.</p>
+            <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-300">Discover academic papers, explore research methods and find connections across published studies.</p>
           </div>
-          <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+          <div className="rg-glass-subtle inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
             <span className="h-2 w-2 rounded-full bg-blue-500" /> Indexed by OpenAlex
           </div>
         </header>
 
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] p-4 shadow-[0_6px_22px_-18px_rgba(15,23,42,.3)] sm:p-5 transition-colors duration-200">
-          <form role="search" onSubmit={submitSearch} className="flex min-h-[54px] items-center gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#080E1A] px-3 focus-within:border-blue-400 dark:focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-[#080E1A] focus-within:ring-4 focus-within:ring-blue-100 dark:focus-within:ring-blue-500/20 sm:px-4 transition-all">
+        <section className="rg-glass-elevated rounded-2xl p-4 sm:p-5 transition-colors duration-200">
+          <form role="search" onSubmit={submitSearch} className="rg-glass-subtle flex min-h-[54px] items-center gap-3 rounded-xl px-3 focus-within:border-blue-400 dark:focus-within:border-blue-500 focus-within:ring-4 focus-within:ring-blue-100/80 dark:focus-within:ring-blue-500/20 sm:px-4 transition-all">
             <Search aria-hidden="true" className="h-[18px] w-[18px] shrink-0 text-slate-400 dark:text-slate-500" />
             <input
               aria-label="Search papers, topics, authors, methods or datasets"
@@ -233,7 +233,7 @@ export const SearchPage: React.FC = () => {
           </div>
         </section>
 
-        {hasSearched && <section aria-label="Search filters" className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] p-4 sm:p-5 transition-colors duration-200">
+        {hasSearched && <section aria-label="Search filters" className="rg-glass rounded-2xl p-4 sm:p-5 transition-colors duration-200">
           <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-white"><SlidersHorizontal className="h-4 w-4 text-blue-600 dark:text-blue-400" /> Refine results</div>
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex min-w-[130px] flex-col gap-1 text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -268,10 +268,10 @@ export const SearchPage: React.FC = () => {
         </section>}
 
         {!hasSearched ? (
-          <section className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-[#0E172A]/80 px-5 py-12 text-center sm:py-16 transition-colors duration-200">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400"><Sparkles className="h-6 w-6" /></div>
+          <section className="rg-glass rounded-2xl border-dashed px-5 py-12 text-center sm:py-16 transition-colors duration-200">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-500/10 text-blue-700 dark:text-blue-300"><Sparkles className="h-6 w-6" /></div>
             <h2 className="mt-4 text-xl font-semibold tracking-tight text-slate-900 dark:text-white">Find your next research breakthrough.</h2>
-            <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-400">Search published studies to explore methods, datasets and discoveries in your field.</p>
+            <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-300">Search published studies to explore methods, datasets and discoveries in your field.</p>
           </section>
         ) : <section aria-live="polite" className="space-y-3">
           <div className="flex flex-wrap items-end justify-between gap-3 px-1">
@@ -299,7 +299,7 @@ export const SearchPage: React.FC = () => {
             const inWorkspace = activeWorkspace.paperIds.includes(paper.id);
             const paperStatus = ingestion[paper.id]?.status;
             const paperIsProcessing = Boolean(paperStatus && ['metadata_available', 'downloading', 'extracting', 'indexing'].includes(paperStatus));
-            return <article key={paper.id} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] p-4 transition hover:border-blue-200 dark:hover:border-slate-700 hover:shadow-[0_8px_28px_-22px_rgba(37,99,235,.55)] sm:p-5">
+            return <article key={paper.id} className="rg-glass rg-glass-interactive rounded-2xl p-4 sm:p-5">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                 <div className="min-w-0 flex-1">
                   <button type="button" onClick={() => openPaper(paper)} className="text-left text-[15px] font-semibold leading-6 text-slate-900 dark:text-white hover:text-blue-700 dark:hover:text-blue-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">{paper.title}</button>

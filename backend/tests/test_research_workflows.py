@@ -1,0 +1,264 @@
+"""Phase 9C automated test suite for ResearchWorkflows, Evidence Ledger, Deliverables & Security."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import pytest
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from backend import main, paper_identity, pipeline, research_workflow_eval, research_workflows  # noqa: E402
+
+
+USER_A = "00000000-0000-4000-8000-000000000001"
+USER_B = "00000000-0000-4000-8000-000000000002"
+WS_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+WS_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+P1 = "11111111-1111-4111-8111-111111111111"
+P2 = "22222222-2222-4222-8222-222222222222"
+
+
+# ---------------------------------------------------------------------------
+# 1-10. Workflow Routing, Scope Validation & Retrieval Plan
+# ---------------------------------------------------------------------------
+
+def test_workflow_request_validation_and_bounded_retrieval_plan():
+    with pytest.raises(Exception):
+        research_workflows.WorkflowRequest(workflow_type="arbitrary_cypher_exec", question="hack")  # type: ignore[arg-type]
+
+    req = research_workflows.WorkflowRequest(
+        workflow_type="research_gap_analysis",
+        question="Analyze Clinical QA limitations across BERT and RRF",
+        workspace_id=WS_A,
+        focus_areas=["latency", "calibration"],
+        detail_level="standard",
+    )
+    plan = research_workflows.build_retrieval_plan(req, [P1, P2, P1])
+    assert plan.authorized_paper_ids == [P1, P2]
+    assert "Method" in plan.entity_types or "Dataset" in plan.entity_types
+    assert plan.max_chunks_per_paper == 3
+
+
+# ---------------------------------------------------------------------------
+# 11-20. Evidence Ledger & Claim-Level Grounding Validation
+# ---------------------------------------------------------------------------
+
+def test_evidence_ledger_deduplicates_merges_vector_and_graph_and_rejects_bad_claims():
+    profiles = {
+        P1: {"title": "Study 1", "authors": ["A"], "year": 2025, "venue": "ACL", "doi": "10.1/a", "source_url": "https://example.org/a", "vector_generation_id": "vgen_1"},
+    }
+    citations = [
+        {"index": 1, "paper_id": P1, "title": "Study 1", "chunk_id": "c-1", "supporting_passage": "BERT achieved 0.89 F1 on PubMedQA.", "page": 2, "section": "Results", "access_type": "private_upload"},
+        {"index": 2, "paper_id": P1, "title": "Study 1", "chunk_id": "c-1-dup", "supporting_passage": "BERT  achieved   0.89 F1 on PubMedQA.", "page": 2, "section": "Results"},
+        {"index": 3, "paper_id": "99999999-9999-4999-8999-999999999999", "title": "Foreign", "chunk_id": "c-x", "supporting_passage": "Unauthorized leak"},
+    ]
+    triples = [
+        {"paper_id": P1, "paper_title": "Study 1", "relation": "USES_MODEL", "object": "BERT", "object_type": "Model", "chunk_id": "c-1", "evidence": "BERT achieved 0.89 F1 on PubMedQA."},
+        {"paper_id": P1, "paper_title": "Study 1", "relation": "USES_DATASET", "object": "PubMedQA", "object_type": "Dataset", "chunk_id": "c-2", "evidence": "Evaluated further on PubMedQA.", "page": 4, "section": "Eval"},
+        {"paper_id": P1, "paper_title": "Study 1", "relation": "USES_DATASET", "object": "StaleSet", "object_type": "Dataset", "chunk_id": "c-stale", "generation_id": "ggen_stale", "evidence": "Should be ignored without consistent map"},
+    ]
+    ledger, by_id = research_workflows.build_evidence_ledger(
+        authorized_paper_ids=[P1],
+        profiles=profiles,
+        citations=citations,
+        graph_triples=triples,
+        consistent_graph_map={P1: "ggen_1"},
+    )
+    # Duplicate passage collapsed, unauthorized paper excluded, c-1 upgraded to 'both'
+    assert [item.citation_id for item in ledger] == ["S1", "G2"]
+    assert by_id["S1"].retrieval_source == "both"
+    assert by_id["S1"].vector_generation_id == "vgen_1"
+    assert by_id["S1"].graph_generation_id == "ggen_1"
+
+    claims, notes = research_workflows.validate_claim_grounding(
+        [
+            {"claim_id": "c_ok", "text": "This proves globally unexplored gaps but uses BERT [S1].", "category": "direct_fact", "citation_ids": ["S1"]},
+            {"claim_id": "c_bad", "text": "Fabricated study reached 99% [S99].", "category": "direct_fact", "citation_ids": ["S99"]},
+            {"claim_id": "c_interp", "text": "Speculative interpretation without direct citations.", "category": "interpretation", "citation_ids": []},
+        ],
+        by_id,
+        [P1],
+    )
+    # c_bad rejected cleanly, c_ok retained & rewritten without unsupported global novelty language, c_interp downgraded
+    claim_ids = [c.claim_id for c in claims]
+    assert "c_ok" in claim_ids
+    assert "c_bad" not in claim_ids
+    assert next(c for c in claims if c.claim_id == "c_interp").evidence_strength == "unverified"
+    assert len(notes) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 21-49. Literature Review, Paper Comparison, Gap Analysis & Question Workflows
+# ---------------------------------------------------------------------------
+
+def test_compare_papers_includes_12_dimensions_not_reported_and_comparability_safeguard(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    pipeline._save_status(USER_A, P1, paper={"id": P1, "paper_uuid": P1, "title": "P1 Clinical", "year": 2025, "abstract": "Address QA latency.", "authors": []}, vector_ready=True, vector_generation_id="v1")
+    pipeline._save_status(USER_A, P2, paper={"id": P2, "paper_uuid": P2, "title": "P2 Vision", "year": 2024, "abstract": "Address classification.", "authors": []}, vector_ready=True, vector_generation_id="v2")
+
+    with (
+        patch.object(
+            pipeline,
+            "_gather_rag_chunks_for_papers",
+            return_value=[
+                {"chunk_id": "c1", "text": "Our method reached 0.88 F1 on PubMedQA.", "metadata": {"paper_uuid": P1, "paper_id": P1, "title": "P1 Clinical", "page": 2}},
+                {"chunk_id": "c2", "text": "Baseline achieved 0.79 accuracy on ImageNet.", "metadata": {"paper_uuid": P2, "paper_id": P2, "title": "P2 Vision", "page": 3}},
+            ],
+        ),
+        patch.object(pipeline, "_consistent_graph_generations_for_papers", return_value={}),
+    ):
+        res = pipeline.compare_papers(USER_A, [P1, P2])
+
+    for req_key in ("problem", "objective", "method", "architecture", "algorithms", "dataset", "metrics", "results", "baselines", "main_contribution", "limitations", "future_work"):
+        assert req_key in res["matrix"][P1]
+    assert res["matrix"][P1]["baselines"] == "Not reported in the selected source"
+    assert res["cell_citations"][P1]["results"] == [1]
+    assert res["contradictions"][0]["status"] == "not_directly_comparable"
+    assert res["contradictions"][0]["comparable"] is False
+
+
+def test_research_gap_analysis_prevents_global_novelty_and_rejects_uncited_llm_gaps(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    with research_workflow_eval._workflow_eval_env():
+        fake_llm_json = json.dumps({
+            "candidates": [
+                {
+                    "title": "Latency bottleneck in unindexed clinical GraphRAG",
+                    "description": "No research has ever been done globally, though Paper 1 notes high latency on clinical corpora.",
+                    "gap_status": "author_reported_open_problem",
+                    "citation_ids": ["S2"],
+                    "related_entities": ["BERT"],
+                    "reason_to_investigate": "Reported bottleneck in source passage.",
+                    "alternative_explanations": "Caching systems in external benchmarks may solve this.",
+                    "recommended_searches": ["Clinical GraphRAG caching"],
+                },
+                {
+                    "title": "Hallucinated uncited gap",
+                    "description": "Invented gap without any citation",
+                    "gap_status": "corpus_observed_underexplored_combination",
+                    "citation_ids": ["S99"],
+                },
+            ]
+        })
+        with patch.object(pipeline.EmbeddingProvider, "complete", return_value=fake_llm_json):
+            wf = research_workflows.run_research_workflow(
+                research_workflow_eval.WF_EVAL_OWNER,
+                research_workflows.WorkflowRequest(workflow_type="research_gap_analysis", question="Open gaps in Clinical QA"),
+                [research_workflow_eval.WF_PAPER_1, research_workflow_eval.WF_PAPER_2],
+            )
+
+    assert len(wf.gap_candidates) == 1  # S99 candidate rejected cleanly
+    assert wf.gap_candidates[0].verified_global_novelty is False
+    assert "unverified globally" in wf.gap_candidates[0].description.lower()
+    assert "no research has ever been done" not in wf.gap_candidates[0].description.lower()
+
+
+def test_workflow_handles_llm_failure_and_empty_scope_safely(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    with research_workflow_eval._workflow_eval_env():
+        with patch.object(pipeline.EmbeddingProvider, "complete", side_effect=pipeline.PipelineError("LLM rate limit 429")):
+            wf = research_workflows.run_research_workflow(
+                research_workflow_eval.WF_EVAL_OWNER,
+                research_workflows.WorkflowRequest(workflow_type="research_question_analysis", question="Which models are used in Clinical QA?"),
+                [research_workflow_eval.WF_PAPER_1, research_workflow_eval.WF_PAPER_2],
+            )
+    assert wf.status == "partial"
+    assert len(wf.citations) >= 1
+    assert wf.follow_up_questions
+
+    # Empty corpus returns insufficient_evidence
+    with research_workflow_eval._workflow_eval_env():
+        empty_wf = research_workflows.run_research_workflow(
+            research_workflow_eval.WF_EVAL_OWNER,
+            research_workflows.WorkflowRequest(workflow_type="literature_review", question="Empty test"),
+            [],
+        )
+    assert empty_wf.status == "insufficient_evidence"
+
+
+# ---------------------------------------------------------------------------
+# 50-58. FastAPI Routes, Deliverable Security & Cross-Owner Isolation
+# ---------------------------------------------------------------------------
+
+def test_workflow_api_and_deliverables_isolation_and_owner_derivation():
+    client = TestClient(main.app, raise_server_exceptions=False)
+    caller_a = main.AuthenticatedCaller(user_id=USER_A, access_token="tok-a")
+    deliv_id = str(uuid.uuid4())
+    main.app.dependency_overrides[main.get_authenticated_caller] = lambda: caller_a
+    try:
+        # 1. Unauthorized workspace fails closed with 404
+        with patch.object(main, "resolve_authorized_paper_uuids", side_effect=paper_identity.WorkspaceNotFoundError("Not found")):
+            bad_ws = client.post("/api/workflows/run", json={"workflow_type": "research_gap_analysis", "workspace_id": WS_B, "question": "Gaps?"})
+            assert bad_ws.status_code == 404
+
+        # 2. Invalid workflow_type rejected 422
+        bad_wf = client.post("/api/workflows/run", json={"workflow_type": "drop_database"})
+        assert bad_wf.status_code == 422
+
+        # 3. Deliverable save & fetch verifies caller isolation
+        saved_record = {
+            "id": deliv_id,
+            "owner_id": USER_A,
+            "workspace_id": WS_A,
+            "workflow_type": "research_gap_analysis",
+            "title": "Saved Gap Study",
+            "question": "Clinical QA gaps",
+            "status": "completed",
+            "scoped_paper_ids": [P1],
+            "output_payload": {"status": "completed"},
+            "citations": [],
+        }
+        with (
+            patch.object(main, "_resolve_scope_paper_ids_for_caller", return_value=[P1]),
+            patch.object(main, "create_workflow_deliverable", return_value=saved_record),
+            patch.object(main, "list_workflow_deliverables", return_value=[saved_record]),
+            patch.object(main, "get_workflow_deliverable", return_value=saved_record),
+            patch.object(main, "delete_workflow_deliverable", return_value=None),
+        ):
+            r_post = client.post("/api/workflows/deliverables", json={
+                "workflow_type": "research_gap_analysis",
+                "title": "Saved Gap Study",
+                "workspace_id": WS_A,
+                "paper_ids": [P1],
+                "output_payload": {"status": "completed"},
+            })
+            assert r_post.status_code == 200 and r_post.json()["id"] == deliv_id
+            assert client.get(f"/api/workflows/deliverables?workspace_id={WS_A}").json()["deliverables"][0]["id"] == deliv_id
+            assert client.get(f"/api/workflows/deliverables/{deliv_id}").status_code == 200
+            assert client.delete(f"/api/workflows/deliverables/{deliv_id}").json()["deleted"] is True
+
+        # 4. Cross-owner deliverable lookup returns 404
+        caller_b = main.AuthenticatedCaller(user_id=USER_B, access_token="tok-b")
+        main.app.dependency_overrides[main.get_authenticated_caller] = lambda: caller_b
+        with patch.object(main, "get_workflow_deliverable", side_effect=paper_identity.WorkspaceResourceNotFoundError("Workflow deliverable not found.")):
+            assert client.get(f"/api/workflows/deliverables/{deliv_id}").status_code == 404
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Evaluation Harness Verification
+# ---------------------------------------------------------------------------
+
+def test_research_workflow_eval_benchmark_runs_cleanly():
+    report = research_workflow_eval.run_workflow_evaluation_benchmark()
+    assert report["literature_review"]["evidence_coverage"] == 1.0
+    assert report["literature_review"]["section_completeness"] == 1.0
+    assert report["literature_review"]["citation_validity_rate"] == 1.0
+    assert report["paper_comparison"]["numerical_comparability_safeguard"] is True
+    assert report["research_gap_analysis"]["author_limitation_extracted"] is True
+    assert report["research_gap_analysis"]["unsupported_global_novelty_claim_rate"] == 0.0
+    assert report["research_gap_analysis"]["insufficient_evidence_classification_ok"] is True
+    assert report["general_quality"]["owner_isolation_verified"] is True

@@ -194,16 +194,16 @@ export const HistoryPage: React.FC = () => {
   const groups = rawGroups.filter(g => g.items.length > 0);
 
   return (
-    <div className="relative w-full min-h-[calc(100vh-60px)] overflow-x-hidden p-4 sm:p-6 lg:p-8 pb-24 bg-transparent">
-      <div className="max-w-[1040px] mx-auto space-y-6">
+    <div className="relative w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24 bg-transparent">
+      <div className="max-w-[1620px] mx-auto space-y-6">
 
         {/* ── HEADER ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
+        <div className="rg-glass-elevated rounded-2xl p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <button
                 onClick={() => setActivePage('dashboard')}
-                className="p-2 rounded-xl text-gray-400 hover:text-gray-900 dark:text-white hover:bg-gray-100 transition-colors"
+                className="p-2 rounded-xl text-gray-500 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/[0.08] transition-colors"
                 title="Return to Home"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -251,8 +251,8 @@ export const HistoryPage: React.FC = () => {
                   onClick={() => setFilterCategory(cat)}
                   className={`px-3 py-1 rounded-xl font-semibold transition-all ${
                     filterCategory === cat
-                      ? 'bg-blue-50 text-blue-700 shadow-xs'
-                      : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:text-white hover:bg-gray-100'
+                      ? 'bg-blue-500/15 text-blue-700 dark:text-blue-200 border border-blue-500/30 shadow-xs'
+                      : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/[0.07]'
                   }`}
                 >
                   {cat}
@@ -264,9 +264,9 @@ export const HistoryPage: React.FC = () => {
 
         {/* ── DAILY GROUPED TIMELINE ── */}
         {groups.length === 0 ? (
-          <div className="bg-white dark:bg-[#111D35] rounded-2xl p-12 border border-gray-200 dark:border-white/[0.06] text-center space-y-3">
+          <div className="rg-glass rounded-2xl p-12 text-center space-y-3">
             <Clock className="w-8 h-8 text-gray-400 mx-auto" />
-            <h3 className="text-base font-bold text-gray-800">No activity history found</h3>
+            <h3 className="text-base font-bold text-gray-900 dark:text-white">No activity history found</h3>
             <p className="text-[13px] text-gray-500 dark:text-gray-400">
               {searchQueryLocal ? 'No results matched your search term.' : 'Your research interactions will appear here.'}
             </p>
@@ -279,18 +279,18 @@ export const HistoryPage: React.FC = () => {
                   <span className="text-[12px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 font-mono">
                     {group.label}
                   </span>
-                  <div className="flex-1 h-px bg-gray-200" />
+                  <div className="flex-1 h-px bg-gray-200/70 dark:bg-white/[0.08]" />
                   <span className="text-[11px] font-semibold text-gray-400">
                     {group.items.length} {group.items.length === 1 ? 'event' : 'events'}
                   </span>
                 </div>
 
-                <div className="bg-white dark:bg-[#111D35] rounded-2xl border border-gray-200 dark:border-white/[0.06] shadow-sm divide-y divide-gray-100 overflow-hidden">
+                <div className="rg-glass rounded-2xl divide-y divide-gray-200/50 dark:divide-white/[0.06] overflow-hidden">
                   {group.items.map((item) => (
                     <div
                       key={item.id}
                       onClick={(e) => handleResume(item, e)}
-                      className="p-4 sm:p-5 hover:bg-gray-50 dark:bg-white/[0.04]/80 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-4 group"
+                      className="p-4 sm:p-5 hover:bg-white/50 dark:hover:bg-white/[0.04] transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-4 group"
                     >
                       <div className="flex items-start gap-3.5 min-w-0">
                         <div className="w-10 h-10 rounded-xl bg-gray-50 dark:bg-white/[0.04] border border-gray-100 dark:border-white/[0.04] flex items-center justify-center shrink-0 mt-0.5">
@@ -299,7 +299,7 @@ export const HistoryPage: React.FC = () => {
 
                         <div className="min-w-0 space-y-0.5">
                           <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-mono font-bold text-gray-400 bg-gray-100 px-2 py-0.5 rounded">
+                            <span className="text-[11px] font-mono font-bold text-gray-600 dark:text-slate-300 bg-gray-100 dark:bg-white/[0.08] px-2 py-0.5 rounded">
                               {item.time}
                             </span>
                             <span className="text-[11px] font-bold text-blue-600">

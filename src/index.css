@@ -1314,3 +1314,127 @@
 }
 
 
+
+/* Authenticated Application — Liquid Glass Design System */
+.rg-app-shell {
+  --rg-canvas: #eef4fc;
+  --rg-glass-bg: rgba(255, 255, 255, 0.74);
+  --rg-glass-elevated: rgba(255, 255, 255, 0.88);
+  --rg-glass-subtle: rgba(248, 251, 255, 0.62);
+  --rg-glass-border: rgba(186, 208, 238, 0.58);
+  --rg-glass-highlight: rgba(255, 255, 255, 0.85);
+  --rg-glass-shadow: 0 12px 34px -18px rgba(15, 23, 42, 0.16), 0 1px 0 0 rgba(255, 255, 255, 0.72) inset;
+  --rg-glass-elevated-shadow: 0 20px 44px -22px rgba(30, 64, 175, 0.2), 0 1px 0 0 rgba(255, 255, 255, 0.85) inset;
+  --rg-radius-card: 1.125rem;
+  --rg-motion-fast: 150ms;
+  --rg-motion-panel: 220ms;
+}
+
+.dark .rg-app-shell {
+  --rg-canvas: #060b16;
+  --rg-glass-bg: rgba(14, 23, 42, 0.72);
+  --rg-glass-elevated: rgba(17, 29, 53, 0.86);
+  --rg-glass-subtle: rgba(11, 19, 36, 0.62);
+  --rg-glass-border: rgba(148, 163, 184, 0.16);
+  --rg-glass-highlight: rgba(255, 255, 255, 0.08);
+  --rg-glass-shadow: 0 18px 42px -20px rgba(2, 6, 23, 0.82), 0 1px 0 0 rgba(255, 255, 255, 0.07) inset;
+  --rg-glass-elevated-shadow: 0 22px 48px -20px rgba(2, 6, 23, 0.9), 0 1px 0 0 rgba(255, 255, 255, 0.1) inset;
+}
+
+.rg-app-backdrop {
+  background-color: var(--rg-canvas);
+  background-image:
+    radial-gradient(64% 48% at 12% 0%, rgba(56, 189, 248, 0.16), transparent 62%),
+    radial-gradient(56% 50% at 90% 4%, rgba(99, 102, 241, 0.14), transparent 60%),
+    radial-gradient(45% 40% at 52% 100%, rgba(59, 130, 246, 0.09), transparent 70%);
+}
+
+.dark .rg-app-backdrop {
+  background-color: var(--rg-canvas);
+  background-image:
+    radial-gradient(64% 48% at 14% 0%, rgba(37, 99, 235, 0.17), transparent 62%),
+    radial-gradient(54% 48% at 88% 6%, rgba(124, 58, 237, 0.14), transparent 60%),
+    radial-gradient(44% 38% at 50% 100%, rgba(14, 165, 233, 0.08), transparent 70%);
+}
+
+.rg-glass {
+  background: var(--rg-glass-bg);
+  border: 1px solid var(--rg-glass-border);
+  box-shadow: var(--rg-glass-shadow);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+}
+
+.rg-glass-elevated {
+  background: var(--rg-glass-elevated);
+  border: 1px solid var(--rg-glass-border);
+  box-shadow: var(--rg-glass-elevated-shadow);
+  backdrop-filter: blur(20px) saturate(155%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+}
+
+.rg-glass-subtle {
+  background: var(--rg-glass-subtle);
+  border: 1px solid var(--rg-glass-border);
+  backdrop-filter: blur(10px) saturate(125%);
+  -webkit-backdrop-filter: blur(10px) saturate(125%);
+}
+
+.rg-glass-interactive {
+  transition:
+    transform var(--rg-motion-fast) cubic-bezier(0.16, 1, 0.3, 1),
+    border-color var(--rg-motion-fast) ease,
+    box-shadow var(--rg-motion-panel) ease,
+    background-color var(--rg-motion-fast) ease;
+}
+
+.rg-glass-interactive:hover {
+  transform: translateY(-2px);
+}
+
+/* ReactFlow zoom & control buttons (dark & light glass contrast) */
+.react-flow__controls {
+  border-radius: 0.75rem !important;
+  overflow: hidden;
+  border: 1px solid var(--rg-glass-border, rgba(186, 208, 238, 0.58)) !important;
+  background: var(--rg-glass-elevated, rgba(255, 255, 255, 0.9)) !important;
+  box-shadow: var(--rg-glass-shadow) !important;
+  backdrop-filter: blur(16px);
+}
+
+.react-flow__controls-button {
+  background: transparent !important;
+  color: #1e293b !important;
+  fill: currentColor !important;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2) !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
+}
+
+.react-flow__controls-button:hover {
+  background: rgba(59, 130, 246, 0.12) !important;
+}
+
+.dark .react-flow__controls {
+  background: rgba(17, 29, 53, 0.88) !important;
+  border-color: rgba(148, 163, 184, 0.22) !important;
+}
+
+.dark .react-flow__controls-button {
+  color: #e2e8f0 !important;
+  border-bottom-color: rgba(148, 163, 184, 0.16) !important;
+}
+
+.dark .react-flow__controls-button:hover {
+  background: rgba(56, 189, 248, 0.16) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rg-glass-interactive,
+  .rg-glass-interactive:hover {
+    transition: none !important;
+    transform: none !important;
+  }
+}

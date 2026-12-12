@@ -1,13 +1,16 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Mail, Lock, User, ArrowRight, ArrowLeft,
   Info, KeyRound, CheckCircle2, Eye, EyeOff, Loader2, Sparkles
 } from 'lucide-react';
-import { ThreeNeuralCore } from '../../components/ThreeNeuralCore';
 import { InteractiveSpaceBackground } from '../../components/InteractiveSpaceBackground';
 import { LandingView } from './LandingView';
 import { useAuth } from '../../context/AuthContext';
+
+const ThreeNeuralCore = lazy(() =>
+  import('../../components/ThreeNeuralCore').then((m) => ({ default: m.ThreeNeuralCore }))
+);
 
 type PageState = 'LANDING' | 'AUTH';
 type AuthMode = 'LOGIN' | 'REGISTER';
@@ -153,11 +156,13 @@ export const AuthPage: React.FC<{ onAuthComplete: () => void }> = ({ onAuthCompl
                   <div className="relative w-64 h-64 sm:w-80 sm:h-80 md:w-96 md:h-96 flex items-center justify-center">
                     <div className={`absolute w-64 h-64 rounded-full blur-[80px] pointer-events-none transition-colors duration-700 ${authMode === 'LOGIN' ? 'bg-cyan-500/20' : 'bg-purple-500/20'
                       }`} />
-                    <ThreeNeuralCore
-                      className="w-full h-full"
-                      theme={authMode === 'LOGIN' ? 'cyan' : 'purple'}
-                      interactive={true}
-                    />
+                    <Suspense fallback={<div className="h-full w-full rounded-full border border-cyan-500/20 bg-cyan-500/5" />}>
+                      <ThreeNeuralCore
+                        className="w-full h-full"
+                        theme={authMode === 'LOGIN' ? 'cyan' : 'purple'}
+                        interactive={true}
+                      />
+                    </Suspense>
                   </div>
 
                   {/* High-Tech Telemetry HUD */}

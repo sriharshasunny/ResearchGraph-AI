@@ -49,6 +49,7 @@ def test_public_endpoints_remain_accessible_without_authentication(monkeypatch, 
     health_res = client.get("/api/health")
     assert health_res.status_code == 200
     assert health_res.json()["private_uploads"] is False
+    assert health_res.json()["services"]["private_uploads"]["available"] is False
     assert "chromadb" in health_res.json()["services"]
     assert health_res.json()["services"]["chromadb"]["available"] is True
     assert "neo4j" in health_res.json()["services"]
@@ -1188,7 +1189,7 @@ def test_workspace_authorization_and_rag_graph_compare_endpoints(monkeypatch, si
         workspace_id=ws_uuid, owner_id=uuid.UUID(TEST_USER_ID), name="Vision RAG", description="Active"
     )
     monkeypatch.setattr(main, "list_owned_workspaces", lambda caller: [ws_rec])
-    monkeypatch.setattr(main, "create_owned_workspace", lambda caller, *, name, description="": ws_rec)
+    monkeypatch.setattr(main, "create_owned_workspace", lambda caller, **_kwargs: ws_rec)
     monkeypatch.setattr(
         main,
         "resolve_authorized_paper_uuids",
@@ -1239,7 +1240,389 @@ def test_workspace_authorization_and_rag_graph_compare_endpoints(monkeypatch, si
     assert cmp_res.json()["paper_ids"] == [str(p1_uuid), str(p2_uuid)]
     assert cmp_res.json()["shared_connections"][0]["entity"] == "GraphRAG"
 
+    # Literature review respects workspace scoping, foreign workspace 404, and empty corpora 200 insufficient_context
+    assert client.post("/api/literature-review", json={"workspace_id": str(foreign_ws_uuid), "topic": "RAG"}).status_code == 404
+    monkeypatch.setattr(
+        main,
+        "generate_literature_review",
+        lambda owner_id, pids, **_kwargs: {
+            "answer_type": "insufficient_context" if not pids else "retrieval_only",
+            "topic": _kwargs.get("topic") or "RAG",
+            "sections": [{"title": "Introduction to the research topic", "content": "Scoped", "citation_indices": []}],
+            "themes": [],
+            "gaps": [],
+            "citations": [],
+            "shared_connections": [],
+            "paper_ids": list(pids),
+        },
+    )
+    lit_ok = client.post("/api/literature-review", json={"workspace_id": str(ws_uuid), "topic": "GraphRAG"})
+    assert lit_ok.status_code == 200
+    assert lit_ok.json()["paper_ids"] == [str(p1_uuid), str(p2_uuid)]
+
+    # Empty corpus / unauthorized foreign UUID set without workspace resolves to empty authorized scope -> insufficient_context
+    lit_empty = client.post("/api/literature-review", json={"paper_ids": [str(foreign_paper_uuid)], "topic": "Foreign Scope"})
+    assert lit_empty.status_code == 200
+    assert lit_empty.json()["answer_type"] == "insufficient_context"
+    assert lit_empty.json()["paper_ids"] == []
+
     # Health check returns reconciler telemetry
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: (_ for _ in ()).throw(pipeline.PipelineError("offline")))
     h = client.get("/api/health")
     assert h.status_code == 200 and "reconciler" in h.json()
+
+
+def test_workspace_organizer_api_endpoints_and_authorization(monkeypatch, signed_in_user):
+    import uuid as _uuid
+    from backend import paper_identity
+
+    ws1_id = _uuid.UUID("11111111-1111-4111-8111-111111111111")
+    ws2_id = _uuid.UUID("22222222-2222-4222-8222-222222222222")
+    foreign_ws_id = _uuid.UUID("99999999-9999-4999-8999-999999999999")
+    paper_id = _uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    folder_id = _uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    ms_id = _uuid.UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    session_id = _uuid.UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+    owner_uuid = _uuid.UUID(TEST_USER_ID)
+    now = "2026-12-06T00:00:00Z"
+
+    workspaces = {
+        ws1_id: paper_identity.WorkspaceRecord(
+            workspace_id=ws1_id,
+            owner_id=owner_uuid,
+            name="Workspace 1",
+            description="Primary workspace",
+            color="blue",
+            pinned=False,
+            notes="Initial note",
+            preferences={"folders_initialized": True, "view_mode": "cards"},
+            created_at=now,
+            updated_at=now,
+        ),
+        ws2_id: paper_identity.WorkspaceRecord(
+            workspace_id=ws2_id,
+            owner_id=owner_uuid,
+            name="Workspace 2",
+            description="Secondary",
+            color="purple",
+            pinned=False,
+            notes="Independent ws2 note",
+            preferences={"folders_initialized": True},
+            created_at=now,
+            updated_at=now,
+        ),
+    }
+    folders = {
+        folder_id: paper_identity.WorkspaceFolderRecord(
+            folder_id=folder_id,
+            owner_id=owner_uuid,
+            workspace_id=ws1_id,
+            name="Core Literature",
+            sort_order=0,
+            is_default=True,
+            created_at=now,
+            updated_at=now,
+        )
+    }
+    paper_states: dict[tuple[_uuid.UUID, _uuid.UUID], paper_identity.WorkspacePaperStateRecord] = {
+        (ws1_id, paper_id): paper_identity.WorkspacePaperStateRecord(
+            workspace_id=ws1_id,
+            owner_id=owner_uuid,
+            paper_id=paper_id,
+            folder_id=folder_id,
+            reading_status="to_read",
+            notes="",
+            added_at=now,
+            updated_at=now,
+        )
+    }
+    milestones: dict[_uuid.UUID, paper_identity.WorkspaceMilestoneRecord] = {}
+    chat_sessions: dict[_uuid.UUID, paper_identity.WorkspaceChatSessionRecord] = {}
+    chat_messages: dict[_uuid.UUID, list[paper_identity.WorkspaceChatMessageRecord]] = {}
+
+    def _require_ws(caller, ws_raw: str | _uuid.UUID) -> paper_identity.WorkspaceRecord:
+        assert caller.user_id == TEST_USER_ID
+        ws_uuid = ws_raw if isinstance(ws_raw, _uuid.UUID) else _uuid.UUID(str(ws_raw))
+        ws = workspaces.get(ws_uuid)
+        if ws is None:
+            raise paper_identity.WorkspaceResourceNotFoundError("Workspace not found")
+        return ws
+
+    def _update_ws(caller, ws_raw, **kwargs):
+        ws = _require_ws(caller, ws_raw)
+        updated = paper_identity.WorkspaceRecord(
+            workspace_id=ws.workspace_id,
+            owner_id=ws.owner_id,
+            name=kwargs.get("name") or ws.name,
+            description=kwargs["description"] if kwargs.get("description") is not None else ws.description,
+            color=kwargs.get("color") or ws.color,
+            pinned=kwargs["pinned"] if kwargs.get("pinned") is not None else ws.pinned,
+            notes=kwargs["notes"] if kwargs.get("notes") is not None else ws.notes,
+            preferences=kwargs["preferences"] if kwargs.get("preferences") is not None else ws.preferences,
+            created_at=ws.created_at,
+            updated_at=now,
+        )
+        workspaces[ws.workspace_id] = updated
+        return updated
+
+    def _delete_ws(caller, ws_raw):
+        ws = _require_ws(caller, ws_raw)
+        workspaces.pop(ws.workspace_id)
+
+    def _create_folder(caller, ws_raw, *, name):
+        ws = _require_ws(caller, ws_raw)
+        cleaned = name.strip()
+        if cleaned.lower() in {"all papers", "unfiled"}:
+            raise paper_identity.IdentityValidationError("Reserved folder name")
+        for existing in folders.values():
+            if existing.workspace_id == ws.workspace_id and existing.name.lower() == cleaned.lower():
+                raise paper_identity.WorkspaceConflictError("Duplicate folder")
+        fid = _uuid.uuid4()
+        rec = paper_identity.WorkspaceFolderRecord(
+            folder_id=fid,
+            owner_id=owner_uuid,
+            workspace_id=ws.workspace_id,
+            name=cleaned,
+            sort_order=len(folders),
+            is_default=False,
+            created_at=now,
+            updated_at=now,
+        )
+        folders[fid] = rec
+        return rec
+
+    def _rename_folder(caller, ws_raw, fid_raw, *, name):
+        ws = _require_ws(caller, ws_raw)
+        fid = fid_raw if isinstance(fid_raw, _uuid.UUID) else _uuid.UUID(str(fid_raw))
+        rec = folders.get(fid)
+        if rec is None or rec.workspace_id != ws.workspace_id:
+            raise paper_identity.WorkspaceResourceNotFoundError("Folder not found")
+        updated = paper_identity.WorkspaceFolderRecord(
+            folder_id=fid,
+            owner_id=owner_uuid,
+            workspace_id=ws.workspace_id,
+            name=name.strip(),
+            sort_order=rec.sort_order,
+            is_default=rec.is_default,
+            created_at=rec.created_at,
+            updated_at=now,
+        )
+        folders[fid] = updated
+        return updated
+
+    def _delete_folder(caller, ws_raw, fid_raw):
+        ws = _require_ws(caller, ws_raw)
+        fid = fid_raw if isinstance(fid_raw, _uuid.UUID) else _uuid.UUID(str(fid_raw))
+        rec = folders.get(fid)
+        if rec is None or rec.workspace_id != ws.workspace_id:
+            raise paper_identity.WorkspaceResourceNotFoundError("Folder not found")
+        folders.pop(fid)
+        for key, ps in list(paper_states.items()):
+            if ps.workspace_id == ws.workspace_id and ps.folder_id == fid:
+                paper_states[key] = paper_identity.WorkspacePaperStateRecord(
+                    workspace_id=ps.workspace_id,
+                    owner_id=ps.owner_id,
+                    paper_id=ps.paper_id,
+                    folder_id=None,
+                    reading_status=ps.reading_status,
+                    notes=ps.notes,
+                    added_at=ps.added_at,
+                    updated_at=now,
+                )
+
+    def _update_paper_state(caller, ws_raw, pid_raw, *, folder_id=None, clear_folder=False, reading_status=None, notes=None):
+        ws = _require_ws(caller, ws_raw)
+        pid = pid_raw if isinstance(pid_raw, _uuid.UUID) else _uuid.UUID(str(pid_raw))
+        ps = paper_states.get((ws.workspace_id, pid))
+        if ps is None:
+            raise paper_identity.WorkspaceResourceNotFoundError("Paper not in workspace")
+        next_fid = ps.folder_id
+        if clear_folder:
+            next_fid = None
+        elif folder_id is not None:
+            f_uuid = folder_id if isinstance(folder_id, _uuid.UUID) else _uuid.UUID(str(folder_id))
+            f = folders.get(f_uuid)
+            if f is None or f.workspace_id != ws.workspace_id:
+                raise paper_identity.WorkspaceResourceNotFoundError("Folder mismatch")
+            next_fid = f_uuid
+        updated = paper_identity.WorkspacePaperStateRecord(
+            workspace_id=ws.workspace_id,
+            owner_id=owner_uuid,
+            paper_id=pid,
+            folder_id=next_fid,
+            reading_status=reading_status or ps.reading_status,
+            notes=notes if notes is not None else ps.notes,
+            added_at=ps.added_at,
+            updated_at=now,
+        )
+        paper_states[(ws.workspace_id, pid)] = updated
+        return updated
+
+    def _create_milestone(caller, ws_raw, *, title, description="", target_date=None):
+        ws = _require_ws(caller, ws_raw)
+        rec = paper_identity.WorkspaceMilestoneRecord(
+            milestone_id=ms_id,
+            owner_id=owner_uuid,
+            workspace_id=ws.workspace_id,
+            title=title,
+            description=description,
+            target_date=target_date,
+            completed=False,
+            completed_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        milestones[ms_id] = rec
+        return rec
+
+    def _update_milestone(caller, ws_raw, mid_raw, **kwargs):
+        ws = _require_ws(caller, ws_raw)
+        mid = mid_raw if isinstance(mid_raw, _uuid.UUID) else _uuid.UUID(str(mid_raw))
+        rec = milestones.get(mid)
+        if rec is None or rec.workspace_id != ws.workspace_id:
+            raise paper_identity.WorkspaceResourceNotFoundError("Milestone not found")
+        completed = kwargs["completed"] if kwargs.get("completed") is not None else rec.completed
+        updated = paper_identity.WorkspaceMilestoneRecord(
+            milestone_id=mid,
+            owner_id=owner_uuid,
+            workspace_id=ws.workspace_id,
+            title=kwargs.get("title") or rec.title,
+            description=kwargs["description"] if kwargs.get("description") is not None else rec.description,
+            target_date=rec.target_date,
+            completed=completed,
+            completed_at=now if completed else None,
+            created_at=rec.created_at,
+            updated_at=now,
+        )
+        milestones[mid] = updated
+        return updated
+
+    def _delete_milestone(caller, ws_raw, mid_raw):
+        ws = _require_ws(caller, ws_raw)
+        mid = mid_raw if isinstance(mid_raw, _uuid.UUID) else _uuid.UUID(str(mid_raw))
+        if mid not in milestones or milestones[mid].workspace_id != ws.workspace_id:
+            raise paper_identity.WorkspaceResourceNotFoundError("Milestone not found")
+        milestones.pop(mid)
+
+    def _create_session(caller, ws_raw, *, title="New Research Session", scope_mode="workspace", scoped_paper_ids=None):
+        ws = _require_ws(caller, ws_raw)
+        rec = paper_identity.WorkspaceChatSessionRecord(
+            session_id=session_id,
+            owner_id=owner_uuid,
+            workspace_id=ws.workspace_id,
+            title=title,
+            scope_mode=scope_mode,
+            scoped_paper_ids=tuple(scoped_paper_ids or ()),
+            created_at=now,
+            updated_at=now,
+        )
+        chat_sessions[session_id] = rec
+        chat_messages[session_id] = []
+        return rec
+
+    def _append_msg(caller, ws_raw, sid_raw, *, role, content, answer_type=None, citations=None, related_concepts=None, scoped_paper_ids=None):
+        ws = _require_ws(caller, ws_raw)
+        sid = sid_raw if isinstance(sid_raw, _uuid.UUID) else _uuid.UUID(str(sid_raw))
+        if sid not in chat_sessions or chat_sessions[sid].workspace_id != ws.workspace_id:
+            raise paper_identity.WorkspaceResourceNotFoundError("Session not found")
+        msg = paper_identity.WorkspaceChatMessageRecord(
+            message_id=_uuid.uuid4(),
+            owner_id=owner_uuid,
+            session_id=sid,
+            workspace_id=ws.workspace_id,
+            role=role,
+            content=content,
+            answer_type=answer_type,
+            citations=list(citations or []),
+            related_concepts=list(related_concepts or []),
+            scoped_paper_ids=tuple(scoped_paper_ids or ()),
+            created_at=now,
+        )
+        chat_messages[sid].append(msg)
+        return msg
+
+    def _bundle(caller, ws_raw):
+        ws = _require_ws(caller, ws_raw)
+        return {
+            "workspace": ws,
+            "folders": [f for f in folders.values() if f.workspace_id == ws.workspace_id],
+            "paper_states": [ps for ps in paper_states.values() if ps.workspace_id == ws.workspace_id],
+            "milestones": [m for m in milestones.values() if m.workspace_id == ws.workspace_id],
+            "chat_sessions": [s for s in chat_sessions.values() if s.workspace_id == ws.workspace_id],
+        }
+
+    monkeypatch.setattr(main, "get_owned_paper", lambda caller, pid: paper_identity.StoredPaperRecord(paper_id=paper_id, owner_id=owner_uuid, title="Owned Paper") if str(pid) == str(paper_id) else None)
+    monkeypatch.setattr(main, "update_owned_workspace", _update_ws)
+    monkeypatch.setattr(main, "delete_owned_workspace", _delete_ws)
+    monkeypatch.setattr(main, "list_workspace_folders", lambda caller, ws_raw: [f for f in folders.values() if f.workspace_id == _require_ws(caller, ws_raw).workspace_id])
+    monkeypatch.setattr(main, "create_workspace_folder", _create_folder)
+    monkeypatch.setattr(main, "rename_workspace_folder", _rename_folder)
+    monkeypatch.setattr(main, "delete_workspace_folder", _delete_folder)
+    monkeypatch.setattr(main, "update_workspace_paper_state", _update_paper_state)
+    monkeypatch.setattr(main, "list_workspace_milestones", lambda caller, ws_raw: [m for m in milestones.values() if m.workspace_id == _require_ws(caller, ws_raw).workspace_id])
+    monkeypatch.setattr(main, "create_workspace_milestone", _create_milestone)
+    monkeypatch.setattr(main, "update_workspace_milestone", _update_milestone)
+    monkeypatch.setattr(main, "delete_workspace_milestone", _delete_milestone)
+    monkeypatch.setattr(main, "list_workspace_chat_sessions", lambda caller, ws_raw: [s for s in chat_sessions.values() if s.workspace_id == _require_ws(caller, ws_raw).workspace_id])
+    monkeypatch.setattr(main, "create_workspace_chat_session", _create_session)
+    monkeypatch.setattr(main, "update_workspace_chat_session", lambda caller, ws_raw, sid_raw, **kw: chat_sessions[_uuid.UUID(str(sid_raw))])
+    monkeypatch.setattr(main, "delete_workspace_chat_session", lambda caller, ws_raw, sid_raw: chat_sessions.pop(_uuid.UUID(str(sid_raw))))
+    monkeypatch.setattr(main, "list_workspace_chat_messages", lambda caller, ws_raw, sid_raw: chat_messages.get(_uuid.UUID(str(sid_raw)), []))
+    monkeypatch.setattr(main, "append_workspace_chat_message", _append_msg)
+    monkeypatch.setattr(main, "get_workspace_organizer_bundle", _bundle)
+
+    # Foreign workspace checks return 404
+    assert client.get(f"/api/workspaces/{foreign_ws_id}/organizer").status_code == 404
+    assert client.patch(f"/api/workspaces/{foreign_ws_id}", json={"notes": "Hijack"}).status_code == 404
+
+    # Workspace PATCH & organizer bundle
+    ws_patch = client.patch(f"/api/workspaces/{ws1_id}", json={"notes": "Saved cloud notes", "pinned": True, "color": "emerald"})
+    assert ws_patch.status_code == 200
+    assert ws_patch.json()["notes"] == "Saved cloud notes"
+    assert ws_patch.json()["pinned"] is True
+
+    # Folder validation & CRUD
+    assert client.post(f"/api/workspaces/{ws1_id}/folders", json={"name": "Unfiled"}).status_code == 422
+    assert client.post(f"/api/workspaces/{ws1_id}/folders", json={"name": "Core Literature"}).status_code == 409
+    f_create = client.post(f"/api/workspaces/{ws1_id}/folders", json={"name": "Benchmarks"})
+    assert f_create.status_code == 201
+    new_fid = f_create.json()["id"]
+    assert client.patch(f"/api/workspaces/{ws1_id}/folders/{new_fid}", json={"name": "Eval Benchmarks"}).status_code == 200
+
+    # Paper reading status & safe folder delete (moves paper to Unfiled = folder_id None)
+    ps_patch = client.patch(
+        f"/api/workspaces/{ws1_id}/papers/{paper_id}",
+        json={"reading_status": "completed", "notes": "Paper notes saved"},
+    )
+    assert ps_patch.status_code == 200
+    assert ps_patch.json()["reading_status"] == "completed"
+    assert client.delete(f"/api/workspaces/{ws1_id}/folders/{folder_id}").status_code == 200
+
+    # Milestone CRUD
+    m_res = client.post(f"/api/workspaces/{ws1_id}/milestones", json={"title": "Submit draft", "target_date": "2026-12-30"})
+    assert m_res.status_code == 201
+    assert client.patch(f"/api/workspaces/{ws1_id}/milestones/{ms_id}", json={"completed": True}).json()["completed"] is True
+
+    # Chat session & messages
+    s_res = client.post(f"/api/workspaces/{ws1_id}/chat/sessions", json={"title": "Graph Synthesis", "scoped_paper_ids": [str(paper_id)]})
+    assert s_res.status_code == 201
+    msg_res = client.post(
+        f"/api/workspaces/{ws1_id}/chat/sessions/{session_id}/messages",
+        json={"role": "assistant", "content": "Evidence response", "citations": [{"paper_id": str(paper_id)}], "related_concepts": ["RAG"]},
+    )
+    assert msg_res.status_code == 201
+    assert len(client.get(f"/api/workspaces/{ws1_id}/chat/sessions/{session_id}/messages").json()["messages"]) == 1
+
+    # Organizer bundle reflects persisted paper unfiled state, notes, milestone, and chat session
+    bundle = client.get(f"/api/workspaces/{ws1_id}/organizer")
+    assert bundle.status_code == 200
+    bjson = bundle.json()
+    assert bjson["workspace"]["notes"] == "Saved cloud notes"
+    assert bjson["paper_states"][0]["folder_id"] is None
+    assert bjson["paper_states"][0]["reading_status"] == "completed"
+    assert len(bjson["milestones"]) == 1
+    assert len(bjson["chat_sessions"]) == 1
+
+    assert client.delete(f"/api/workspaces/{ws1_id}/milestones/{ms_id}").status_code == 200
+    assert client.delete(f"/api/workspaces/{ws1_id}/chat/sessions/{session_id}").status_code == 200
+    assert client.delete(f"/api/workspaces/{ws2_id}").status_code == 200

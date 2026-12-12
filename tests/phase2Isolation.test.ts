@@ -15,10 +15,16 @@ import {
 } from '../src/lib/userStorage.ts';
 import {
   DEFAULT_SCRATCHPAD,
+  applyCloudOrganizerBundle,
+  buildAuthorizedPdfPath,
+  buildPrivateUploadFormData,
   createEmptyLiteratureDraft,
   createEmptyWorkspaceState,
   loadLiteratureDraftForUser,
   loadWorkspaceStateForUser,
+  migrateLegacyWorkspaceDataOnce,
+  resolveCloudReadFailure,
+  resolveUploadLifecyclePhase,
   saveLiteratureDraftForUser,
   saveWorkspacePaperNotes,
   saveWorkspaceReadingStatus,
@@ -342,4 +348,226 @@ test('corrupt JSON and unavailable storage fail safely without throwing', () => 
   assert.deepEqual(readUserStorageJson(USER_A, 'saved_papers', [], undefined, throwingStorage), []);
   assert.equal(writeUserStorageJson(USER_A, 'saved_papers', [], throwingStorage), false);
   assert.deepEqual(clearUserWorkspaceStorage(USER_A, throwingStorage), []);
+});
+
+test('workspace organizer switching ignores stale/aborted responses and clears removed folder assignments', () => {
+  const ws1 = '11111111-1111-4111-8111-111111111111';
+  const ws2 = '22222222-2222-4222-8222-222222222222';
+  const paper1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const deletedFolder = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  const baseState = {
+    ...createEmptyWorkspaceState(USER_A),
+    activeWorkspaceId: ws2,
+    workspaces: [
+      {
+        id: ws1,
+        name: 'Workspace One',
+        description: 'First',
+        color: 'blue' as const,
+        pinned: false,
+        folders: ['Core Literature', 'Old Folder'],
+        folderItems: [
+          { id: 'f1', workspaceId: ws1, name: 'Core Literature', isDefault: true, sortOrder: 0 },
+          { id: deletedFolder, workspaceId: ws1, name: 'Old Folder', isDefault: false, sortOrder: 1 },
+        ],
+        paperFolders: { [paper1]: deletedFolder },
+        paperReadingStatuses: { [paper1]: 'to_read' as const },
+        paperNotesMap: {},
+        paperIds: [paper1],
+        tasks: [],
+        notes: 'WS1 note',
+        preferences: {},
+        createdAt: '2026-12-05T00:00:00Z',
+        isBackendSynced: true,
+      },
+      {
+        id: ws2,
+        name: 'Workspace Two',
+        description: 'Second',
+        color: 'purple' as const,
+        pinned: true,
+        folders: ['Core Literature'],
+        folderItems: [{ id: 'f2', workspaceId: ws2, name: 'Core Literature', isDefault: true, sortOrder: 0 }],
+        paperFolders: {},
+        paperReadingStatuses: {},
+        paperNotesMap: {},
+        paperIds: [],
+        tasks: [],
+        notes: 'WS2 note',
+        preferences: {},
+        createdAt: '2026-12-05T00:00:00Z',
+        isBackendSynced: true,
+      },
+    ],
+  };
+
+  // Stale response arriving for ws1 while user switched to ws2 must be ignored
+  const afterStaleWs1 = applyCloudOrganizerBundle(baseState, {
+    workspaceId: ws1,
+    activeWorkspaceId: ws2,
+    aborted: false,
+    cloudWorkspace: baseState.workspaces[0],
+    folders: [],
+    paperIds: [],
+    paperFolders: {},
+    paperReadingStatuses: { [paper1]: 'completed' },
+    paperNotesMap: { [paper1]: 'Stale leak' },
+    tasks: [],
+  });
+  assert.equal(afterStaleWs1, baseState);
+
+  // Active response for ws1 updates authoritative folder assignments (deleted folder is cleared -> Unfiled)
+  const afterFreshWs1 = applyCloudOrganizerBundle(
+    { ...baseState, activeWorkspaceId: ws1 },
+    {
+      workspaceId: ws1,
+      activeWorkspaceId: ws1,
+      cloudWorkspace: { ...baseState.workspaces[0], notes: 'Updated WS1 note' },
+      folders: [{ id: 'f1', workspaceId: ws1, name: 'Core Literature', isDefault: true, sortOrder: 0 }],
+      paperIds: [paper1],
+      paperFolders: {},
+      paperReadingStatuses: { [paper1]: 'reading' },
+      paperNotesMap: { [paper1]: 'Authoritative note' },
+      tasks: [{ id: 'ms-1', title: 'Read survey', completed: false }],
+    },
+  );
+  const updatedWs1 = afterFreshWs1.workspaces.find((w) => w.id === ws1)!;
+  assert.equal(updatedWs1.notes, 'Updated WS1 note');
+  assert.deepEqual(updatedWs1.paperFolders, {});
+  assert.equal(updatedWs1.paperReadingStatuses?.[paper1], 'reading');
+  assert.equal(updatedWs1.tasks.length, 1);
+  // WS2 remains completely isolated
+  assert.equal(afterFreshWs1.workspaces.find((w) => w.id === ws2)!.notes, 'WS2 note');
+});
+
+test('failed cloud read preserves existing workspace organizer state and returns explicit error', () => {
+  const existing = {
+    ...createEmptyWorkspaceState(USER_A),
+    workspaces: [
+      {
+        id: 'ws-existing',
+        name: 'Important Workspace',
+        description: 'Keep intact on failure',
+        color: 'emerald' as const,
+        pinned: true,
+        folders: ['Core Literature'],
+        paperFolders: { 'p-1': 'Core Literature' },
+        paperIds: ['p-1'],
+        tasks: [{ id: 't-1', title: 'Milestone 1', completed: false }],
+        notes: 'Crucial local cache',
+        createdAt: '2026-12-05T00:00:00Z',
+      },
+    ],
+  };
+
+  const result = resolveCloudReadFailure(
+    existing,
+    new Error('503 Cloud database unreachable'),
+    'Fallback message',
+  );
+  assert.equal(result.state, existing);
+  assert.equal(result.state.workspaces.length, 1);
+  assert.equal(result.state.workspaces[0].notes, 'Crucial local cache');
+  assert.equal(result.errorMessage, '503 Cloud database unreachable');
+});
+
+test('legacy scratchpad migration is idempotent, user-scoped, and never copies into multiple workspaces', async () => {
+  const storage = createMemoryStorage({
+    [`researchgraph:${USER_A}:scratchpad`]: 'User A private synthesis note',
+    [`researchgraph:${USER_B}:scratchpad`]: 'User B separate note',
+    researchgraph_scratchpad: 'Unscoped global note must be ignored',
+  });
+
+  const savedCalls: Array<{ wsId: string; notes: string }> = [];
+  const res1 = await migrateLegacyWorkspaceDataOnce({
+    userId: USER_A,
+    cloudWorkspaces: [
+      { id: 'ws-a1', notes: '' },
+      { id: 'ws-a2', notes: '' },
+    ],
+    saveWorkspaceNotes: async (wsId, notes) => {
+      savedCalls.push({ wsId, notes });
+    },
+    storage,
+  });
+
+  assert.equal(res1.migrated, true);
+  assert.equal(res1.migratedWorkspaceId, 'ws-a1');
+  // Copied ONLY into primary workspace, never duplicated into ws-a2
+  assert.deepEqual(savedCalls, [{ wsId: 'ws-a1', notes: 'User A private synthesis note' }]);
+
+  // Repeat call on next login/refresh is idempotent
+  const res2 = await migrateLegacyWorkspaceDataOnce({
+    userId: USER_A,
+    cloudWorkspaces: [
+      { id: 'ws-a1', notes: 'User A private synthesis note' },
+      { id: 'ws-a2', notes: '' },
+    ],
+    saveWorkspaceNotes: async (wsId, notes) => {
+      savedCalls.push({ wsId, notes });
+    },
+    storage,
+  });
+  assert.equal(res2.migrated, false);
+  assert.equal(res2.reason, 'already_migrated');
+  assert.equal(savedCalls.length, 1);
+
+  // User B gets only User B's scratchpad, never User A's, and won't overwrite existing cloud notes
+  const bCalls: Array<{ wsId: string; notes: string }> = [];
+  const resB = await migrateLegacyWorkspaceDataOnce({
+    userId: USER_B,
+    cloudWorkspaces: [{ id: 'ws-b1', notes: 'Existing cloud B note' }],
+    saveWorkspaceNotes: async (wsId, notes) => {
+      bCalls.push({ wsId, notes });
+    },
+    storage,
+  });
+  assert.equal(resB.migrated, false);
+  assert.equal(resB.reason, 'cloud_notes_present');
+  assert.equal(bCalls.length, 0);
+});
+
+test('private PDF upload FormData builder, status lifecycle, and authenticated preview paths', () => {
+  const blob = new Blob([new Uint8Array([37, 80, 68, 70, 45])], { type: 'application/pdf' });
+  const form = buildPrivateUploadFormData({
+    file: blob,
+    fileName: 'private_paper.pdf',
+    title: 'Private Study',
+    authors: 'Ada Lovelace',
+    publicationYear: '2026',
+    externalId: '10.1000/test-doi',
+    folderId: '33333333-3333-4333-8333-333333333333',
+  });
+
+  // Never includes client-supplied owner_id or storage_path
+  assert.equal(form.has('file'), true);
+  assert.equal(form.get('title'), 'Private Study');
+  assert.equal(form.get('authors'), 'Ada Lovelace');
+  assert.equal(form.get('publication_year'), '2026');
+  assert.equal(form.get('external_id'), '10.1000/test-doi');
+  assert.equal(form.get('folder_id'), '33333333-3333-4333-8333-333333333333');
+  assert.equal(form.has('owner_id'), false);
+  assert.equal(form.has('storage_path'), false);
+
+  // Never claims 'indexed' until backend confirms ready/indexed
+  assert.equal(resolveUploadLifecyclePhase(undefined, 'uploaded'), 'uploaded');
+  assert.equal(resolveUploadLifecyclePhase('downloading', undefined), 'processing');
+  assert.equal(resolveUploadLifecyclePhase('extracting', undefined), 'processing');
+  assert.equal(resolveUploadLifecyclePhase('indexing', undefined), 'processing');
+  assert.equal(resolveUploadLifecyclePhase('ready', undefined), 'indexed');
+  assert.equal(resolveUploadLifecyclePhase('failed', undefined), 'failed');
+
+  // PDF preview & download routes use authenticated backend endpoints without storage paths
+  assert.equal(
+    buildAuthorizedPdfPath('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      disposition: 'inline',
+    }),
+    '/api/workspaces/11111111-1111-4111-8111-111111111111/papers/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/pdf?disposition=inline',
+  );
+  assert.equal(
+    buildAuthorizedPdfPath('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', { disposition: 'attachment' }),
+    '/api/papers/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/pdf?disposition=attachment',
+  );
 });

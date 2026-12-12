@@ -1,0 +1,860 @@
+"""Private PDF validation, caller-scoped Supabase Storage operations, and asset metadata persistence."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+from urllib.parse import quote, unquote
+import uuid
+
+from fastapi import UploadFile
+import requests
+
+try:
+    from .auth import AuthenticatedCaller
+    from .identifiers import (
+        InvalidIdentifierError,
+        is_valid_uuid,
+        normalize_uuid,
+    )
+    from .paper_identity import (
+        IdentityAuthenticationError,
+        IdentityServiceUnavailable,
+        IdentityValidationError,
+        PaperIdentityError,
+        StoredPaperRecord,
+        WorkspaceResourceNotFoundError,
+        _PAPERS_SELECT_COLUMNS,
+        _parse_stored_paper_row,
+        _postgrest_request,
+        _supabase_rpc_config,
+        _validate_caller,
+    )
+except ImportError:  # Supports backend-root execution: uvicorn main:app
+    from auth import AuthenticatedCaller
+    from identifiers import (
+        InvalidIdentifierError,
+        is_valid_uuid,
+        normalize_uuid,
+    )
+    from paper_identity import (
+        IdentityAuthenticationError,
+        IdentityServiceUnavailable,
+        IdentityValidationError,
+        PaperIdentityError,
+        StoredPaperRecord,
+        WorkspaceResourceNotFoundError,
+        _PAPERS_SELECT_COLUMNS,
+        _parse_stored_paper_row,
+        _postgrest_request,
+        _supabase_rpc_config,
+        _validate_caller,
+    )
+
+PRIVATE_STORAGE_BUCKET = (
+    os.getenv("SUPABASE_PRIVATE_BUCKET", "research-papers").strip() or "research-papers"
+)
+MAX_PRIVATE_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(40 * 1024 * 1024)))
+MAX_PRIVATE_PDF_PAGES = max(1, int(os.getenv("MAX_PDF_PAGES", "250")))
+_STREAM_CHUNK_BYTES = 64 * 1024
+_ALLOWED_PDF_MIME_TYPES = {"application/pdf", "application/x-pdf"}
+_ALLOWED_PROCESSING_STATUSES = {"uploaded", "processing", "indexed", "failed"}
+_OBJECT_FILENAME_RE = re.compile(r"^[0-9a-fA-F-]{16,120}\.pdf$")
+
+_PAPER_ASSETS_SELECT_COLUMNS = (
+    "id,owner_id,paper_id,asset_kind,storage_bucket,storage_path,"
+    "file_name,content_type,byte_size,checksum_sha256,version_number,"
+    "processing_status,published_generation_id,error_message,created_at,updated_at"
+)
+
+
+class PrivateAssetValidationError(IdentityValidationError):
+    """Raised when an uploaded PDF, MIME type, size, or path fails validation."""
+
+    def __init__(self, message: str, *, status_code: int = 422) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class PrivateAssetStorageError(PaperIdentityError):
+    """Raised when caller-authenticated Supabase Storage operations fail."""
+
+    def __init__(self, message: str, *, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class PrivateAssetNotFoundError(WorkspaceResourceNotFoundError):
+    """Raised when an owned paper asset record or Storage object cannot be accessed."""
+
+
+@dataclass(frozen=True, slots=True)
+class PaperAssetRecord:
+    asset_id: uuid.UUID
+    owner_id: uuid.UUID
+    paper_id: uuid.UUID
+    asset_kind: str
+    storage_bucket: str
+    storage_path: str
+    file_name: str
+    content_type: str
+    byte_size: int
+    checksum_sha256: str
+    version_number: int
+    processing_status: str
+    published_generation_id: str | None = None
+    error_message: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(slots=True)
+class StagedPdfUpload:
+    temp_path: Path
+    file_name: str
+    content_type: str
+    byte_size: int
+    checksum_sha256: str
+    page_count: int
+    title_hint: str | None = None
+    authors_hint: tuple[str, ...] = ()
+    preview_text: str = ""
+
+    def cleanup(self) -> None:
+        if self.temp_path and self.temp_path.exists():
+            self.temp_path.unlink(missing_ok=True)
+
+
+def sanitize_pdf_filename(raw_name: str | None) -> str:
+    """Return a safe display basename ending in .pdf without path components."""
+    candidate = (raw_name or "").replace("\\", "/").split("/")[-1].strip()
+    cleaned = "".join(ch for ch in candidate if ord(ch) >= 32 and ord(ch) != 127).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)[:240]
+    if not cleaned:
+        raise PrivateAssetValidationError("A PDF filename is required.", status_code=400)
+    if not cleaned.lower().endswith(".pdf"):
+        raise PrivateAssetValidationError(
+            "Only PDF files (.pdf extension) are allowed.",
+            status_code=400,
+        )
+    return cleaned
+
+
+def validate_declared_pdf_mime(raw_content_type: str | None) -> str:
+    """Validate uploaded multipart MIME type strictly against allowed PDF types."""
+    mime = (raw_content_type or "").split(";")[0].strip().lower()
+    if mime not in _ALLOWED_PDF_MIME_TYPES:
+        raise PrivateAssetValidationError(
+            "Invalid MIME type. Only application/pdf documents are accepted.",
+            status_code=415,
+        )
+    return "application/pdf"
+
+
+def build_private_storage_path(
+    owner_id: uuid.UUID | str,
+    paper_id: uuid.UUID | str,
+    *,
+    object_uuid: str | None = None,
+) -> str:
+    """Generate a deterministic-structure, unpredictable server-side owner/paper object key."""
+    try:
+        owner_uuid = normalize_uuid(str(owner_id))
+        paper_uuid = normalize_uuid(str(paper_id))
+        obj_uuid = normalize_uuid(object_uuid) if object_uuid else str(uuid.uuid4())
+    except InvalidIdentifierError as exc:
+        raise PrivateAssetValidationError("Invalid owner or paper UUID for storage path.") from exc
+    return f"{owner_uuid}/{paper_uuid}/{obj_uuid}.pdf"
+
+
+def validate_private_storage_path(
+    owner_id: uuid.UUID | str,
+    paper_id: uuid.UUID | str | None,
+    storage_path: str,
+) -> str:
+    """Validate owner-scoped <owner_uuid>/<paper_uuid>/<object>.pdf storage paths against traversal."""
+    if not isinstance(storage_path, str):
+        raise PrivateAssetValidationError("Invalid storage object path.", status_code=400)
+    raw = storage_path.strip()
+    decoded = unquote(raw)
+    if (
+        not raw
+        or ".." in raw
+        or ".." in decoded
+        or "\\" in raw
+        or "\\" in decoded
+        or raw.startswith("/")
+        or raw.endswith("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+    ):
+        raise PrivateAssetValidationError("Invalid storage object path.", status_code=400)
+
+    parts = raw.split("/")
+    if len(parts) != 3:
+        raise PrivateAssetValidationError("Storage object path must be owner-scoped.", status_code=400)
+
+    try:
+        expected_owner = normalize_uuid(str(owner_id))
+        seg_owner = normalize_uuid(parts[0])
+        seg_paper = normalize_uuid(parts[1])
+        expected_paper = normalize_uuid(str(paper_id)) if paper_id is not None else None
+    except InvalidIdentifierError as exc:
+        raise PrivateAssetValidationError("Invalid UUID segment in storage path.", status_code=400) from exc
+
+    if seg_owner != expected_owner:
+        raise PrivateAssetValidationError("Cross-owner storage path access is forbidden.", status_code=403)
+    if expected_paper is not None and seg_paper != expected_paper:
+        raise PrivateAssetValidationError("Cross-paper storage path access is forbidden.", status_code=403)
+    if not _OBJECT_FILENAME_RE.fullmatch(parts[2]):
+        raise PrivateAssetValidationError("Invalid storage object filename.", status_code=400)
+    return f"{seg_owner}/{seg_paper}/{parts[2].lower()}"
+
+
+def _inspect_pdf_file(temp_path: Path) -> tuple[int, str | None, tuple[str, ...], str]:
+    """Validate PDF signature, pypdf structure, non-encrypted state, and extract sample metadata."""
+    try:
+        with temp_path.open("rb") as fh:
+            header = fh.read(5)
+        if header != b"%PDF-":
+            raise PrivateAssetValidationError(
+                "Uploaded file does not have a valid %PDF- signature.",
+                status_code=400,
+            )
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(temp_path), strict=True)
+        if getattr(reader, "is_encrypted", False):
+            raise PrivateAssetValidationError(
+                "Encrypted or password-protected PDFs are not supported.",
+                status_code=422,
+            )
+        page_count = len(reader.pages)
+        if page_count < 1:
+            raise PrivateAssetValidationError(
+                "PDF contains zero readable pages.",
+                status_code=422,
+            )
+        if page_count > MAX_PRIVATE_PDF_PAGES:
+            raise PrivateAssetValidationError(
+                f"PDF exceeds the configured maximum of {MAX_PRIVATE_PDF_PAGES} pages.",
+                status_code=413,
+            )
+
+        sample_chunks: list[str] = []
+        for page in reader.pages[:5]:
+            extracted = (page.extract_text() or "").strip()
+            if extracted:
+                sample_chunks.append(extracted)
+
+        preview_text = re.sub(r"\s+", " ", " ".join(sample_chunks)).strip()[:1200]
+
+        meta = getattr(reader, "metadata", None) or {}
+        raw_title = meta.get("/Title") if hasattr(meta, "get") else None
+        raw_author = meta.get("/Author") if hasattr(meta, "get") else None
+        title_hint = (
+            str(raw_title).strip()[:200]
+            if isinstance(raw_title, str) and raw_title.strip()
+            else None
+        )
+        authors_hint: tuple[str, ...] = ()
+        if isinstance(raw_author, str) and raw_author.strip():
+            authors_hint = tuple(
+                part.strip()[:120]
+                for part in re.split(r"[,;]", raw_author)
+                if part.strip()
+            )[:12]
+        return page_count, title_hint, authors_hint, preview_text
+    except PrivateAssetValidationError:
+        raise
+    except Exception as exc:
+        raise PrivateAssetValidationError(
+            "Malformed or unreadable PDF document; text extraction could not verify this file.",
+            status_code=422,
+        ) from exc
+
+
+async def stage_and_validate_pdf_upload(upload_file: UploadFile) -> StagedPdfUpload:
+    """Stream multipart UploadFile into a bounded temporary file and validate PDF contents."""
+    safe_name = sanitize_pdf_filename(getattr(upload_file, "filename", None))
+    mime = validate_declared_pdf_mime(getattr(upload_file, "content_type", None))
+
+    temp_path: Path | None = None
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        fd, raw_path = tempfile.mkstemp(prefix="rg-private-upload-", suffix=".pdf")
+        os.close(fd)
+        temp_path = Path(raw_path)
+
+        with temp_path.open("wb") as output:
+            while True:
+                chunk = await upload_file.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_PRIVATE_PDF_BYTES:
+                    raise PrivateAssetValidationError(
+                        f"Uploaded PDF exceeds the {MAX_PRIVATE_PDF_BYTES // (1024 * 1024)} MB maximum size limit.",
+                        status_code=413,
+                    )
+                hasher.update(chunk)
+                output.write(chunk)
+
+        if total_bytes == 0:
+            raise PrivateAssetValidationError("Uploaded PDF file is empty.", status_code=400)
+
+        page_count, title_hint, authors_hint, preview_text = _inspect_pdf_file(temp_path)
+        return StagedPdfUpload(
+            temp_path=temp_path,
+            file_name=safe_name,
+            content_type=mime,
+            byte_size=total_bytes,
+            checksum_sha256=hasher.hexdigest(),
+            page_count=page_count,
+            title_hint=title_hint,
+            authors_hint=authors_hint,
+            preview_text=preview_text,
+        )
+    except Exception:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _storage_object_url(project_url: str, bucket: str, object_path: str, *, mode: str = "object") -> str:
+    encoded_path = quote(object_path.lstrip("/"), safe="/")
+    encoded_bucket = quote(bucket, safe="")
+    if mode == "sign":
+        return f"{project_url}/storage/v1/object/sign/{encoded_bucket}/{encoded_path}"
+    if mode == "authenticated":
+        return f"{project_url}/storage/v1/object/authenticated/{encoded_bucket}/{encoded_path}"
+    return f"{project_url}/storage/v1/object/{encoded_bucket}/{encoded_path}"
+
+
+def upload_private_pdf_object(
+    caller: AuthenticatedCaller,
+    *,
+    bucket: str,
+    object_path: str,
+    file_path: Path,
+    content_type: str = "application/pdf",
+) -> None:
+    """Upload a validated temporary PDF file to private Supabase Storage using caller JWT."""
+    caller_uuid, token = _validate_caller(caller)
+    if bucket != PRIVATE_STORAGE_BUCKET:
+        raise PrivateAssetValidationError("Unsupported private storage bucket.", status_code=400)
+    safe_path = validate_private_storage_path(caller_uuid, None, object_path)
+    project_url, publishable_key = _supabase_rpc_config()
+    url = _storage_object_url(project_url, bucket, safe_path, mode="object")
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {token}",
+        "Content-Type": content_type,
+        "x-upsert": "false",
+    }
+    try:
+        with file_path.open("rb") as fh:
+            response = requests.post(url, data=fh, headers=headers, timeout=(10, 60))
+    except requests.RequestException as exc:
+        raise PrivateAssetStorageError(
+            "Private document storage service is temporarily unreachable.",
+            status_code=503,
+        ) from exc
+
+    if response.status_code in (401, 403):
+        raise IdentityAuthenticationError("Storage upload rejected by authentication or RLS policy.")
+    if response.status_code == 409:
+        raise PrivateAssetStorageError("A storage object already exists at the generated path.", status_code=409)
+    if response.status_code >= 400:
+        raise PrivateAssetStorageError(
+            f"Private PDF storage upload failed (status {response.status_code}).",
+            status_code=502,
+        )
+
+
+def delete_private_pdf_object(
+    caller: AuthenticatedCaller,
+    *,
+    bucket: str,
+    object_path: str,
+) -> None:
+    """Delete an owner-scoped object from private Supabase Storage using caller JWT."""
+    caller_uuid, token = _validate_caller(caller)
+    if bucket != PRIVATE_STORAGE_BUCKET:
+        raise PrivateAssetValidationError("Unsupported private storage bucket.", status_code=400)
+    safe_path = validate_private_storage_path(caller_uuid, None, object_path)
+    project_url, publishable_key = _supabase_rpc_config()
+    url = _storage_object_url(project_url, bucket, safe_path, mode="object")
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        response = requests.delete(url, headers=headers, timeout=(5, 20))
+    except requests.RequestException as exc:
+        raise PrivateAssetStorageError("Could not reach private document storage.", status_code=503) from exc
+
+    if response.status_code in (401, 403):
+        raise IdentityAuthenticationError("Storage deletion rejected by authentication or RLS policy.")
+    if response.status_code >= 400 and response.status_code != 404:
+        raise PrivateAssetStorageError(
+            f"Private PDF storage deletion failed (status {response.status_code}).",
+            status_code=502,
+        )
+
+
+def create_private_pdf_signed_url(
+    caller: AuthenticatedCaller,
+    *,
+    bucket: str,
+    object_path: str,
+    expires_in: int = 120,
+) -> str:
+    """Request a short-lived signed URL for an owner-authorized Storage object. Never persist or log."""
+    caller_uuid, token = _validate_caller(caller)
+    if bucket != PRIVATE_STORAGE_BUCKET:
+        raise PrivateAssetValidationError("Unsupported private storage bucket.", status_code=400)
+    safe_path = validate_private_storage_path(caller_uuid, None, object_path)
+    bounded_ttl = max(30, min(600, int(expires_in)))
+    project_url, publishable_key = _supabase_rpc_config()
+    url = _storage_object_url(project_url, bucket, safe_path, mode="sign")
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    try:
+        response = requests.post(
+            url,
+            json={"expiresIn": bounded_ttl},
+            headers=headers,
+            timeout=(5, 15),
+        )
+    except requests.RequestException as exc:
+        raise PrivateAssetStorageError("Could not reach private document storage.", status_code=503) from exc
+
+    if response.status_code in (401, 403):
+        raise IdentityAuthenticationError("Signed URL issuance rejected by authentication or RLS policy.")
+    if response.status_code == 404:
+        raise PrivateAssetNotFoundError("Private PDF object not found in storage.")
+    if response.status_code >= 400:
+        raise PrivateAssetStorageError("Failed to generate short-lived PDF access URL.", status_code=502)
+
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise PrivateAssetStorageError("Malformed signed URL response from storage.", status_code=502) from exc
+
+    signed_rel = body.get("signedURL") or body.get("signedUrl") if isinstance(body, dict) else None
+    if not isinstance(signed_rel, str) or not signed_rel.strip():
+        raise PrivateAssetStorageError("Storage did not return a short-lived access path.", status_code=502)
+    trimmed = signed_rel.strip()
+    if trimmed.startswith("https://") or trimmed.startswith("http://"):
+        return trimmed
+    if trimmed.startswith("/"):
+        return f"{project_url}/storage/v1{trimmed}" if not trimmed.startswith("/storage/v1") else f"{project_url}{trimmed}"
+    return f"{project_url}/storage/v1/{trimmed}"
+
+
+def download_private_pdf_to_temp(
+    caller: AuthenticatedCaller,
+    *,
+    bucket: str,
+    object_path: str,
+) -> Path:
+    """Download an owner-authorized PDF from private Storage to a bounded temporary file."""
+    caller_uuid, token = _validate_caller(caller)
+    if bucket != PRIVATE_STORAGE_BUCKET:
+        raise PrivateAssetValidationError("Unsupported private storage bucket.", status_code=400)
+    safe_path = validate_private_storage_path(caller_uuid, None, object_path)
+    project_url, publishable_key = _supabase_rpc_config()
+    url = _storage_object_url(project_url, bucket, safe_path, mode="authenticated")
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {token}",
+    }
+    destination: Path | None = None
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=(10, 45)) as response:
+            if response.status_code in (401, 403):
+                raise IdentityAuthenticationError("Private PDF download rejected by authentication or RLS policy.")
+            if response.status_code == 404:
+                raise PrivateAssetNotFoundError("Private PDF object not found in storage.")
+            if response.status_code >= 400:
+                raise PrivateAssetStorageError(
+                    f"Private PDF retrieval failed (status {response.status_code}).",
+                    status_code=502,
+                )
+
+            fd, raw_path = tempfile.mkstemp(prefix="rg-private-read-", suffix=".pdf")
+            os.close(fd)
+            destination = Path(raw_path)
+            size = 0
+            with destination.open("wb") as output:
+                for block in response.iter_content(_STREAM_CHUNK_BYTES):
+                    if not block:
+                        continue
+                    size += len(block)
+                    if size > MAX_PRIVATE_PDF_BYTES:
+                        raise PrivateAssetValidationError(
+                            "Stored PDF exceeds the maximum allowed byte size.",
+                            status_code=413,
+                        )
+                    output.write(block)
+        if size == 0:
+            raise PrivateAssetStorageError("Retrieved private PDF object is empty.", status_code=502)
+        with destination.open("rb") as check:
+            if check.read(5) != b"%PDF-":
+                raise PrivateAssetStorageError("Retrieved storage object is not a valid PDF.", status_code=502)
+        return destination
+    except Exception:
+        if destination is not None:
+            destination.unlink(missing_ok=True)
+        raise
+
+
+def _parse_paper_asset_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    expected_paper_uuid: str | None = None,
+) -> PaperAssetRecord | None:
+    try:
+        asset_id = normalize_uuid(str(row.get("id") or ""))
+        owner_id = normalize_uuid(str(row.get("owner_id") or ""))
+        paper_id = normalize_uuid(str(row.get("paper_id") or ""))
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase paper_assets query returned an invalid UUID.") from exc
+
+    if owner_id != caller_uuid:
+        return None
+    if expected_paper_uuid is not None and paper_id != expected_paper_uuid:
+        return None
+
+    raw_status = str(row.get("processing_status") or "uploaded").strip().lower()
+    processing_status = raw_status if raw_status in _ALLOWED_PROCESSING_STATUSES else "uploaded"
+    raw_bucket = str(row.get("storage_bucket") or PRIVATE_STORAGE_BUCKET).strip()
+    raw_path = str(row.get("storage_path") or "").strip()
+    raw_file = str(row.get("file_name") or "document.pdf").strip()
+    raw_checksum = str(row.get("checksum_sha256") or "").strip().lower()
+    raw_size = row.get("byte_size")
+    byte_size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size > 0 else 0
+    raw_ver = row.get("version_number")
+    version_number = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver > 0 else 1
+
+    return PaperAssetRecord(
+        asset_id=uuid.UUID(asset_id),
+        owner_id=uuid.UUID(owner_id),
+        paper_id=uuid.UUID(paper_id),
+        asset_kind=str(row.get("asset_kind") or "original_pdf"),
+        storage_bucket=raw_bucket,
+        storage_path=raw_path,
+        file_name=raw_file,
+        content_type=str(row.get("content_type") or "application/pdf"),
+        byte_size=byte_size,
+        checksum_sha256=raw_checksum,
+        version_number=version_number,
+        processing_status=processing_status,
+        published_generation_id=row.get("published_generation_id") if isinstance(row.get("published_generation_id"), str) else None,
+        error_message=row.get("error_message") if isinstance(row.get("error_message"), str) else None,
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def list_paper_assets(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+) -> list[PaperAssetRecord]:
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "GET",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_assets",
+        params={
+            "select": _PAPER_ASSETS_SELECT_COLUMNS,
+            "owner_id": f"eq.{caller_uuid}",
+            "paper_id": f"eq.{paper_uuid}",
+            "order": "version_number.desc,created_at.desc",
+        },
+    )
+    results: list[PaperAssetRecord] = []
+    for row in rows:
+        parsed = _parse_paper_asset_row(row, caller_uuid=caller_uuid, expected_paper_uuid=paper_uuid)
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def get_latest_paper_asset(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+) -> PaperAssetRecord | None:
+    assets = list_paper_assets(caller, paper_id)
+    return assets[0] if assets else None
+
+
+def get_paper_asset_by_id(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+    asset_id: uuid.UUID | str,
+) -> PaperAssetRecord | None:
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+        asset_uuid = normalize_uuid(str(asset_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id and asset_id must be valid canonical UUIDs.") from exc
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "GET",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_assets",
+        params={
+            "select": _PAPER_ASSETS_SELECT_COLUMNS,
+            "id": f"eq.{asset_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "paper_id": f"eq.{paper_uuid}",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        return None
+    return _parse_paper_asset_row(rows[0], caller_uuid=caller_uuid, expected_paper_uuid=paper_uuid)
+
+
+def find_matching_asset_by_checksum(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+    checksum_sha256: str,
+) -> PaperAssetRecord | None:
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    clean_checksum = checksum_sha256.strip().lower()
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "GET",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_assets",
+        params={
+            "select": _PAPER_ASSETS_SELECT_COLUMNS,
+            "owner_id": f"eq.{caller_uuid}",
+            "paper_id": f"eq.{paper_uuid}",
+            "checksum_sha256": f"eq.{clean_checksum}",
+            "order": "version_number.desc",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        return None
+    return _parse_paper_asset_row(rows[0], caller_uuid=caller_uuid, expected_paper_uuid=paper_uuid)
+
+
+def create_paper_asset_record(
+    caller: AuthenticatedCaller,
+    *,
+    paper_id: uuid.UUID | str,
+    storage_path: str,
+    file_name: str,
+    byte_size: int,
+    checksum_sha256: str,
+    content_type: str = "application/pdf",
+    version_number: int = 1,
+    asset_kind: str = "original_pdf",
+    processing_status: str = "uploaded",
+) -> PaperAssetRecord:
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    safe_path = validate_private_storage_path(caller_uuid, paper_uuid, storage_path)
+    safe_name = sanitize_pdf_filename(file_name)
+    cleaned_status = processing_status.strip().lower()
+    if cleaned_status not in _ALLOWED_PROCESSING_STATUSES:
+        cleaned_status = "uploaded"
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_assets",
+        json_body={
+            "owner_id": caller_uuid,
+            "paper_id": paper_uuid,
+            "asset_kind": asset_kind,
+            "storage_bucket": PRIVATE_STORAGE_BUCKET,
+            "storage_path": safe_path,
+            "file_name": safe_name,
+            "content_type": content_type,
+            "byte_size": int(byte_size),
+            "checksum_sha256": checksum_sha256.strip().lower(),
+            "version_number": int(version_number),
+            "processing_status": cleaned_status,
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to store paper asset metadata.")
+    parsed = _parse_paper_asset_row(rows[0], caller_uuid=caller_uuid, expected_paper_uuid=paper_uuid)
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized paper asset record.")
+    return parsed
+
+
+def update_paper_asset_status(
+    caller: AuthenticatedCaller,
+    asset_id: uuid.UUID | str,
+    *,
+    processing_status: str,
+    published_generation_id: str | None = None,
+    error_message: str | None = None,
+    clear_error: bool = False,
+) -> PaperAssetRecord | None:
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        asset_uuid = normalize_uuid(str(asset_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("asset_id must be a valid canonical UUID.") from exc
+
+    cleaned_status = processing_status.strip().lower()
+    if cleaned_status not in _ALLOWED_PROCESSING_STATUSES:
+        raise IdentityValidationError("Invalid paper asset processing_status.")
+
+    patch: dict[str, Any] = {"processing_status": cleaned_status}
+    if published_generation_id is not None:
+        patch["published_generation_id"] = published_generation_id.strip() or None
+    if clear_error:
+        patch["error_message"] = None
+    elif error_message is not None:
+        patch["error_message"] = error_message.strip()[:1000]
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_assets",
+        params={"id": f"eq.{asset_uuid}", "owner_id": f"eq.{caller_uuid}"},
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        return None
+    return _parse_paper_asset_row(rows[0], caller_uuid=caller_uuid)
+
+
+def delete_paper_asset_record(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+    asset_id: uuid.UUID | str,
+) -> PaperAssetRecord:
+    """Verify asset ownership, delete private Storage object, and remove paper_assets row."""
+    caller_uuid, token = _validate_caller(caller)
+    existing = get_paper_asset_by_id(caller, paper_id, asset_id)
+    if existing is None:
+        raise PrivateAssetNotFoundError("Paper asset not found.")
+
+    delete_private_pdf_object(
+        caller,
+        bucket=existing.storage_bucket,
+        object_path=existing.storage_path,
+    )
+    project_url, publishable_key = _supabase_rpc_config()
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="paper_assets",
+        params={
+            "id": f"eq.{existing.asset_id}",
+            "owner_id": f"eq.{caller_uuid}",
+            "paper_id": f"eq.{existing.paper_id}",
+        },
+        prefer="return=minimal",
+    )
+    return existing
+
+
+def mark_paper_as_private_upload(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+    *,
+    title: str | None = None,
+    authors: list[str] | None = None,
+    publication_year: int | None = None,
+    abstract: str | None = None,
+    doi: str | None = None,
+    existing_paper: StoredPaperRecord | None = None,
+) -> StoredPaperRecord:
+    """Ensure owned paper row uses access_type='private_upload' and open_access=False even if DOI matched."""
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    merged_meta = dict(existing_paper.metadata) if existing_paper and isinstance(existing_paper.metadata, dict) else {}
+    if authors:
+        merged_meta["authors"] = [{"name": a, "id": None} for a in authors if a.strip()]
+    if doi:
+        merged_meta["doi"] = doi
+    merged_meta["private_upload"] = True
+
+    patch: dict[str, Any] = {
+        "access_type": "private_upload",
+        "open_access": False,
+        "pdf_url": None,
+        "metadata": merged_meta,
+    }
+    if title and title.strip():
+        patch["title"] = title.strip()[:2000]
+    if publication_year is not None and 1000 <= int(publication_year) <= 3000:
+        patch["publication_year"] = int(publication_year)
+    if abstract and abstract.strip():
+        patch["abstract"] = abstract.strip()[:20000]
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="papers",
+        params={"id": f"eq.{paper_uuid}", "owner_id": f"eq.{caller_uuid}"},
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PrivateAssetNotFoundError("Owned paper record not found.")
+    parsed = _parse_stored_paper_row(rows[0], caller_uuid=caller_uuid, expected_paper_uuid=paper_uuid)
+    if parsed is None:
+        raise PrivateAssetNotFoundError("Owned paper record not found.")
+    return parsed

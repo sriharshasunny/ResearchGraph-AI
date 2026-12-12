@@ -186,7 +186,7 @@ def test_legacy_hs256_token_is_verified_by_supabase_auth_not_a_local_secret(monk
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_fixture")
     token = jwt.encode(
         {"sub": "00000000-0000-4000-8000-999999999999"},
-        "synthetic-test-secret",
+        "synthetic-hs256-test-secret-32-bytes-minimum-padding",
         algorithm="HS256",
     )
     calls = []
@@ -222,7 +222,7 @@ def test_legacy_hs256_rejects_token_when_supabase_auth_rejects_it(monkeypatch, s
             return {}
 
     monkeypatch.setattr(auth.requests, "get", lambda *_args, **_kwargs: FakeResponse(status_code))
-    token = jwt.encode({"sub": USER_ID}, "synthetic-test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": USER_ID}, "synthetic-hs256-test-secret-32-bytes-minimum-padding", algorithm="HS256")
     with pytest.raises(auth.InvalidAccessToken):
         auth.verify_access_token(token)
 
@@ -238,7 +238,7 @@ def test_legacy_hs256_rejects_anonymous_supabase_user(monkeypatch):
             return {"id": USER_ID, "is_anonymous": True}
 
     monkeypatch.setattr(auth.requests, "get", lambda *_args, **_kwargs: FakeResponse())
-    token = jwt.encode({"sub": USER_ID}, "synthetic-test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": USER_ID}, "synthetic-hs256-test-secret-32-bytes-minimum-padding", algorithm="HS256")
     with pytest.raises(auth.InvalidAccessToken):
         auth.verify_access_token(token)
 
@@ -246,7 +246,7 @@ def test_legacy_hs256_rejects_anonymous_supabase_user(monkeypatch):
 def test_legacy_hs256_requires_publishable_key_configuration(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", PROJECT_URL)
     monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
-    token = jwt.encode({"sub": USER_ID}, "synthetic-test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": USER_ID}, "synthetic-hs256-test-secret-32-bytes-minimum-padding", algorithm="HS256")
 
     with pytest.raises(auth.AuthConfigurationError):
         auth.verify_access_token(token)
@@ -255,7 +255,7 @@ def test_legacy_hs256_requires_publishable_key_configuration(monkeypatch):
 def test_legacy_hs256_maps_supabase_auth_network_and_5xx_failures_to_unavailable(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", PROJECT_URL)
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_fixture")
-    token = jwt.encode({"sub": USER_ID}, "synthetic-test-secret", algorithm="HS256")
+    token = jwt.encode({"sub": USER_ID}, "synthetic-hs256-test-secret-32-bytes-minimum-padding", algorithm="HS256")
 
     def raise_network_error(*_args, **_kwargs):
         raise requests.ConnectTimeout("timed out")
@@ -279,8 +279,8 @@ def test_legacy_hs256_maps_supabase_auth_network_and_5xx_failures_to_unavailable
     ("alg", "key"),
     [
         ("none", ""),
-        ("HS384", "synthetic-test-secret-384-bit-padding-bytes"),
-        ("HS512", "synthetic-test-secret-512-bit-padding-bytes-00000000"),
+        ("HS384", "synthetic-hs384-test-secret-48-bytes-minimum-padding-key"),
+        ("HS512", "synthetic-hs512-test-secret-64-bytes-minimum-padding-key-0000000000"),
     ],
 )
 def test_rejects_unsupported_jwt_algorithm(monkeypatch, alg, key):

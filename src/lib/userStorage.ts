@@ -16,7 +16,8 @@ export type UserStorageResource =
   | 'active_project'
   | 'chat_scope'
   | 'workspaces'
-  | 'active_workspace_id';
+  | 'active_workspace_id'
+  | 'cloud_migration_v1';
 
 export const USER_STORAGE_NAMESPACE = 'researchgraph';
 

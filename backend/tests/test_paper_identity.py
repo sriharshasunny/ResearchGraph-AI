@@ -35,12 +35,36 @@ from backend.paper_identity import (
     PaperMetadataInput,
     PaperResolutionResult,
     StoredPaperRecord,
+    WorkspaceConflictError,
+    WorkspaceNotFoundError,
+    WorkspaceResourceNotFoundError,
+    add_paper_to_workspace,
+    append_workspace_chat_message,
+    create_owned_workspace,
+    create_workspace_chat_session,
+    create_workspace_folder,
+    create_workspace_milestone,
+    delete_owned_workspace,
+    delete_workspace_chat_session,
+    delete_workspace_folder,
+    delete_workspace_milestone,
+    ensure_default_workspace_folders,
     get_identifiers_for_paper,
     get_owned_paper,
+    get_workspace_organizer_bundle,
+    list_workspace_chat_messages,
+    list_workspace_chat_sessions,
+    list_workspace_folders,
+    list_workspace_milestones,
     lookup_paper_ids_by_identifiers,
     map_provider_metadata_to_input,
+    rename_workspace_folder,
     resolve_or_create_paper,
     stored_paper_to_metadata_dict,
+    update_owned_workspace,
+    update_workspace_chat_session,
+    update_workspace_milestone,
+    update_workspace_paper_state,
 )
 
 PROJECT_URL = "https://researchgraph-fixture.supabase.co"
@@ -766,8 +790,14 @@ def test_live_supabase_rls_user_isolation_and_unauthenticated_rejection(monkeypa
         )
         assert unauth_res.status_code in (401, 403)
     finally:
-        _live_cleanup_papers(url, key, jwt_a, ids_a)
-        _live_cleanup_papers(url, key, jwt_b, ids_b)
+        cleanup_errors: list[Exception] = []
+        for label, tok, p_ids in (("user_a", jwt_a, ids_a), ("user_b", jwt_b, ids_b)):
+            try:
+                _live_cleanup_papers(url, key, tok, p_ids)
+            except Exception as exc:
+                cleanup_errors.append(RuntimeError(f"{label}: {exc}"))
+        if cleanup_errors:
+            raise AssertionError("; ".join(str(err) for err in cleanup_errors)) from cleanup_errors[0]
 
 
 @pytest.mark.skipif(_DIRECT_PG_ENV_MISSING, reason=_DIRECT_PG_SKIP_REASON)
@@ -1393,3 +1423,304 @@ def test_stored_paper_to_metadata_dict_external_id_aliases_and_no_uuid_fallback(
 
     with pytest.raises(IdentityValidationError):
         stored_paper_to_metadata_dict(_stored(), (normalize_pmid("31452104"),), external_id_override=str(paper_id))
+
+
+def test_workspace_organizer_helpers_rls_isolation_and_crud(monkeypatch):
+    """Verify cloud workspace organizer CRUD, idempotent default folders, safe folder delete, and user/workspace isolation."""
+    monkeypatch.setenv("SUPABASE_URL", "https://demo-project.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, data):
+            self.status_code = status_code
+            self._data = data
+            self.text = str(data)
+            self.headers = {}
+
+        def json(self):
+            return self._data
+
+    store: dict[str, list[dict]] = {
+        "workspaces": [],
+        "papers": [
+            {"id": str(uuid.UUID("aaaaaaaa-1111-4111-8111-111111111111")), "owner_id": USER_A, "title": "Paper A1"},
+            {"id": str(uuid.UUID("bbbbbbbb-2222-4222-8222-222222222222")), "owner_id": USER_B, "title": "Paper B1"},
+        ],
+        "workspace_folders": [],
+        "workspace_papers": [],
+        "workspace_milestones": [],
+        "workspace_chat_sessions": [],
+        "workspace_chat_messages": [],
+    }
+
+    def _caller_from_headers(headers: dict) -> str:
+        auth = headers.get("Authorization", "")
+        token = auth.replace("Bearer ", "").strip()
+        return USER_B if token == "token-b" else USER_A
+
+    def _matches(row: dict, params: dict, owner_id: str) -> bool:
+        if "owner_id" in row and row["owner_id"] != owner_id:
+            return False
+        for key, expr in (params or {}).items():
+            if key in {"select", "order", "limit"}:
+                continue
+            val = str(expr)
+            if val.startswith("eq."):
+                expected = val[3:]
+                if str(row.get(key)) != expected:
+                    return False
+            elif val == "is.null":
+                if row.get(key) is not None:
+                    return False
+        return True
+
+    def _filter_rows(table: str, params: dict, owner_id: str) -> list[dict]:
+        rows = [dict(r) for r in store[table] if _matches(r, params, owner_id)]
+        order = (params or {}).get("order")
+        if order:
+            field = order.split(".")[0]
+            desc = ".desc" in order
+            rows.sort(key=lambda r: (str(r.get(field) or "")), reverse=desc)
+        return rows
+
+    def _fake_get(url: str, headers=None, params=None, **_kwargs):
+        table = url.rstrip("/").split("/")[-1]
+        owner_id = _caller_from_headers(headers or {})
+        return _FakeResp(200, _filter_rows(table, params or {}, owner_id))
+
+    def _fake_post(url: str, headers=None, params=None, json=None, **_kwargs):
+        table = url.rstrip("/").split("/")[-1]
+        owner_id = _caller_from_headers(headers or {})
+        now = "2026-12-06T00:00:00Z"
+        if table == "workspace_folders":
+            items = list(json) if isinstance(json, list) else [dict(json or {})]
+            created_rows = []
+            for raw_item in items:
+                payload = dict(raw_item)
+                payload["owner_id"] = owner_id
+                dup = any(
+                    existing["owner_id"] == owner_id
+                    and existing["workspace_id"] == payload["workspace_id"]
+                    and existing["name"].lower() == payload["name"].lower()
+                    for existing in store["workspace_folders"]
+                )
+                if dup:
+                    if "ignore-duplicates" in (headers or {}).get("Prefer", ""):
+                        continue
+                    return _FakeResp(409, {"message": "duplicate folder"})
+                payload.setdefault("id", str(uuid.uuid4()))
+                payload.setdefault("created_at", now)
+                payload.setdefault("updated_at", now)
+                store["workspace_folders"].append(payload)
+                created_rows.append(dict(payload))
+            return _FakeResp(201, created_rows)
+        payload = dict(json or {})
+        payload["owner_id"] = owner_id
+        if table == "workspaces":
+            payload.setdefault("id", str(uuid.uuid4()))
+            payload.setdefault("created_at", now)
+            payload.setdefault("updated_at", now)
+            store["workspaces"].append(payload)
+            return _FakeResp(201, [dict(payload)])
+        if table == "workspace_papers":
+            if payload.get("folder_id"):
+                folder_match = [
+                    f
+                    for f in store["workspace_folders"]
+                    if f["id"] == payload["folder_id"]
+                    and f["workspace_id"] == payload["workspace_id"]
+                    and f["owner_id"] == owner_id
+                ]
+                if not folder_match:
+                    return _FakeResp(400, {"message": "cross-workspace folder violation"})
+            prefer = (headers or {}).get("Prefer", "")
+            for existing in store["workspace_papers"]:
+                if (
+                    existing["workspace_id"] == payload["workspace_id"]
+                    and existing["paper_id"] == payload["paper_id"]
+                ):
+                    if "merge-duplicates" in prefer:
+                        existing.update(payload)
+                        existing["updated_at"] = now
+                        return _FakeResp(200, [dict(existing)])
+                    return _FakeResp(409, {"message": "duplicate workspace_paper"})
+            payload.setdefault("added_at", now)
+            payload.setdefault("updated_at", now)
+            payload.setdefault("reading_status", "to_read")
+            payload.setdefault("notes", "")
+            store["workspace_papers"].append(payload)
+            return _FakeResp(201, [dict(payload)])
+        if table in {"workspace_milestones", "workspace_chat_sessions", "workspace_chat_messages"}:
+            if table in {"workspace_milestones", "workspace_chat_sessions"}:
+                ws_ok = [w for w in store["workspaces"] if w["id"] == payload["workspace_id"] and w["owner_id"] == owner_id]
+                if not ws_ok:
+                    return _FakeResp(403, {"message": "rls violation"})
+            payload.setdefault("id", str(uuid.uuid4()))
+            payload.setdefault("created_at", now)
+            payload.setdefault("updated_at", now)
+            store[table].append(payload)
+            return _FakeResp(201, [dict(payload)])
+        return _FakeResp(404, {"message": "unknown table"})
+
+    def _fake_delete(url: str, headers=None, params=None, **_kwargs):
+        table = url.rstrip("/").split("/")[-1]
+        owner_id = _caller_from_headers(headers or {})
+        to_delete = _filter_rows(table, params or {}, owner_id)
+        del_ids = {r.get("id") for r in to_delete}
+        if table == "workspace_folders":
+            for wp in store["workspace_papers"]:
+                if wp.get("folder_id") in del_ids and wp.get("owner_id") == owner_id:
+                    wp["folder_id"] = None
+        remaining = [r for r in store[table] if not _matches(r, params or {}, owner_id)]
+        store[table] = remaining
+        return _FakeResp(200, to_delete)
+
+    def _fake_request(method: str, url: str, headers=None, params=None, json=None, **_kwargs):
+        assert method == "PATCH"
+        table = url.rstrip("/").split("/")[-1]
+        owner_id = _caller_from_headers(headers or {})
+        updated = []
+        for row in store[table]:
+            if _matches(row, params or {}, owner_id):
+                if table == "workspace_papers" and json and json.get("folder_id"):
+                    folder_ok = [
+                        f
+                        for f in store["workspace_folders"]
+                        if f["id"] == json["folder_id"]
+                        and f["workspace_id"] == row["workspace_id"]
+                        and f["owner_id"] == owner_id
+                    ]
+                    if not folder_ok:
+                        return _FakeResp(400, {"message": "cross-workspace folder mismatch"})
+                if table == "workspace_folders" and json and "name" in json:
+                    for other in store["workspace_folders"]:
+                        if (
+                            other["id"] != row["id"]
+                            and other["owner_id"] == owner_id
+                            and other["workspace_id"] == row["workspace_id"]
+                            and other["name"].lower() == json["name"].lower()
+                        ):
+                            return _FakeResp(409, {"message": "duplicate folder rename"})
+                row.update(json or {})
+                row["updated_at"] = "2026-12-06T00:01:00Z"
+                updated.append(dict(row))
+        return _FakeResp(200, updated)
+
+    monkeypatch.setattr(paper_identity.requests, "get", _fake_get)
+    monkeypatch.setattr(paper_identity.requests, "post", _fake_post)
+    monkeypatch.setattr(paper_identity.requests, "delete", _fake_delete)
+    monkeypatch.setattr(paper_identity.requests, "request", _fake_request)
+
+    caller_a = AuthenticatedCaller(user_id=USER_A, access_token="token-a")
+    caller_b = AuthenticatedCaller(user_id=USER_B, access_token="token-b")
+    paper_a1 = uuid.UUID("aaaaaaaa-1111-4111-8111-111111111111")
+
+    ws_a1 = create_owned_workspace(caller_a, name="Workspace Alpha", notes="Alpha private note")
+    ws_a2 = create_owned_workspace(caller_a, name="Workspace Beta", notes="Beta independent note")
+    ws_b1 = create_owned_workspace(caller_b, name="User B Workspace", notes="B secret note")
+
+    # Default folders seed once idempotently via ensure_default_workspace_folders
+    defaults_1 = ensure_default_workspace_folders(caller_a, ws_a1.workspace_id)
+    assert [f.name for f in defaults_1] == ["Core Literature", "Methods & Baselines", "Datasets & Evaluation"]
+    # Even if a user deletes one default folder later, re-calling ensure does not re-seed it
+    delete_workspace_folder(caller_a, ws_a1.workspace_id, defaults_1[2].folder_id)
+    defaults_2 = ensure_default_workspace_folders(caller_a, ws_a1.workspace_id)
+    assert len(defaults_2) == 2
+
+    # Reserved & duplicate folder validation
+    with pytest.raises(IdentityValidationError):
+        create_workspace_folder(caller_a, ws_a1.workspace_id, name="All Papers")
+    with pytest.raises(IdentityValidationError):
+        create_workspace_folder(caller_a, ws_a1.workspace_id, name="unfiled")
+    with pytest.raises(WorkspaceConflictError):
+        create_workspace_folder(caller_a, ws_a1.workspace_id, name="core literature")
+
+    custom = create_workspace_folder(caller_a, ws_a1.workspace_id, name="Transformers")
+    # Add paper to custom folder, rename folder -> paper stays assigned by folder_id
+    added_pid = add_paper_to_workspace(
+        caller_a,
+        workspace_id=ws_a1.workspace_id,
+        paper_id=paper_a1,
+        folder_id=custom.folder_id,
+        reading_status="reading",
+    )
+    assert added_pid == str(paper_a1)
+    bundle_before_rename = get_workspace_organizer_bundle(caller_a, ws_a1.workspace_id)
+    assert bundle_before_rename["paper_states"][0].folder_id == custom.folder_id
+    assert bundle_before_rename["paper_states"][0].reading_status == "reading"
+
+    renamed = rename_workspace_folder(caller_a, ws_a1.workspace_id, custom.folder_id, name="LLM Architectures")
+    assert renamed.name == "LLM Architectures"
+
+    # Cross-workspace folder isolation: cannot assign ws_a1 folder to paper in ws_a2
+    with pytest.raises(WorkspaceResourceNotFoundError):
+        add_paper_to_workspace(
+            caller_a,
+            workspace_id=ws_a2.workspace_id,
+            paper_id=paper_a1,
+            folder_id=custom.folder_id,
+        )
+
+    # Safe delete moves paper to Unfiled (folder_id=None) without deleting paper link
+    delete_workspace_folder(caller_a, ws_a1.workspace_id, custom.folder_id)
+    bundle_after_del = get_workspace_organizer_bundle(caller_a, ws_a1.workspace_id)
+    assert bundle_after_del["paper_states"][0].folder_id is None
+    assert bundle_after_del["paper_states"][0].reading_status == "reading"
+
+    # Reading status & paper notes update + workspace notes isolation
+    updated_state = update_workspace_paper_state(
+        caller_a,
+        ws_a1.workspace_id,
+        paper_a1,
+        reading_status="completed",
+        notes="Finished reading Section 4",
+    )
+    assert updated_state.reading_status == "completed"
+    assert updated_state.notes == "Finished reading Section 4"
+
+    update_owned_workspace(caller_a, ws_a1.workspace_id, notes="Updated Alpha note", pinned=True, color="emerald")
+    assert [w for w in store["workspaces"] if w["id"] == str(ws_a2.workspace_id)][0]["notes"] == "Beta independent note"
+
+    # Milestones & persistent chat history
+    ms = create_workspace_milestone(caller_a, ws_a1.workspace_id, title="Draft lit review", description="Outline 5 themes", target_date="2026-12-20")
+    ms_done = update_workspace_milestone(caller_a, ws_a1.workspace_id, ms.milestone_id, completed=True)
+    assert ms_done.completed is True
+
+    session = create_workspace_chat_session(caller_a, ws_a1.workspace_id, title="RAG Chat", scoped_paper_ids=[str(paper_a1)])
+    msg_u = append_workspace_chat_message(caller_a, ws_a1.workspace_id, session.session_id, role="user", content="Compare methods")
+    msg_a = append_workspace_chat_message(
+        caller_a,
+        ws_a1.workspace_id,
+        session.session_id,
+        role="assistant",
+        content="Paper A1 uses hybrid retrieval.",
+        citations=[{"paper_id": str(paper_a1), "snippet": "hybrid"}],
+        related_concepts=["Hybrid RAG"],
+        scoped_paper_ids=[str(paper_a1)],
+    )
+    assert msg_u.role == "user" and len(msg_a.citations) == 1 and msg_a.related_concepts == ["Hybrid RAG"]
+    assert len(list_workspace_chat_messages(caller_a, ws_a1.workspace_id, session.session_id)) == 2
+
+    # Cross-user isolation: User B cannot read/mutate User A's workspace resources, and A cannot touch B's
+    for fn in (
+        lambda: get_workspace_organizer_bundle(caller_b, ws_a1.workspace_id),
+        lambda: list_workspace_folders(caller_b, ws_a1.workspace_id),
+        lambda: create_workspace_milestone(caller_b, ws_a1.workspace_id, title="Hijack"),
+        lambda: update_owned_workspace(caller_b, ws_a1.workspace_id, notes="Tamper"),
+        lambda: list_workspace_chat_sessions(caller_b, ws_a1.workspace_id),
+        lambda: list_workspace_chat_messages(caller_b, ws_a1.workspace_id, session.session_id),
+        lambda: append_workspace_chat_message(caller_b, ws_a1.workspace_id, session.session_id, role="user", content="Hijack"),
+        lambda: delete_owned_workspace(caller_b, ws_a1.workspace_id),
+        lambda: get_workspace_organizer_bundle(caller_a, ws_b1.workspace_id),
+    ):
+        with pytest.raises((WorkspaceNotFoundError, WorkspaceResourceNotFoundError)):
+            fn()
+
+    # Cross-workspace isolation: ws_a2 sees none of ws_a1's milestones, folders, or chat sessions
+    assert list_workspace_milestones(caller_a, ws_a2.workspace_id) == []
+    assert list_workspace_chat_sessions(caller_a, ws_a2.workspace_id) == []
+    rename_session = update_workspace_chat_session(caller_a, ws_a1.workspace_id, session.session_id, title="Renamed Chat")
+    assert rename_session.title == "Renamed Chat"
+    delete_workspace_milestone(caller_a, ws_a1.workspace_id, ms.milestone_id)
+    delete_workspace_chat_session(caller_a, ws_a1.workspace_id, session.session_id)
+    delete_owned_workspace(caller_a, ws_a2.workspace_id)
