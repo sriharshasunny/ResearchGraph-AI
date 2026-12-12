@@ -789,8 +789,8 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     def _fake_probe_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return SimpleNamespace(status_code=200, json=lambda: {"keys": [{"kid": "fake"}]})
-        if url.endswith("/rest/v1/"):
-            return SimpleNamespace(status_code=200, json=lambda: {})
+        if "/rest/v1/papers" in url:
+            return SimpleNamespace(status_code=200, json=lambda: [])
         if "/rest/v1/paper_assets" in url:
             return SimpleNamespace(status_code=200, json=lambda: [])
         if "/storage/v1/bucket/research-papers" in url:

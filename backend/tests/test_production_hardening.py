@@ -341,8 +341,8 @@ def test_readiness_healthy_production_verifies_real_probes_without_ai_spend(monk
         assert _kw.get("timeout") is not None
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/research-papers" in url:
@@ -409,13 +409,13 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     assert b1["private_uploads"] is False
     assert b1["partially_available"] is True
 
-    # 1b. Auth JWKS is 200, but PostgREST /rest/v1/ fails -> 503 (JWKS never proves Postgres!)
+    # 1b. Auth JWKS is 200, but PostgREST /rest/v1/papers probe fails -> 503 (JWKS never proves Postgres!)
     def _jwks_only_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
+        if "/rest/v1/papers" in url:
             return _fake_http_response(503, {"message": "postgres offline"})
-        raise AssertionError(f"Unexpected URL when PostgREST root failed: {url}")
+        raise AssertionError(f"Unexpected URL when PostgREST probe failed: {url}")
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_jwks_only_get),
@@ -434,8 +434,8 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     def _anon_rls_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(403, {"code": "42501", "message": "permission denied for table paper_assets"})
         if "/storage/v1/bucket/research-papers" in url:
@@ -465,8 +465,8 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     def _missing_schema_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(404, {"code": "PGRST205", "message": "Could not find the table public.paper_assets"})
         if "/storage/v1/bucket/" in url:
@@ -490,8 +490,8 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     def _public_bucket_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
@@ -514,8 +514,8 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     def _healthy_supabase_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
@@ -789,8 +789,8 @@ def test_readiness_chroma_hang_times_out_promptly(monkeypatch, tmp_path):
     def _healthy_supabase_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
@@ -901,8 +901,8 @@ def test_chroma_remote_native_http_timeout_and_local_filesystem_readiness(monkey
     def _supa_ok(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
@@ -972,8 +972,8 @@ def test_chroma_cloud_and_self_hosted_compatibility_and_auth(monkeypatch, tmp_pa
     def _supa_ok(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if url.endswith("/rest/v1/"):
-            return _fake_http_response(200, {"swagger": "2.0"})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
         if "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
@@ -1151,3 +1151,185 @@ def test_junit_multi_suite_skip_aggregation_fails_when_later_suite_skips(tmp_pat
         "skipped": 0,
     }
     assert staging_gate.assert_no_junit_skips(multi_clean) == 0
+
+
+def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("NEO4J_REQUIRED", "false")
+    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    client = TestClient(main.app, raise_server_exceptions=False)
+    fake_coll = SimpleNamespace(_client=SimpleNamespace(heartbeat=lambda: 1))
+
+    # 1. Modern sb_publishable_* key sends apikey header WITHOUT Authorization: Bearer and handles 200 OK
+    seen_headers: list[dict[str, str]] = []
+    seen_urls: list[str] = []
+
+    def _ok_modern_get(url: str, **kw):
+        seen_urls.append(url)
+        seen_headers.append(dict(kw.get("headers") or {}))
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(200, [])
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(200, [])
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(200, {"id": "research-papers", "public": False})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_ok_modern_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_ok = client.get("/api/health/ready")
+    assert res_ok.status_code == 200
+    pg_ok = res_ok.json()["services"]["supabase_postgrest"]
+    assert pg_ok["available"] is True
+    assert pg_ok["api_gateway_reachable"] is True
+    assert pg_ok["postgrest_reachable"] is True
+    assert pg_ok["auth_failed"] is False
+    assert pg_ok["permission_denied"] is False
+    assert pg_ok["network_failure"] is False
+    assert pg_ok["state"] == "ok"
+    papers_idx = next(i for i, u in enumerate(seen_urls) if "/rest/v1/papers" in u)
+    assert "select=id&limit=0" in seen_urls[papers_idx]
+    assert not any(u.endswith("/rest/v1/") for u in seen_urls)
+    assert seen_headers[papers_idx]["apikey"] == "sb_publishable_test_key"
+    assert "Authorization" not in seen_headers[papers_idx]
+
+    # Legacy 3-segment anon JWT retains Authorization: Bearer while modern sb_publishable_* omits it
+    legacy_headers = pipeline._supabase_publishable_headers("hdr.payload.sig")
+    assert legacy_headers["apikey"] == "hdr.payload.sig"
+    assert legacy_headers["Authorization"] == "Bearer hdr.payload.sig"
+
+    # 2. Expected database/table permission-denied (SQLSTATE 42501 / RLS) proves gateway+PostgREST+DB work
+    def _db_42501_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(
+                401,
+                {
+                    "code": "42501",
+                    "message": "permission denied for table papers",
+                    "hint": "Grant the required privileges to the current role with: GRANT SELECT ON public.papers TO anon;",
+                },
+            )
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(401, {"code": "42501", "message": "permission denied for table paper_assets"})
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(400, {"statusCode": "404", "error": "Bucket not found"})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_db_42501_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_42501 = client.get("/api/health/ready")
+    assert res_42501.status_code == 200
+    b_42501 = res_42501.json()
+    pg_42501 = b_42501["services"]["supabase_postgrest"]
+    assert pg_42501["available"] is True
+    assert pg_42501["api_gateway_reachable"] is True
+    assert pg_42501["postgrest_reachable"] is True
+    assert pg_42501["auth_failed"] is False
+    assert pg_42501["permission_denied"] is True
+    assert pg_42501["network_failure"] is False
+    assert pg_42501["state"] == "database_permission_denied"
+    # Preserves honest private_uploads=False under anon RLS isolation
+    assert b_42501["private_uploads"] is False
+    assert b_42501["partially_available"] is True
+
+    # 403 RLS denial also recognized as expected database permission boundary without weakening RLS
+    def _rls_403_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(403, {"message": "new row violates row-level security policy for table papers"})
+        if "/rest/v1/paper_assets" in url:
+            return _fake_http_response(403, {"code": "42501", "message": "permission denied for table paper_assets"})
+        if "/storage/v1/bucket/" in url:
+            return _fake_http_response(404, {"statusCode": "404", "error": "Bucket not found"})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_rls_403_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_403 = client.get("/api/health/ready")
+    assert res_403.status_code == 200
+    assert res_403.json()["services"]["supabase_postgrest"]["state"] == "database_permission_denied"
+
+    # 3. Invalid publishable API key or opaque 401/403 fails closed as authentication_failure (503)
+    for bad_status, bad_body in (
+        (401, {"message": "Invalid API key"}),
+        (401, {"message": "Secret API key required"}),
+        (401, {"message": "Invalid JWT"}),
+        (403, {}),
+    ):
+        def _bad_key_get(url: str, *, _st=bad_status, _bd=bad_body, **_kw):
+            if url.endswith("/.well-known/jwks.json"):
+                return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+            if "/rest/v1/papers" in url:
+                return _fake_http_response(_st, _bd)
+            raise AssertionError(f"Private upload probes should be skipped when auth fails: {url}")
+
+        with (
+            patch("backend.pipeline.requests.get", side_effect=_bad_key_get),
+            patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        ):
+            res_auth = client.get("/api/health/ready")
+        assert res_auth.status_code == 503
+        pg_auth = res_auth.json()["services"]["supabase_postgrest"]
+        assert pg_auth["available"] is False
+        assert pg_auth["api_gateway_reachable"] is True
+        assert pg_auth["postgrest_reachable"] is False
+        assert pg_auth["auth_failed"] is True
+        assert pg_auth["permission_denied"] is False
+        assert pg_auth["network_failure"] is False
+        assert pg_auth["state"] == "authentication_failure"
+        assert "supabase_postgrest" in res_auth.json()["failing_dependencies"]
+
+    # 4. Missing canonical table (404 PGRST205) distinguishes PostgREST reachable vs schema error -> 503
+    def _pgrst_missing_table(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(404, {"code": "PGRST205", "message": "Could not find the table public.papers"})
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_pgrst_missing_table),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_tbl = client.get("/api/health/ready")
+    assert res_tbl.status_code == 503
+    pg_tbl = res_tbl.json()["services"]["supabase_postgrest"]
+    assert pg_tbl["available"] is False
+    assert pg_tbl["api_gateway_reachable"] is True
+    assert pg_tbl["postgrest_reachable"] is True
+    assert pg_tbl["state"] == "postgrest_error"
+
+    # 5. Network timeout/connection error -> network_failure (503)
+    def _net_fail_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if "/rest/v1/papers" in url:
+            raise requests.Timeout("connect timed out")
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_net_fail_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res_net = client.get("/api/health/ready")
+    assert res_net.status_code == 503
+    pg_net = res_net.json()["services"]["supabase_postgrest"]
+    assert pg_net["available"] is False
+    assert pg_net["api_gateway_reachable"] is False
+    assert pg_net["postgrest_reachable"] is False
+    assert pg_net["auth_failed"] is False
+    assert pg_net["network_failure"] is True
+    assert pg_net["state"] == "network_failure"
+    assert "supabase_postgrest" in res_net.json()["failing_dependencies"]

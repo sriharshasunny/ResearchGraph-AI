@@ -7482,14 +7482,34 @@ def _check_supabase_auth_readiness(cfg: AppSettings) -> dict[str, Any]:
     return {"configured": True, "available": True, "required": strict, "reason": None}
 
 
+def _supabase_publishable_headers(publishable_key: str) -> dict[str, str]:
+    """Build headers for callerless Supabase readiness probes without misusing non-JWT publishable keys."""
+    key = (publishable_key or "").strip()
+    headers = {
+        "Accept": "application/json",
+        "apikey": key,
+    }
+    # Legacy Supabase anon keys are 3-segment JWTs; modern sb_publishable_* keys are not JWTs
+    # and must be passed via the apikey header rather than as a Bearer token.
+    if key and not key.startswith("sb_publishable_") and key.count(".") == 2:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
 def _check_supabase_postgrest_readiness(cfg: AppSettings) -> dict[str, Any]:
-    """Verify Supabase PostgREST/DB HTTP endpoint availability independently of Auth JWKS."""
+    """Verify Supabase API gateway + PostgREST/DB reachability using a publishable-key-compatible table probe."""
     strict = cfg.app_env in {"staging", "production"}
     if not cfg.supabase_url or not cfg.supabase_publishable_key:
         return {
             "configured": False,
             "available": False,
             "required": strict,
+            "api_gateway_reachable": False,
+            "postgrest_reachable": False,
+            "auth_failed": False,
+            "permission_denied": False,
+            "network_failure": False,
+            "state": "not_configured",
             "reason": "SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required.",
         }
     parsed = urlparse(cfg.supabase_url)
@@ -7499,41 +7519,122 @@ def _check_supabase_postgrest_readiness(cfg: AppSettings) -> dict[str, Any]:
             "configured": False,
             "available": False,
             "required": strict,
+            "api_gateway_reachable": False,
+            "postgrest_reachable": False,
+            "auth_failed": False,
+            "permission_denied": False,
+            "network_failure": False,
+            "state": "not_configured",
             "reason": "SUPABASE_URL must be a valid HTTPS URL." if strict else "SUPABASE_URL is invalid.",
         }
 
-    root_url = f"{cfg.supabase_url}/rest/v1/"
-    headers = {
-        "Accept": "application/json",
-        "apikey": cfg.supabase_publishable_key,
-        "Authorization": f"Bearer {cfg.supabase_publishable_key}",
-    }
+    # Probe a canonical table with limit=0 instead of /rest/v1/ (the OpenAPI root is secret-key-only on Supabase).
+    probe_url = f"{cfg.supabase_url}/rest/v1/papers?select=id&limit=0"
+    headers = _supabase_publishable_headers(cfg.supabase_publishable_key)
     try:
-        resp = requests.get(root_url, headers=headers, timeout=(2, 4))
+        resp = requests.get(probe_url, headers=headers, timeout=(2, 4))
     except requests.RequestException as exc:
         return {
             "configured": True,
             "available": False,
             "required": strict,
+            "api_gateway_reachable": False,
+            "postgrest_reachable": False,
+            "auth_failed": False,
+            "permission_denied": False,
+            "network_failure": True,
+            "state": "network_failure",
             "reason": f"Supabase PostgREST endpoint unreachable ({exc.__class__.__name__}).",
         }
 
-    if resp.status_code == 200:
-        return {"configured": True, "available": True, "required": strict, "reason": None}
+    if resp.status_code in {200, 204, 206}:
+        return {
+            "configured": True,
+            "available": True,
+            "required": strict,
+            "api_gateway_reachable": True,
+            "postgrest_reachable": True,
+            "auth_failed": False,
+            "permission_denied": False,
+            "network_failure": False,
+            "state": "ok",
+            "reason": None,
+        }
 
     body = _safe_probe_json(resp)
-    msg = str(body.get("message") or body.get("error") or "").lower()
-    if resp.status_code in {401, 403} or "invalid api key" in msg or "invalid jwt" in msg:
+    code = str(body.get("code") or "").strip()
+    core_msg = str(body.get("message") or body.get("error") or "").lower()
+    is_explicit_auth_error = any(
+        tok in core_msg
+        for tok in (
+            "invalid api key",
+            "no api key",
+            "secret api key required",
+            "invalid jwt",
+            "jwt expired",
+            "invalid signature",
+        )
+    )
+    is_db_permission_error = (not is_explicit_auth_error) and (
+        code == "42501"
+        or "permission denied" in core_msg
+        or "row-level security" in core_msg
+        or "insufficient_privilege" in core_msg
+    )
+
+    if resp.status_code in {401, 403}:
+        if is_db_permission_error:
+            # SQLSTATE 42501 / RLS denial originates inside PostgreSQL after the API gateway
+            # validated the publishable key and PostgREST connected to the database.
+            return {
+                "configured": True,
+                "available": True,
+                "required": strict,
+                "api_gateway_reachable": True,
+                "postgrest_reachable": True,
+                "auth_failed": False,
+                "permission_denied": True,
+                "network_failure": False,
+                "state": "database_permission_denied",
+                "reason": None,
+            }
         return {
             "configured": True,
             "available": False,
             "required": strict,
-            "reason": f"Supabase PostgREST rejected credentials (HTTP {resp.status_code}).",
+            "api_gateway_reachable": True,
+            "postgrest_reachable": False,
+            "auth_failed": True,
+            "permission_denied": False,
+            "network_failure": False,
+            "state": "authentication_failure",
+            "reason": f"Supabase PostgREST rejected publishable credentials (HTTP {resp.status_code}).",
         }
+
+    if resp.status_code in {400, 404} or code in {"PGRST205", "42P01"} or "does not exist" in core_msg or "could not find" in core_msg:
+        return {
+            "configured": True,
+            "available": False,
+            "required": strict,
+            "api_gateway_reachable": True,
+            "postgrest_reachable": code.startswith("PGRST"),
+            "auth_failed": False,
+            "permission_denied": False,
+            "network_failure": False,
+            "state": "postgrest_error",
+            "reason": f"Supabase PostgREST table probe failed (HTTP {resp.status_code}).",
+        }
+
     return {
         "configured": True,
         "available": False,
         "required": strict,
+        "api_gateway_reachable": True,
+        "postgrest_reachable": False,
+        "auth_failed": False,
+        "permission_denied": False,
+        "network_failure": False,
+        "state": "postgrest_error",
         "reason": f"Supabase PostgREST probe failed (HTTP {resp.status_code}).",
     }
 
@@ -7590,11 +7691,7 @@ def _check_private_uploads_readiness(
             "reason": "Supabase PostgREST/DB dependency is unavailable.",
         }
 
-    headers = {
-        "apikey": cfg.supabase_publishable_key,
-        "Authorization": f"Bearer {cfg.supabase_publishable_key}",
-        "Accept": "application/json",
-    }
+    headers = _supabase_publishable_headers(cfg.supabase_publishable_key)
 
     schema_available = False
     schema_verified = False
