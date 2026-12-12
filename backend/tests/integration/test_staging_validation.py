@@ -253,12 +253,42 @@ def test_live_staging_neo4j_connectivity_and_constraints(monkeypatch):
 
 
 @pytest.mark.skipif(
+    not os.getenv("CHROMA_HOST", "").strip() and not _strict_live_mode(),
+    reason="Live staging CHROMA_HOST is not configured.",
+)
+def test_live_staging_chromadb_vector_roundtrip():
+    if not os.getenv("CHROMA_HOST", "").strip():
+        pytest.fail("Live staging CHROMA_HOST is missing in strict live mode.")
+
+    collection = pipeline._chroma_collection()
+    dimension = pipeline.EmbeddingProvider().dimension
+    probe_id = f"rg-staging-probe-{uuid.uuid4().hex}"
+    probe_vector = [1.0] + [0.0] * (dimension - 1)
+    try:
+        collection.add(
+            ids=[probe_id],
+            embeddings=[probe_vector],
+            documents=["ResearchGraph AI ephemeral staging ChromaDB round-trip probe."],
+            metadatas=[{"rg_staging_probe": True}],
+        )
+        result = collection.query(query_embeddings=[probe_vector], n_results=1)
+        result_ids = result.get("ids") or []
+        assert result_ids and probe_id in result_ids[0]
+    finally:
+        try:
+            collection.delete(ids=[probe_id])
+        except Exception as exc:
+            raise AssertionError("Live staging ChromaDB probe cleanup failed.") from exc
+
+
+@pytest.mark.skipif(
     not has_live_staging_ai() and not _strict_live_mode(),
     reason="Live external EMBEDDING_API_KEY / LLM_API_KEY not configured.",
 )
-def test_live_staging_external_embeddings_smoke():
+def test_live_staging_external_ai_provider_smoke():
     if not has_live_staging_ai():
         pytest.fail("Live external EMBEDDING_API_KEY / LLM_API_KEY missing in strict live mode.")
-    provider = pipeline.EmbeddingProvider()
-    vecs = provider.embed(["ResearchGraph AI Phase 10B staging verification probe."])
-    assert len(vecs) == 1 and len(vecs[0]) > 0
+
+    smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
+    assert smoke["embeddings"]["available"], smoke["embeddings"].get("reason") or "Embedding smoke test failed."
+    assert smoke["llm"]["available"], smoke["llm"].get("reason") or "LLM smoke test failed."
