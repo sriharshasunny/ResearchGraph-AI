@@ -1,7 +1,9 @@
 """Offline unit tests for runtime staging test-user authentication helper."""
 from __future__ import annotations
 
+import base64
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,8 +22,23 @@ PASS_A = "SuperSecret-StagingPassA!99"
 PASS_B = "SuperSecret-StagingPassB!99"
 
 
-def _make_test_jwt(sub: str, *, is_anonymous: bool = False) -> str:
-    payload = {"sub": sub, "role": "authenticated"}
+def _make_test_jwt(
+    sub: str | None = USER_A_ID,
+    *,
+    exp_offset: int | None = 3600,
+    is_anonymous: bool = False,
+) -> str:
+    now = int(time.time())
+    payload: dict[str, object] = {
+        "iat": now,
+        "aud": "authenticated",
+        "role": "authenticated",
+        "iss": f"{STAGING_URL}/auth/v1",
+    }
+    if sub is not None:
+        payload["sub"] = sub
+    if exp_offset is not None:
+        payload["exp"] = now + exp_offset
     if is_anonymous:
         payload["is_anonymous"] = True
     return jwt.encode(payload, "unit-test-hmac-secret-at-least-32-bytes", algorithm="HS256")
@@ -217,3 +234,82 @@ def test_mint_staging_jwts_blocks_production_ref(monkeypatch, tmp_path):
         pytest.raises(staging_auth.StagingAuthError, match="production"),
     ):
         staging_auth.mint_and_export_staging_jwts()
+
+
+@pytest.mark.parametrize(
+    ("bad_token", "expected_match"),
+    [
+        ("opaque-non-jwt-canary-token", "3-segment JWT"),
+        ("only.two", "3-segment JWT"),
+        ("one.two.three.four", "3-segment JWT"),
+        ("hdr..sig", "3-segment JWT"),
+        ("!!!notb64.eyJzdWIiOiJhIn0.sig", "malformed JWT"),
+        (
+            base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+            + "."
+            + base64.urlsafe_b64encode(b"not-json-payload").decode().rstrip("=")
+            + ".sig",
+            "malformed JWT",
+        ),
+    ],
+)
+def test_mint_staging_jwts_rejects_non_jwt_and_malformed_tokens_without_leak(
+    monkeypatch, tmp_path, caplog, capsys, bad_token, expected_match
+):
+    env_file = tmp_path / "github.env"
+    _configure_env(monkeypatch, env_file)
+    caplog.set_level(logging.DEBUG)
+
+    def _bad_token_post(url: str, *, json=None, **_kw):
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"access_token": bad_token, "user": {"id": USER_A_ID}},
+        )
+
+    with (
+        patch("backend.staging_auth.requests.post", side_effect=_bad_token_post),
+        pytest.raises(staging_auth.StagingAuthError, match=expected_match) as exc_info,
+    ):
+        staging_auth.mint_and_export_staging_jwts()
+
+    assert not env_file.exists()
+    combined = str(exc_info.value) + caplog.text + capsys.readouterr().out
+    assert bad_token not in combined
+    assert PASS_A not in combined
+    assert PUB_KEY not in combined
+
+
+def test_mint_staging_jwts_rejects_missing_sub_missing_exp_expired_and_mismatched_user(
+    monkeypatch, tmp_path, caplog, capsys
+):
+    env_file = tmp_path / "github.env"
+    _configure_env(monkeypatch, env_file)
+    caplog.set_level(logging.DEBUG)
+
+    bad_cases = [
+        (_make_test_jwt(sub=None, exp_offset=3600), {"id": USER_A_ID}, "subject claim"),
+        (_make_test_jwt(sub="   ", exp_offset=3600), {"id": USER_A_ID}, "subject claim"),
+        (_make_test_jwt(sub=USER_A_ID, exp_offset=None), {"id": USER_A_ID}, "expiry claim"),
+        (_make_test_jwt(sub=USER_A_ID, exp_offset=-60), {"id": USER_A_ID}, "expired"),
+        (_make_test_jwt(sub=USER_A_ID, exp_offset=3600), {"id": USER_B_ID}, "Mismatched user identity"),
+        (_make_test_jwt(sub=USER_A_ID, exp_offset=3600), {}, "did not include a user ID"),
+    ]
+
+    for bad_tok, user_obj, expected_match in bad_cases:
+        def _post_case(url: str, *, _tok=bad_tok, _u=user_obj, **_kw):
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"access_token": _tok, "user": _u},
+            )
+
+        with (
+            patch("backend.staging_auth.requests.post", side_effect=_post_case),
+            pytest.raises(staging_auth.StagingAuthError, match=expected_match) as exc_info,
+        ):
+            staging_auth.mint_and_export_staging_jwts()
+
+        assert not env_file.exists()
+        combined = str(exc_info.value) + caplog.text + capsys.readouterr().out
+        assert bad_tok not in combined
+        assert PASS_A not in combined
+        assert PUB_KEY not in combined

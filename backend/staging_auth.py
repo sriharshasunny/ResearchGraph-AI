@@ -1,9 +1,11 @@
 """Runtime authentication helper for minting non-production staging test-user JWTs in CI."""
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 from urllib.parse import urlparse
 import uuid
@@ -64,9 +66,17 @@ def _normalize_user_id(raw_id: Any, *, label: str) -> str:
         return candidate
 
 
-def _extract_token_claims(access_token: str) -> dict[str, Any]:
-    if access_token.count(".") != 2:
-        return {}
+def _extract_token_claims(access_token: str, *, label: str) -> dict[str, Any]:
+    segments = access_token.split(".")
+    if len(segments) != 3 or any(not seg or any(ch.isspace() for ch in seg) for seg in segments):
+        raise StagingAuthError(f"Authentication response for {label} did not contain a 3-segment JWT access token.")
+    try:
+        header = jwt.get_unverified_header(access_token)
+    except PyJWTError as exc:
+        raise StagingAuthError(f"Authentication response for {label} contained a malformed JWT header or payload.") from exc
+    if not isinstance(header, dict) or not isinstance(header.get("alg"), str) or not header["alg"].strip():
+        raise StagingAuthError(f"Authentication response for {label} contained an invalid JWT header.")
+
     try:
         decoded = jwt.decode(
             access_token,
@@ -78,9 +88,22 @@ def _extract_token_claims(access_token: str) -> dict[str, Any]:
                 "verify_aud": False,
             },
         )
-        return decoded if isinstance(decoded, dict) else {}
     except PyJWTError as exc:
-        raise StagingAuthError("Authentication response contained a malformed JWT access token.") from exc
+        raise StagingAuthError(f"Authentication response for {label} contained a malformed JWT payload.") from exc
+    if not isinstance(decoded, dict):
+        raise StagingAuthError(f"Authentication response for {label} contained an invalid JWT claims object.")
+
+    exp_raw = decoded.get("exp")
+    if isinstance(exp_raw, bool) or not isinstance(exp_raw, (int, float)) or not math.isfinite(float(exp_raw)):
+        raise StagingAuthError(f"Authentication access token for {label} is missing a valid expiry claim.")
+    if float(exp_raw) <= time.time():
+        raise StagingAuthError(f"Authentication access token for {label} is expired.")
+
+    sub_raw = decoded.get("sub")
+    if not isinstance(sub_raw, str) or not sub_raw.strip():
+        raise StagingAuthError(f"Authentication access token for {label} is missing a subject claim.")
+
+    return decoded
 
 
 def authenticate_staging_user(
@@ -138,23 +161,20 @@ def authenticate_staging_user(
     if "\n" in access_token or "\r" in access_token:
         raise StagingAuthError(f"Staging authentication access_token for {label} contains invalid line breaks.")
 
-    claims = _extract_token_claims(access_token)
-    user_obj = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+    claims = _extract_token_claims(access_token, label=label)
+    user_obj = payload.get("user")
+    if not isinstance(user_obj, dict):
+        raise StagingAuthError(f"Staging authentication response for {label} did not include a user object.")
     if claims.get("is_anonymous") is True or user_obj.get("is_anonymous") is True:
         raise StagingAuthError(f"Staging test account {label} must not be an anonymous user.")
 
-    sub_raw = claims.get("sub")
-    user_raw = user_obj.get("id")
-    sub_id = _normalize_user_id(sub_raw, label=label) if str(sub_raw or "").strip() else None
-    body_id = _normalize_user_id(user_raw, label=label) if str(user_raw or "").strip() else None
-    if sub_id and body_id and sub_id != body_id:
+    sub_id = _normalize_user_id(claims.get("sub"), label=label)
+    body_id = _normalize_user_id(user_obj.get("id"), label=label)
+    if sub_id != body_id:
         raise StagingAuthError(f"Mismatched user identity returned for {label}.")
-    user_id = sub_id or body_id
-    if not user_id:
-        raise StagingAuthError(f"Staging authentication response for {label} did not expose a user ID.")
 
     # Never retain or return refresh_token.
-    return access_token, user_id
+    return access_token, sub_id
 
 
 def mint_and_export_staging_jwts(*, github_env_path: str | Path | None = None) -> tuple[str, str]:
