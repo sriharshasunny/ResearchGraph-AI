@@ -84,6 +84,22 @@ jobs:
         run: |
           python -m pip check
           python -c "import psycopg"
+      - name: Mint staging test user JWTs at runtime
+        env:
+          APP_ENV: staging
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_USER_A_EMAIL: ${{ secrets.TEST_SUPABASE_USER_A_EMAIL }}
+          TEST_SUPABASE_USER_A_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_A_PASSWORD }}
+          TEST_SUPABASE_USER_B_EMAIL: ${{ secrets.TEST_SUPABASE_USER_B_EMAIL }}
+          TEST_SUPABASE_USER_B_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_B_PASSWORD }}
+        run: |
+          if [ -z "${RG_STAGING_PROJECT_ALLOWLIST:-}" ]; then
+            echo "::error::RG_STAGING_PROJECT_ALLOWLIST secret must be set and non-empty for live staging tests."
+            exit 1
+          fi
+          python -m backend.staging_auth
       - name: Enforce mandatory non-production staging target and preflight
         env:
           APP_ENV: staging
@@ -94,8 +110,6 @@ jobs:
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          TEST_SUPABASE_USER_A_JWT: ${{ secrets.TEST_SUPABASE_USER_A_JWT }}
-          TEST_SUPABASE_USER_B_JWT: ${{ secrets.TEST_SUPABASE_USER_B_JWT }}
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
@@ -125,8 +139,6 @@ jobs:
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          TEST_SUPABASE_USER_A_JWT: ${{ secrets.TEST_SUPABASE_USER_A_JWT }}
-          TEST_SUPABASE_USER_B_JWT: ${{ secrets.TEST_SUPABASE_USER_B_JWT }}
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}

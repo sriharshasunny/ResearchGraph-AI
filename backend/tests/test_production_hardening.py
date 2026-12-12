@@ -724,8 +724,18 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
     assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 2
     assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 2
-    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 2
-    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 2
+    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 3
+    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 3
+    assert "secrets.TEST_SUPABASE_USER_A_JWT" not in ci_yml
+    assert "secrets.TEST_SUPABASE_USER_B_JWT" not in ci_yml
+    for secret_name in (
+        "secrets.TEST_SUPABASE_USER_A_EMAIL",
+        "secrets.TEST_SUPABASE_USER_A_PASSWORD",
+        "secrets.TEST_SUPABASE_USER_B_EMAIL",
+        "secrets.TEST_SUPABASE_USER_B_PASSWORD",
+    ):
+        assert secret_name in ci_yml
+    assert "python -m backend.staging_auth" in ci_yml
 
     env_example = (root / ".env.example").read_text(encoding="utf-8")
     assert "uhwsbovuzmwvbgrynfiy" not in env_example
