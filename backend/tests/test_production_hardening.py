@@ -1333,3 +1333,43 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
     assert pg_net["network_failure"] is True
     assert pg_net["state"] == "network_failure"
     assert "supabase_postgrest" in res_net.json()["failing_dependencies"]
+
+
+def test_supabase_postgrest_readiness_recognizes_42p01_undefined_table(monkeypatch, tmp_path):
+    _mock_production_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("NEO4J_REQUIRED", "false")
+    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    client = TestClient(main.app, raise_server_exceptions=False)
+    fake_coll = SimpleNamespace(_client=SimpleNamespace(heartbeat=lambda: 1))
+
+    def _pg_42p01_get(url: str, **_kw):
+        if url.endswith("/.well-known/jwks.json"):
+            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
+        if "/rest/v1/papers" in url:
+            return _fake_http_response(
+                404,
+                {
+                    "code": "42P01",
+                    "message": "relation public.papers does not exist",
+                },
+            )
+        raise AssertionError(url)
+
+    with (
+        patch("backend.pipeline.requests.get", side_effect=_pg_42p01_get),
+        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+    ):
+        res = client.get("/api/health/ready")
+
+    assert res.status_code == 503
+    body = res.json()
+    assert "supabase_postgrest" in body["failing_dependencies"]
+    pg = body["services"]["supabase_postgrest"]
+    assert pg["api_gateway_reachable"] is True
+    assert pg["postgrest_reachable"] is True
+    assert pg["auth_failed"] is False
+    assert pg["permission_denied"] is False
+    assert pg["network_failure"] is False
+    assert pg["available"] is False
+    assert pg["state"] == "postgrest_error"

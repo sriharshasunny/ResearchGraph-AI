@@ -7617,7 +7617,9 @@ def _check_supabase_postgrest_readiness(cfg: AppSettings) -> dict[str, Any]:
             "available": False,
             "required": strict,
             "api_gateway_reachable": True,
-            "postgrest_reachable": code.startswith("PGRST"),
+            "postgrest_reachable": (
+                code.startswith("PGRST") or code == "42P01"
+            ),
             "auth_failed": False,
             "permission_denied": False,
             "network_failure": False,
