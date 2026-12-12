@@ -850,13 +850,63 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
             file_path=temp_path,
         )
         uploaded = True
-        # User B must be blocked by Storage RLS when trying to read or delete User A's path
-        with pytest.raises((paper_identity.IdentityAuthenticationError, private_assets.PrivateAssetNotFoundError, private_assets.PrivateAssetValidationError)):
-            private_assets.download_private_pdf_to_temp(
-                auth.AuthenticatedCaller(user_id=uid_b, access_token=jwt_b),
-                bucket=private_assets.PRIVATE_STORAGE_BUCKET,
-                object_path=obj_path,
-            )
+
+        # Owner A can read the uploaded object through the application storage helper.
+        owner_copy = private_assets.download_private_pdf_to_temp(
+            caller_a,
+            bucket=private_assets.PRIVATE_STORAGE_BUCKET,
+            object_path=obj_path,
+        )
+        try:
+            assert owner_copy.read_bytes() == pdf_bytes
+        finally:
+            owner_copy.unlink(missing_ok=True)
+
+        # Bypass application path validation and exercise Supabase Storage RLS directly.
+        storage_read_url = private_assets._storage_object_url(
+            url,
+            private_assets.PRIVATE_STORAGE_BUCKET,
+            obj_path,
+            mode="authenticated",
+        )
+        user_b_headers = {
+            "apikey": key,
+            "Authorization": f"Bearer {jwt_b}",
+        }
+        denied_read = private_assets.requests.get(
+            storage_read_url,
+            headers=user_b_headers,
+            timeout=(5, 20),
+        )
+        assert denied_read.status_code in (401, 403, 404), (
+            "Supabase Storage allowed or failed to reject User B's cross-owner read."
+        )
+
+        storage_delete_url = private_assets._storage_object_url(
+            url,
+            private_assets.PRIVATE_STORAGE_BUCKET,
+            obj_path,
+            mode="object",
+        )
+        denied_delete = private_assets.requests.delete(
+            storage_delete_url,
+            headers=user_b_headers,
+            timeout=(5, 20),
+        )
+        assert denied_delete.status_code in (401, 403, 404), (
+            "Supabase Storage allowed or failed to reject User B's cross-owner delete."
+        )
+
+        # A must retain access after B's denied read/delete attempts.
+        owner_copy_after_denial = private_assets.download_private_pdf_to_temp(
+            caller_a,
+            bucket=private_assets.PRIVATE_STORAGE_BUCKET,
+            object_path=obj_path,
+        )
+        try:
+            assert owner_copy_after_denial.read_bytes() == pdf_bytes
+        finally:
+            owner_copy_after_denial.unlink(missing_ok=True)
     finally:
         temp_path.unlink(missing_ok=True)
         if uploaded:
