@@ -721,6 +721,15 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "backend/tests/test_production_hardening.py" in ci_yml
     assert "REQUIRE_LIVE_IDENTITY_TESTS" in ci_yml
     assert "assert_no_junit_skips" in ci_yml
+    assert "image: chromadb/chroma:1.6.0" in ci_yml
+    assert "Wait for temporary ChromaDB service" in ci_yml
+    assert ci_yml.count("          CHROMA_HOST: 127.0.0.1") == 2
+    assert ci_yml.count('          CHROMA_PORT: "8000"') == 2
+    assert ci_yml.count('          CHROMA_SSL: "false"') == 2
+    assert "secrets.CHROMA_API_KEY" not in ci_yml
+    assert "secrets.CHROMA_TENANT" not in ci_yml
+    assert "secrets.CHROMA_DATABASE" not in ci_yml
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.run_live_staging_tests == true" in ci_yml
     assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
     assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 2
     assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 2
