@@ -873,13 +873,35 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
             "apikey": key,
             "Authorization": f"Bearer {jwt_b}",
         }
+
+        def _is_storage_access_denied(response) -> bool:
+            if response.status_code in (401, 403, 404):
+                return True
+            if response.status_code != 400:
+                return False
+            try:
+                body = response.json()
+            except ValueError:
+                return False
+            if not isinstance(body, dict):
+                return False
+            embedded_status = str(body.get("statusCode") or body.get("httpStatusCode") or "")
+            error_code = str(body.get("code") or body.get("error") or "").strip().lower()
+            message = str(body.get("message") or "").strip().lower()
+            return (
+                embedded_status in {"401", "403", "404"}
+                or error_code in {"accessdenied", "unauthorized", "not_found"}
+                or "row-level security" in message
+                or "access denied" in message
+            )
+
         denied_read = private_assets.requests.get(
             storage_read_url,
             headers=user_b_headers,
             timeout=(5, 20),
         )
-        assert denied_read.status_code in (401, 403, 404), (
-            "Supabase Storage allowed or failed to reject User B's cross-owner read."
+        assert _is_storage_access_denied(denied_read), (
+            "Supabase Storage did not return a recognized access-denial response for User B's cross-owner read."
         )
 
         storage_delete_url = private_assets._storage_object_url(
@@ -893,8 +915,8 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
             headers=user_b_headers,
             timeout=(5, 20),
         )
-        assert denied_delete.status_code in (401, 403, 404), (
-            "Supabase Storage allowed or failed to reject User B's cross-owner delete."
+        assert _is_storage_access_denied(denied_delete), (
+            "Supabase Storage did not return a recognized access-denial response for User B's cross-owner delete."
         )
 
         # A must retain access after B's denied read/delete attempts.
