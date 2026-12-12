@@ -70,6 +70,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live_staging_tests == true
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      chroma:
+        image: chromadb/chroma:1.6.0
+        ports:
+          - 8000:8000
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -84,6 +89,41 @@ jobs:
         run: |
           python -m pip check
           python -c "import psycopg"
+      - name: Wait for temporary ChromaDB service
+        run: |
+          python - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "http://127.0.0.1:8000"
+          paths = ("/api/v2/heartbeat", "/api/v1/heartbeat")
+          deadline = time.monotonic() + 120
+          last_error = "not reachable yet"
+          ready = False
+          while time.monotonic() < deadline:
+              for path in paths:
+                  try:
+                      with urllib.request.urlopen(base + path, timeout=3) as response:
+                          payload = json.loads(response.read().decode("utf-8"))
+                          if response.status == 200 and "nanosecond heartbeat" in payload:
+                              print(f"ChromaDB is ready at {path}.")
+                              ready = True
+                              break
+                          last_error = f"unexpected heartbeat payload at {path}"
+                  except urllib.error.HTTPError as exc:
+                      last_error = f"HTTP {exc.code} at {path}"
+                      if path == paths[0] and exc.code in (404, 410):
+                          continue
+                  except Exception as exc:
+                      last_error = type(exc).__name__
+              if ready:
+                  break
+              time.sleep(2)
+          if not ready:
+              raise SystemExit(f"ChromaDB did not become ready within 120 seconds: {last_error}")
+          PY
       - name: Mint staging test user JWTs at runtime
         env:
           APP_ENV: staging
@@ -114,9 +154,9 @@ jobs:
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-          CHROMA_API_KEY: ${{ secrets.CHROMA_API_KEY }}
-          CHROMA_TENANT: ${{ secrets.CHROMA_TENANT }}
-          CHROMA_DATABASE: ${{ secrets.CHROMA_DATABASE }}
+          CHROMA_HOST: 127.0.0.1
+          CHROMA_PORT: "8000"
+          CHROMA_SSL: "false"
           EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
@@ -143,9 +183,9 @@ jobs:
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-          CHROMA_API_KEY: ${{ secrets.CHROMA_API_KEY }}
-          CHROMA_TENANT: ${{ secrets.CHROMA_TENANT }}
-          CHROMA_DATABASE: ${{ secrets.CHROMA_DATABASE }}
+          CHROMA_HOST: 127.0.0.1
+          CHROMA_PORT: "8000"
+          CHROMA_SSL: "false"
           EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
