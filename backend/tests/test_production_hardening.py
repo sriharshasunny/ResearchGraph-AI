@@ -783,6 +783,7 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         "TEST_NEO4J_URI",
         "TEST_NEO4J_USER",
         "TEST_NEO4J_PASSWORD",
+        "CHROMA_HOST",
         "EMBEDDING_API_KEY",
         "LLM_API_KEY",
         "OPENAI_API_KEY",
@@ -793,8 +794,10 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         test_staging_validation.test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monkeypatch)
     with pytest.raises(BaseException, match="TEST_NEO4J"):
         test_staging_validation.test_live_staging_neo4j_connectivity_and_constraints(monkeypatch)
+    with pytest.raises(BaseException, match="CHROMA_HOST"):
+        test_staging_validation.test_live_staging_chromadb_vector_roundtrip()
     with pytest.raises(BaseException, match="EMBEDDING_API_KEY"):
-        test_staging_validation.test_live_staging_external_embeddings_smoke()
+        test_staging_validation.test_live_staging_external_ai_provider_smoke()
 
 
 def test_readiness_chroma_hang_times_out_promptly(monkeypatch, tmp_path):
