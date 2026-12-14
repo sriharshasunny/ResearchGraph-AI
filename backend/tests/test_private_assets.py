@@ -32,6 +32,35 @@ FOLDER_B = "44444444-4444-4444-8444-444444444444"
 client = TestClient(main.app, raise_server_exceptions=False)
 
 
+def test_pdf_frontmatter_extracts_explicit_abstract_with_page_provenance():
+    abstract, provenance = private_assets.extract_abstract_from_pdf_pages([
+        {"page": 2, "text": "ABSTRACT\nWe introduce a verified framework for robust retrieval across multiple research documents. "
+         "Our evaluation measures accuracy and citation support across a carefully curated benchmark.\n"
+         "Keywords: retrieval, provenance\n1. Introduction"}
+    ])
+    assert abstract and "verified framework" in abstract
+    assert provenance == {"page": 2, "section": "Abstract", "source": "pdf_text"}
+
+
+def test_pdf_frontmatter_does_not_invent_abstract_and_filters_non_person_authors():
+    abstract, provenance = private_assets.extract_abstract_from_pdf_pages([
+        "A Study of Retrieval\nResearchGraph AI Authors\nDepartment of Computer Science\nIntroduction\n"
+        "This paper studies methods without an explicit abstract section."
+    ])
+    assert abstract is None and provenance is None
+    assert private_assets.filter_verified_author_names([
+        "Microsoft Word", "Authors", "Department of Computer Science", "Alice Smith", "Bob Jones"
+    ]) == ["Alice Smith", "Bob Jones"]
+
+
+def test_pdf_frontmatter_extracts_multiple_individual_authors():
+    names = private_assets.extract_authors_from_pdf_text(
+        "A Study of Retrieval\nAlice Smith1, Bob Jones2, and Carol Doe3\nUniversity of Example\nAbstract\n"
+        "We study evidence-grounded retrieval in a research corpus."
+    )
+    assert names == ["Alice Smith", "Bob Jones", "Carol Doe"]
+
+
 def _make_valid_pdf_bytes(text: str | None = None) -> bytes:
     """Build a valid single-page PDF 1.4 document parseable by pypdf(strict=True)."""
     body_text = text or (
@@ -435,7 +464,11 @@ def test_private_upload_auth_validation_identity_checksum_and_rollback(monkeypat
     scheduled: list[dict] = []
     monkeypatch.setattr(main, "ingest_paper", lambda owner_id, paper_id, **kwargs: scheduled.append({"owner_id": owner_id, "paper_id": paper_id, **kwargs}))
 
-    valid_pdf = _make_valid_pdf_bytes()
+    abstract_fixture = (
+        "ABSTRACT This paper presents an evidence-grounded retrieval system for private research documents. "
+        "We evaluate citation accuracy and passage provenance across a representative multi-paper benchmark."
+    )
+    valid_pdf = _make_valid_pdf_bytes(abstract_fixture)
     headers_a = {"Authorization": "Bearer token-a"}
     headers_b = {"Authorization": "Bearer token-b"}
 
@@ -533,6 +566,8 @@ def test_private_upload_auth_validation_identity_checksum_and_rollback(monkeypat
     assert body1["paper"]["access_type"] == "private_upload"
     assert body1["paper"]["open_access"] is False
     assert body1["paper"]["doi"] is None
+    assert "evidence-grounded retrieval system" in body1["paper"]["abstract"]
+    assert body1["paper"]["abstract_provenance"] == {"page": 1, "section": "Abstract", "source": "pdf_text"}
     assert body1["asset"]["storage_path"].startswith(f"{USER_A}/{p1_id}/")
     assert body1["asset"]["file_name"] == "Study File.pdf"
     assert body1["asset"]["checksum_sha256"] == hashlib.sha256(valid_pdf).hexdigest()

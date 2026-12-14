@@ -1561,7 +1561,8 @@ async def workspace_papers_upload(
             for a in (authors or "").split(",")
             if a.strip()
         ] or list(staged.authors_hint)
-        cleaned_abstract = (abstract.strip()[:20000] if isinstance(abstract, str) and abstract.strip() else None)
+        explicit_abstract = abstract.strip()[:20000] if isinstance(abstract, str) and abstract.strip() else None
+        cleaned_abstract = explicit_abstract or staged.abstract_hint
 
         raw_identifier_input = (
             (doi.strip() if isinstance(doi, str) and doi.strip() else None)
@@ -1591,6 +1592,7 @@ async def workspace_papers_upload(
             access_type="private_upload",
             metadata={
                 "authors": [{"name": a, "id": None} for a in parsed_authors],
+                **({"abstract_provenance": staged.abstract_provenance} if not explicit_abstract and staged.abstract_provenance else {}),
                 **({"doi": doi_str} if doi_str else {}),
                 "private_upload": True,
             },

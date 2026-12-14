@@ -462,7 +462,7 @@ export const ingestPaper = (paperId: string) => backendRequest<IngestionStatus>(
 export const getPaperIngestionStatus = (paperId: string) => backendRequest<IngestionStatus>(`/api/paper-status?paper_id=${encodeURIComponent(paperId)}`);
 
 export const getPaperDetails = async (paperId: string): Promise<Paper> => {
-  const data = await backendRequest<{ id: string; title: string; authors: Array<string | { name: string }>; abstract?: string; year?: number; doi?: string; venue?: string; source?: string; source_url?: string; pdf_url?: string; open_access?: boolean }>(`/api/paper?id=${encodeURIComponent(paperId)}`);
+  const data = await backendRequest<{ id: string; title: string; authors: Array<string | { name: string }>; abstract?: string; abstract_provenance?: Paper['abstractProvenance']; year?: number; doi?: string; venue?: string; source?: string; source_url?: string; pdf_url?: string; open_access?: boolean }>(`/api/paper?id=${encodeURIComponent(paperId)}`);
   return {
     id: data.id,
     title: data.title,
@@ -470,7 +470,8 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
     year: data.year || 0,
     citations: 0,
     citationCountAvailable: false,
-    abstract: data.abstract || 'Abstract not available.',
+    abstract: data.abstract || '',
+    abstractProvenance: data.abstract_provenance,
     venue: data.venue,
     doi: data.doi,
     source: data.source,
@@ -820,10 +821,12 @@ export const fetchAuthorizedPdfBlob = async (
 
 export interface PaperChunkSummary {
   id?: string;
+  chunk_id?: string;
   chunk_index?: number;
   page?: number | null;
   section?: string | null;
   text: string;
+  metadata?: { chunk_index?: number; page?: number | null; section?: string | null };
 }
 
 export const getPaperChunks = (paperId: string, limit = 25) =>

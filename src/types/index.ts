@@ -5,6 +5,7 @@ export interface Paper {
   year: number;
   citations: number;
   abstract: string;
+  abstractProvenance?: { page?: number; section?: string; source?: string };
   venue?: string;
   doi?: string;
   url?: string;

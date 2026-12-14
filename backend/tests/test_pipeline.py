@@ -98,6 +98,28 @@ def test_embedding_provider_rejects_non_vector_response(monkeypatch):
         provider.embed(["synthetic"])
 
 
+def test_cross_paper_backfill_keeps_each_selected_paper_and_published_generation(monkeypatch):
+    p1, p2 = "paper-a", "paper-b"
+    monkeypatch.setattr(pipeline, "_published_vector_generations_for_papers", lambda _owner, ids: [(p, f"{p}-v1") for p in ids])
+    monkeypatch.setattr(pipeline, "_query_chunks", lambda *_a, **_kw: [{
+        "chunk_id": "a-1", "text": "Evidence from paper A.",
+        "metadata": {"owner_id": USER_A, "paper_uuid": p1, "generation_id": "paper-a-v1"},
+    }])
+
+    def backfill(_owner, pid, limit=3):
+        if pid == p2:
+            return [
+                {"chunk_id": "b-1", "text": "Evidence from paper B.", "metadata": {"owner_id": USER_A, "paper_uuid": p2, "generation_id": "paper-b-v1"}},
+                {"chunk_id": "b-stale", "text": "Stale evidence.", "metadata": {"owner_id": USER_A, "paper_uuid": p2, "generation_id": "paper-b-old"}},
+                {"chunk_id": "b-cross", "text": "Cross-paper leak.", "metadata": {"owner_id": USER_A, "paper_uuid": p1, "generation_id": "paper-a-v1"}},
+            ]
+        return []
+
+    monkeypatch.setattr(pipeline, "get_paper_chunks", backfill)
+    rows = pipeline._gather_rag_chunks_for_papers(USER_A, [p1, p2], "compare", per_paper_limit=1)
+    assert [(row["metadata"]["paper_uuid"], row["chunk_id"]) for row in rows] == [(p1, "a-1"), (p2, "b-1")]
+
+
 def _seed_published_vector_status(
     owner_id: str,
     paper_uuid: str,
@@ -2960,24 +2982,24 @@ def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsist
             {
                 "chunk_id": "c-1",
                 "text": "However, GraphRAG suffers from a limitation in latency on large graphs.",
-                "metadata": {"paper_uuid": paper_1, "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
+                "metadata": {"owner_id": USER_A, "paper_uuid": paper_1, "generation_id": "vec-current", "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
             },
             {
                 "chunk_id": "c-1",  # duplicate chunk_id
                 "text": "However, GraphRAG suffers from a limitation in latency on large graphs.",
-                "metadata": {"paper_uuid": paper_1, "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
+                "metadata": {"owner_id": USER_A, "paper_uuid": paper_1, "generation_id": "vec-current", "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
             },
             {
                 "chunk_id": "c-1-copy",  # distinct id, identical text
                 "text": "However,   GraphRAG suffers from a limitation in latency on large graphs.",
-                "metadata": {"paper_uuid": paper_1, "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
+                "metadata": {"owner_id": USER_A, "paper_uuid": paper_1, "generation_id": "vec-current", "page": 4, "section": "Limitations", "doi": "10.1000/p1"},
             },
         ],
         paper_2: [
             {
                 "chunk_id": "c-2",
                 "text": "In contrast, dense retrieval outperforms sparse indexing on recall.",
-                "metadata": {"paper_uuid": paper_2, "page": 2, "section": "Experiments", "doi": "10.1000/p2"},
+                "metadata": {"owner_id": USER_A, "paper_uuid": paper_2, "generation_id": "vec-2", "page": 2, "section": "Experiments", "doi": "10.1000/p2"},
             },
         ],
     }
@@ -3009,6 +3031,11 @@ def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsist
         vector_ready=True,
         vector_generation_id="vec-2",
         graph_ready=False,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_published_vector_generations_for_papers",
+        lambda _owner, ids: [(pid, {paper_1: "vec-current", paper_2: "vec-2"}[pid]) for pid in ids if pid in {paper_1, paper_2}],
     )
     monkeypatch.setattr(
         pipeline,

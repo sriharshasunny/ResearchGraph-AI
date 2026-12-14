@@ -997,7 +997,22 @@ def stored_paper_to_metadata_dict(
         "manual_upload": "Manual Upload",
     }.get(stored.source_provider, stored.source_provider or "other")
 
-    return {
+    raw_abstract_provenance = meta.get("abstract_provenance")
+    abstract_provenance: dict[str, Any] | None = None
+    if isinstance(raw_abstract_provenance, dict):
+        raw_page = raw_abstract_provenance.get("page")
+        raw_section = raw_abstract_provenance.get("section")
+        if (
+            isinstance(raw_page, int)
+            and not isinstance(raw_page, bool)
+            and raw_page > 0
+            and isinstance(raw_section, str)
+            and raw_section.strip()
+            and raw_abstract_provenance.get("source") == "pdf_text"
+        ):
+            abstract_provenance = {"page": raw_page, "section": raw_section[:80], "source": "pdf_text"}
+
+    result = {
         "id": ext_id,
         "external_id": ext_id,
         "internal_paper_id": str(stored.paper_id),
@@ -1017,6 +1032,9 @@ def stored_paper_to_metadata_dict(
         "ids": preserved_ids,
         "identifiers": serialize_identifier_records(identifiers, default_provider=stored.source_provider),
     }
+    if abstract_provenance:
+        result["abstract_provenance"] = abstract_provenance
+    return result
 
 
 def _parse_workspace_row(

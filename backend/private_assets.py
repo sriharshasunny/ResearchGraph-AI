@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import quote, unquote
 import uuid
 
@@ -123,6 +123,8 @@ class StagedPdfUpload:
     title_hint: str | None = None
     authors_hint: tuple[str, ...] = ()
     preview_text: str = ""
+    abstract_hint: str | None = None
+    abstract_provenance: dict[str, Any] | None = None
 
     def cleanup(self) -> None:
         if self.temp_path and self.temp_path.exists():
@@ -214,8 +216,194 @@ def validate_private_storage_path(
     return f"{seg_owner}/{seg_paper}/{parts[2].lower()}"
 
 
-def _inspect_pdf_file(temp_path: Path) -> tuple[int, str | None, tuple[str, ...], str]:
-    """Validate PDF signature, pypdf structure, non-encrypted state, and extract sample metadata."""
+_GENERIC_AUTHOR_LABELS = frozenset({
+    "author",
+    "authors",
+    "the author",
+    "the authors",
+    "unknown",
+    "anonymous",
+    "anon",
+    "admin",
+    "administrator",
+    "user",
+    "owner",
+    "default",
+    "guest",
+    "test",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "latex",
+    "overleaf",
+    "microsoft",
+    "microsoft word",
+    "word",
+    "adobe",
+    "adobe acrobat",
+    "acrobat",
+    "google docs",
+    "pandoc",
+    "pypdf",
+    "reportlab",
+    "editorial board",
+    "researchgraph ai",
+    "researchgraph ai authors",
+})
+_NON_PERSON_AUTHOR_RE = re.compile(
+    r"(?:\bauthors?\b|\bteam\b|\bgroup\b|\bconsortium\b|\bcommittee\b|\beditorial\b|"
+    r"\buniversity\b|\bcollege\b|\binstitute\b|\bdepartment\b|\bfaculty\b|\blaboratory\b|"
+    r"\bschool\s+of\b|\bcenter\s+for\b|\bcentre\s+for\b|https?://|www\.|@|\d)",
+    re.I,
+)
+_PERSON_TOKEN_RE = re.compile(r"^[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'.-]*$")
+_FRONTMATTER_STOP_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+|[IVX]+\.\s+)?(?:abstract|summary|keywords|index\s+terms|introduction|background)\b",
+    re.I,
+)
+_ABSTRACT_START_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[IVX]+\.\s+)?(?:abstract|summary)\b[\s:—–-]*", re.I)
+_POST_ABSTRACT_STOP_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+|[IVX]+\.\s+)?(?:keywords|key\s+words|index\s+terms|introduction|background|related\s+work|methodology|methods?|overview|preliminaries|theoretical\s+framework)\b",
+    re.I,
+)
+
+
+def is_plausible_individual_author_name(
+    candidate: str,
+    *,
+    allow_single_token: bool = False,
+) -> bool:
+    """Reject generic labels, placeholders, tools, emails, and affiliations while keeping individual person names."""
+    cleaned = " ".join(str(candidate or "").replace("\u00a0", " ").split()).strip(" ,;:-•*")
+    min_len = 2 if allow_single_token else 3
+    if len(cleaned) < min_len or len(cleaned) > 80:
+        return False
+    lowered = cleaned.casefold()
+    if lowered in _GENERIC_AUTHOR_LABELS or lowered.endswith(" authors"):
+        return False
+    if _NON_PERSON_AUTHOR_RE.search(cleaned):
+        return False
+    tokens = [tok for tok in cleaned.split() if tok]
+    min_tokens = 1 if allow_single_token else 2
+    if len(tokens) < min_tokens or len(tokens) > 6:
+        return False
+    return all(_PERSON_TOKEN_RE.match(tok) for tok in tokens)
+
+
+def filter_verified_author_names(
+    raw_candidates: Sequence[Any],
+    *,
+    allow_single_token: bool = False,
+) -> list[str]:
+    """Return deduplicated individual author names, dropping generic PDF metadata strings."""
+    kept: list[str] = []
+    seen: set[str] = set()
+    for item in raw_candidates:
+        raw_name = item.get("name") if isinstance(item, dict) else str(item or "")
+        cleaned = " ".join(str(raw_name or "").replace("\u00a0", " ").split()).strip(" ,;:-")
+        if not is_plausible_individual_author_name(cleaned, allow_single_token=allow_single_token):
+            continue
+        fold = cleaned.casefold()
+        if fold not in seen:
+            seen.add(fold)
+            kept.append(cleaned[:120])
+    return kept
+
+
+def extract_authors_from_pdf_text(
+    pages_or_first_page: Sequence[Any] | str,
+    *,
+    title_hint: str | None = None,
+) -> list[str]:
+    """Extract plausible individual author names from front-matter lines above Abstract/Introduction."""
+    if isinstance(pages_or_first_page, str):
+        first_text = pages_or_first_page
+    elif pages_or_first_page:
+        first_item = pages_or_first_page[0]
+        first_text = str(first_item.get("text") if isinstance(first_item, dict) else first_item or "")
+    else:
+        return []
+
+    title_norm = " ".join(str(title_hint or "").split()).casefold()
+    front_lines: list[str] = []
+    for raw_ln in first_text.splitlines()[:40]:
+        ln = " ".join(raw_ln.split()).strip()
+        if not ln:
+            continue
+        if _FRONTMATTER_STOP_RE.match(ln):
+            break
+        front_lines.append(ln)
+
+    if not front_lines:
+        return []
+
+    # Skip leading title line(s) before looking for author lines.
+    candidate_lines: list[str] = []
+    for idx, ln in enumerate(front_lines):
+        if idx == 0 and (not title_norm or ln.casefold() in title_norm or title_norm in ln.casefold()):
+            continue
+        if _NON_PERSON_AUTHOR_RE.search(ln) and "," not in ln and " and " not in ln.lower():
+            continue
+        candidate_lines.append(ln)
+
+    parsed: list[str] = []
+    for ln in candidate_lines[:10]:
+        # Strip inline superscript footnote markers (e.g., "Alice Smith1*, Bob Jones2")
+        stripped = re.sub(r"(?<=[A-Za-zÀ-ÖØ-öø-ÿ])[\d*†‡§]+(?=[,\s;&]|$)", "", ln)
+        stripped = re.sub(r"\band\b|&", ",", stripped, flags=re.I)
+        for part in re.split(r"[,;|\n]", stripped):
+            part_clean = " ".join(part.split()).strip(" .,-*†‡§")
+            if is_plausible_individual_author_name(part_clean):
+                parsed.append(part_clean)
+    return filter_verified_author_names(parsed)[:12]
+
+
+def extract_abstract_from_pdf_pages(
+    pages: Sequence[dict[str, Any] | str],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Identify an explicit Abstract section from early PDF pages with page/section provenance."""
+    for idx, entry in enumerate(list(pages)[:3]):
+        page_num = entry.get("page", idx + 1) if isinstance(entry, dict) else idx + 1
+        raw_text = str(entry.get("text") if isinstance(entry, dict) else entry or "")
+        if not raw_text.strip():
+            continue
+        lines = raw_text.splitlines()
+        for line_idx, raw_ln in enumerate(lines):
+            ln = " ".join(raw_ln.split()).strip()
+            if not ln:
+                continue
+            match = _ABSTRACT_START_RE.match(ln)
+            if not match:
+                continue
+            collected: list[str] = []
+            inline_rest = ln[match.end():].strip(" :—–-")
+            if inline_rest:
+                collected.append(inline_rest)
+            for follow in lines[line_idx + 1 : line_idx + 45]:
+                clean_f = " ".join(follow.split()).strip()
+                if not clean_f:
+                    if collected and len(" ".join(collected)) >= 120:
+                        break
+                    continue
+                if _POST_ABSTRACT_STOP_RE.match(clean_f) or (len(clean_f) < 60 and re.match(r"^(?:1\.?\s+|[IVX]+\.\s+)[A-Z]", clean_f)):
+                    break
+                collected.append(clean_f)
+            joined = re.sub(r"-\s+", "", " ".join(collected))
+            joined = " ".join(joined.split()).strip()
+            if len(joined) >= 60 and len(joined.split()) >= 10:
+                return joined[:6000], {
+                    "page": page_num if isinstance(page_num, int) and not isinstance(page_num, bool) else idx + 1,
+                    "section": "Abstract",
+                    "source": "pdf_text",
+                }
+    return None, None
+
+
+def _inspect_pdf_file_details(
+    temp_path: Path,
+) -> tuple[int, str | None, tuple[str, ...], str, str | None, dict[str, Any] | None]:
+    """Validate PDF signature, pypdf structure, non-encrypted state, and extract verified front matter."""
     try:
         with temp_path.open("rb") as fh:
             header = fh.read(5)
@@ -245,11 +433,13 @@ def _inspect_pdf_file(temp_path: Path) -> tuple[int, str | None, tuple[str, ...]
                 status_code=413,
             )
 
+        sample_pages: list[dict[str, Any]] = []
         sample_chunks: list[str] = []
-        for page in reader.pages[:5]:
+        for idx, page in enumerate(reader.pages[:5], start=1):
             extracted = (page.extract_text() or "").strip()
             if extracted:
                 sample_chunks.append(extracted)
+                sample_pages.append({"page": idx, "text": extracted})
 
         preview_text = re.sub(r"\s+", " ", " ".join(sample_chunks)).strip()[:1200]
 
@@ -261,14 +451,19 @@ def _inspect_pdf_file(temp_path: Path) -> tuple[int, str | None, tuple[str, ...]
             if isinstance(raw_title, str) and raw_title.strip()
             else None
         )
-        authors_hint: tuple[str, ...] = ()
+        raw_meta_authors: list[str] = []
         if isinstance(raw_author, str) and raw_author.strip():
-            authors_hint = tuple(
+            raw_meta_authors = [
                 part.strip()[:120]
                 for part in re.split(r"[,;]", raw_author)
                 if part.strip()
-            )[:12]
-        return page_count, title_hint, authors_hint, preview_text
+            ][:12]
+        verified_authors = filter_verified_author_names(raw_meta_authors)
+        if not verified_authors and sample_pages:
+            verified_authors = extract_authors_from_pdf_text(sample_pages, title_hint=title_hint)
+
+        abstract_hint, abstract_prov = extract_abstract_from_pdf_pages(sample_pages)
+        return page_count, title_hint, tuple(verified_authors), preview_text, abstract_hint, abstract_prov
     except PrivateAssetValidationError:
         raise
     except Exception as exc:
@@ -276,6 +471,12 @@ def _inspect_pdf_file(temp_path: Path) -> tuple[int, str | None, tuple[str, ...]
             "Malformed or unreadable PDF document; text extraction could not verify this file.",
             status_code=422,
         ) from exc
+
+
+def _inspect_pdf_file(temp_path: Path) -> tuple[int, str | None, tuple[str, ...], str]:
+    """Validate PDF signature, pypdf structure, non-encrypted state, and extract sample metadata."""
+    page_count, title_hint, authors_hint, preview_text, _abs, _prov = _inspect_pdf_file_details(temp_path)
+    return page_count, title_hint, authors_hint, preview_text
 
 
 async def stage_and_validate_pdf_upload(upload_file: UploadFile) -> StagedPdfUpload:
@@ -308,7 +509,7 @@ async def stage_and_validate_pdf_upload(upload_file: UploadFile) -> StagedPdfUpl
         if total_bytes == 0:
             raise PrivateAssetValidationError("Uploaded PDF file is empty.", status_code=400)
 
-        page_count, title_hint, authors_hint, preview_text = _inspect_pdf_file(temp_path)
+        page_count, title_hint, authors_hint, preview_text, abstract_hint, abstract_prov = _inspect_pdf_file_details(temp_path)
         return StagedPdfUpload(
             temp_path=temp_path,
             file_name=safe_name,
@@ -319,6 +520,8 @@ async def stage_and_validate_pdf_upload(upload_file: UploadFile) -> StagedPdfUpl
             title_hint=title_hint,
             authors_hint=authors_hint,
             preview_text=preview_text,
+            abstract_hint=abstract_hint,
+            abstract_provenance=abstract_prov,
         )
     except Exception:
         if temp_path is not None:

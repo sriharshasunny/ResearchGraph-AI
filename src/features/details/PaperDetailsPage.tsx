@@ -5,8 +5,8 @@ import {
   GitCompare, Network, Copy, Check, FileText, Share2,
   Sparkles, Tag, BookOpen, Download, ChevronRight, X
 } from 'lucide-react';
-import { fetchAuthorizedPdfBlob, getPaperDetails, getPaperGraph } from '../../services/api';
-import type { ResearchGraph } from '../../services/api';
+import { fetchAuthorizedPdfBlob, getPaperChunks, getPaperDetails, getPaperGraph } from '../../services/api';
+import type { PaperChunkSummary, ResearchGraph } from '../../services/api';
 import type { Paper } from '../../types';
 
 export const PaperDetailsPage: React.FC = () => {
@@ -32,6 +32,10 @@ export const PaperDetailsPage: React.FC = () => {
   const [isCollectionMenuOpen, setIsCollectionMenuOpen] = useState(false);
   const [remotePaper, setRemotePaper] = useState<Paper | null>(null);
   const [paperLoadError, setPaperLoadError] = useState<string | null>(null);
+  const [paperMetadataLoading, setPaperMetadataLoading] = useState(false);
+  const [indexedChunks, setIndexedChunks] = useState<PaperChunkSummary[]>([]);
+  const [chunksLoading, setChunksLoading] = useState(false);
+  const [chunksError, setChunksError] = useState<string | null>(null);
   const [paperGraph, setPaperGraph] = useState<ResearchGraph | null>(null);
   const [graphLoadError, setGraphLoadError] = useState<string | null>(null);
   const [privatePdfUrl, setPrivatePdfUrl] = useState<string | null>(null);
@@ -39,7 +43,9 @@ export const PaperDetailsPage: React.FC = () => {
   const [privatePdfError, setPrivatePdfError] = useState<string | null>(null);
 
   const localPaper = allPapers.find(p => p.id === selectedPaperId);
-  const paper = localPaper || (remotePaper?.id === selectedPaperId ? remotePaper : null);
+  const paper = localPaper && remotePaper?.id === selectedPaperId
+    ? { ...localPaper, ...remotePaper, abstract: remotePaper.abstract || localPaper.abstract }
+    : localPaper || (remotePaper?.id === selectedPaperId ? remotePaper : null);
 
   useEffect(() => {
     return () => {
@@ -74,11 +80,31 @@ export const PaperDetailsPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!selectedPaperId || localPaper) return;
+    if (!selectedPaperId) return;
     let cancelled = false;
+    setPaperMetadataLoading(true);
     setPaperLoadError(null);
-    getPaperDetails(selectedPaperId).then(result => { if (!cancelled) setRemotePaper(result); })
-      .catch(error => { if (!cancelled) setPaperLoadError(error instanceof Error ? error.message : 'Paper metadata could not be loaded.'); });
+    getPaperDetails(selectedPaperId).then(result => {
+      if (!cancelled) {
+        const localAbstract = localPaper?.abstract && !['Private PDF upload.', 'Abstract not available.'].includes(localPaper.abstract.trim())
+          ? localPaper.abstract
+          : '';
+        setRemotePaper(localPaper ? { ...localPaper, ...result, abstract: result.abstract || localAbstract } : result);
+      }
+    }).catch(error => { if (!cancelled) setPaperLoadError(error instanceof Error ? error.message : 'Paper metadata could not be loaded.'); })
+      .finally(() => { if (!cancelled) setPaperMetadataLoading(false); });
+    return () => { cancelled = true; };
+  }, [selectedPaperId, localPaper]);
+
+  useEffect(() => {
+    if (!selectedPaperId || (localPaper && !localPaper.localUpload && localPaper.accessType !== 'private_upload')) return;
+    let cancelled = false;
+    setIndexedChunks([]);
+    setChunksError(null);
+    setChunksLoading(true);
+    getPaperChunks(selectedPaperId, 50).then(result => { if (!cancelled) setIndexedChunks(result.chunks || []); })
+      .catch(error => { if (!cancelled) setChunksError(error instanceof Error ? error.message : 'Indexed passages could not be loaded.'); })
+      .finally(() => { if (!cancelled) setChunksLoading(false); });
     return () => { cancelled = true; };
   }, [selectedPaperId, localPaper]);
 
@@ -487,8 +513,13 @@ export const PaperDetailsPage: React.FC = () => {
                     Abstract
                   </h2>
                   <p className="text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed max-w-[72ch]">
-                    {paper.abstract}
+                  {paper.abstract && !['Private PDF upload.', 'Abstract not available.'].includes(paper.abstract.trim())
+                    ? paper.abstract
+                    : paperMetadataLoading
+                      ? 'Loading verified abstract…'
+                      : 'No explicit abstract was found in the available paper metadata or PDF text.'}
                   </p>
+                  {paper.abstractProvenance && <p className="text-xs text-gray-500">Source: PDF {paper.abstractProvenance.section || 'abstract'}{paper.abstractProvenance.page ? ` · page ${paper.abstractProvenance.page}` : ''}</p>}
                 </div>
 
                 {/* Key Contributions & Findings */}
@@ -515,9 +546,7 @@ export const PaperDetailsPage: React.FC = () => {
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
                     Methodology &amp; benchmark architecture
                   </h2>
-                  <p className="text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed">
-                    Methodology details have not been extracted from this paper. Add an accessible full text to the research index to retrieve evidence-backed methods.
-                  </p>
+                  <IndexedPassages chunks={indexedChunks} loading={chunksLoading} error={chunksError} empty="No indexed passages are available for this paper yet." />
                 </div>
 
                 {/* Limitations & Future Directions */}
@@ -535,16 +564,14 @@ export const PaperDetailsPage: React.FC = () => {
             {activeTab === 'methodology' && (
               <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
                 <h2 className="text-[16px] font-bold text-gray-900 dark:text-white">Mathematical formulation &amp; training pipeline</h2>
-                <p className="text-[14px] text-gray-700 dark:text-gray-200 leading-relaxed">
-                  No verified methodology passages are indexed for this paper. Add the paper to the research index to enable passage-based analysis.
-                </p>
+                <IndexedPassages chunks={indexedChunks} loading={chunksLoading} error={chunksError} empty="No indexed passages are available for this paper yet." />
               </div>
             )}
 
             {activeTab === 'results' && (
               <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
                 <h2 className="text-[16px] font-bold text-gray-900 dark:text-white">Benchmark metrics &amp; ablation studies</h2>
-                <p className="text-sm text-gray-600">No benchmark metrics have been extracted from indexed evidence for this paper.</p>
+                <IndexedPassages chunks={indexedChunks.filter(chunk => /result|metric|evaluation|experiment/i.test(chunk.metadata?.section || ''))} loading={chunksLoading} error={chunksError} empty="No result or evaluation passages are indexed for this paper yet." />
               </div>
             )}
 
@@ -781,3 +808,24 @@ export const PaperDetailsPage: React.FC = () => {
     </div>
   );
 };
+
+const IndexedPassages: React.FC<{
+  chunks: PaperChunkSummary[];
+  loading: boolean;
+  error: string | null;
+  empty: string;
+}> = ({ chunks, loading, error, empty }) => (
+  <div className="space-y-3">
+    {loading && <p className="text-sm text-gray-500">Loading indexed passages…</p>}
+    {error && <p role="alert" className="text-sm text-rose-600">{error}</p>}
+    {!loading && !error && chunks.length === 0 && <p className="text-sm text-gray-500">{empty}</p>}
+    {chunks.map((chunk, index) => (
+      <article key={chunk.chunk_id || chunk.id || index} className="rounded-xl border border-gray-200/70 dark:border-white/10 p-4">
+        <p className="text-sm leading-relaxed text-gray-700 dark:text-slate-200">{chunk.text}</p>
+        <p className="mt-2 text-xs text-gray-500">
+          {[chunk.section || chunk.metadata?.section, (chunk.page ?? chunk.metadata?.page) ? `page ${chunk.page ?? chunk.metadata?.page}` : null].filter(Boolean).join(' · ') || 'Indexed passage'}
+        </p>
+      </article>
+    ))}
+  </div>
+);
