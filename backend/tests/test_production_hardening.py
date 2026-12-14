@@ -1404,7 +1404,7 @@ def test_supabase_postgrest_readiness_recognizes_42p01_undefined_table(monkeypat
         (403, "permission_error"),
         (404, "endpoint_or_model_not_found"),
         (422, "invalid_config_or_request"),
-        (429, "quota_or_rate_limit"),
+        (429, "unknown_429"),
         (503, "provider_unavailable"),
     ],
 )
@@ -1493,3 +1493,192 @@ def test_ai_provider_429_distinguishes_allowlisted_quota_codes_safely(
     assert error_code in str(emb["reason"])
     assert secret not in str(emb["reason"])
     assert "You exceeded quota" not in str(emb["reason"])
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_code", "error_type", "expected_category", "expected_retryable"),
+    [
+        (429, "credit_balance_exhausted", "insufficient_quota", "credit_balance_exhausted", False),
+        (429, "organization_usage_limit_exceeded", "insufficient_quota", "organization_usage_limit_exceeded", False),
+        (429, "organization_spend_limit_exceeded", "insufficient_quota", "organization_spend_limit_exceeded", False),
+        (429, "project_spend_limit_exceeded", "insufficient_quota", "project_spend_limit_exceeded", False),
+        (429, "api_key_spend_limit_exceeded", "insufficient_quota", "api_key_spend_limit_exceeded", False),
+        (429, None, "insufficient_quota", "insufficient_quota", False),
+        (429, "rate_limit_exceeded", "requests", "rate_limit_exceeded", True),
+        (429, "slow_down", "server_error", "slow_down", True),
+        (429, "unrecognized_vendor_code", "other_type", "unknown_429", True),
+        (429, None, None, "unknown_429", True),
+        (401, "invalid_api_key", "invalid_request_error", "invalid_api_key", False),
+        (404, "model_not_found", "invalid_request_error", "model_not_found", False),
+    ],
+)
+def test_ai_provider_extended_allowlist_and_billing_vs_throttling_classification(
+    monkeypatch,
+    status_code: int,
+    error_code: str | None,
+    error_type: str | None,
+    expected_category: str,
+    expected_retryable: bool,
+):
+    secret = "sk-extended-secret-canary-429"
+    monkeypatch.setenv("EMBEDDING_API_KEY", secret)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    err_payload: dict[str, object] = {"message": f"Raw sensitive body {secret}"}
+    if error_code is not None:
+        err_payload["code"] = error_code
+    if error_type is not None:
+        err_payload["type"] = error_type
+
+    def _fake_post(url: str, json=None, headers=None, timeout=None):
+        return SimpleNamespace(
+            status_code=status_code,
+            headers={
+                "Retry-After": "12",
+                "x-ratelimit-remaining-requests": "0",
+                "x-ratelimit-remaining-tokens": "500",
+                "x-ratelimit-reset-requests": "1m0s",
+                "x-ratelimit-reset-tokens": "250ms",
+                "Authorization": f"Bearer {secret}",
+                "x-secret-debug": secret,
+            },
+            json=lambda: {"error": err_payload},
+            raise_for_status=lambda: None,
+        )
+
+    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
+        smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=False)
+
+    emb = smoke["embeddings"]
+    assert emb["available"] is False
+    assert emb["status_code"] == status_code
+    assert emb["category"] == expected_category
+    assert emb["retryable"] is expected_retryable
+    if error_code in pipeline._ALLOWLISTED_AI_ERROR_CODES:
+        assert emb["error_code"] == error_code
+    else:
+        assert emb["error_code"] is None
+    if error_type in pipeline._ALLOWLISTED_AI_ERROR_CODES:
+        assert emb["error_type"] == error_type
+    else:
+        assert emb["error_type"] is None
+
+    # Safe rate-limit headers extracted cleanly without sensitive headers
+    assert emb["rate_limit_metadata"] == {
+        "retry_after": "12",
+        "x_ratelimit_remaining_requests": "0",
+        "x_ratelimit_remaining_tokens": "500",
+        "x_ratelimit_reset_requests": "1m0s",
+        "x_ratelimit_reset_tokens": "250ms",
+    }
+
+    # insufficient_quota without a specific credit_balance_exhausted code must not claim prepaid credits alone
+    if expected_category == "insufficient_quota":
+        assert "spend limit" in str(emb["reason"]).lower()
+
+    serialized = str(smoke)
+    assert secret not in serialized
+    assert "Raw sensitive body" not in serialized
+    assert "x-secret-debug" not in serialized
+
+
+def test_ai_provider_non_retryable_billing_429_does_not_retry_while_throttling_retries(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sk-emb-retry-test")
+    monkeypatch.setenv("LLM_API_KEY", "sk-llm-retry-test")
+    provider = pipeline.EmbeddingProvider()
+    calls = {"billing": 0, "throttle": 0}
+
+    def _billing_post(url: str, json=None, headers=None, timeout=None):
+        calls["billing"] += 1
+        return SimpleNamespace(
+            status_code=429,
+            headers={},
+            json=lambda: {"error": {"code": "organization_spend_limit_exceeded", "type": "insufficient_quota"}},
+            raise_for_status=lambda: None,
+        )
+
+    with (
+        patch("backend.pipeline.requests.post", side_effect=_billing_post),
+        pytest.raises(pipeline.AIProviderRequestError) as exc_info,
+    ):
+        provider._post("embeddings", {"model": "text-embedding-3-small", "input": ["hi"]}, provider.embedding_api_key, "err", max_retries=2, sleep_fn=lambda _d: None)
+    assert calls["billing"] == 1
+    assert exc_info.value.category == "organization_spend_limit_exceeded"
+    assert exc_info.value.retryable is False
+
+    def _throttle_post(url: str, json=None, headers=None, timeout=None):
+        calls["throttle"] += 1
+        if calls["throttle"] == 1:
+            return SimpleNamespace(
+                status_code=429,
+                headers={"Retry-After": "0.05"},
+                json=lambda: {"error": {"code": "rate_limit_exceeded", "type": "requests"}},
+                raise_for_status=lambda: None,
+            )
+        return SimpleNamespace(
+            status_code=200,
+            headers={},
+            json=lambda: {"data": [{"index": 0, "embedding": [0.1, 0.2]}]},
+            raise_for_status=lambda: None,
+        )
+
+    with patch("backend.pipeline.requests.post", side_effect=_throttle_post):
+        out = provider._post("embeddings", {"model": "text-embedding-3-small", "input": ["hi"]}, provider.embedding_api_key, "err", max_retries=1, sleep_fn=lambda _d: None)
+    assert calls["throttle"] == 2
+    assert "data" in out
+
+
+def test_ai_provider_defaults_and_independent_key_routing_and_errors(monkeypatch):
+    emb_key = "sk-emb-independent-111"
+    llm_key = "sk-llm-independent-222"
+    monkeypatch.setenv("EMBEDDING_API_KEY", emb_key)
+    monkeypatch.setenv("LLM_API_KEY", llm_key)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fallback-must-not-be-used")
+    for var in ("LLM_BASE_URL", "LLM_MODEL", "EMBEDDING_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+
+    provider = pipeline.EmbeddingProvider()
+    assert provider.base_url == "https://api.openai.com/v1"
+    assert provider.model == "text-embedding-3-small"
+    assert provider.chat_model == "gpt-4o-mini"
+    assert provider.embedding_api_key == emb_key
+    assert provider.llm_api_key == llm_key
+    assert provider.embedding_key_source == "EMBEDDING_API_KEY"
+    assert provider.llm_key_source == "LLM_API_KEY"
+
+    seen: list[tuple[str, str, str]] = []
+
+    def _fake_post(url: str, json=None, headers=None, timeout=None):
+        seen.append((url, headers["Authorization"], json["model"]))
+        if url.endswith("/embeddings"):
+            return SimpleNamespace(
+                status_code=429,
+                headers={"x-ratelimit-remaining-requests": "0"},
+                json=lambda: {"error": {"code": "credit_balance_exhausted", "type": "insufficient_quota"}},
+                raise_for_status=lambda: None,
+            )
+        return SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "30"},
+            json=lambda: {"error": {"code": "project_spend_limit_exceeded", "type": "insufficient_quota"}},
+            raise_for_status=lambda: None,
+        )
+
+    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
+        smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
+
+    assert seen == [
+        ("https://api.openai.com/v1/embeddings", f"Bearer {emb_key}", "text-embedding-3-small"),
+        ("https://api.openai.com/v1/chat/completions", f"Bearer {llm_key}", "gpt-4o-mini"),
+    ]
+    assert smoke["ok"] is False
+    assert smoke["embeddings"]["error_code"] == "credit_balance_exhausted"
+    assert smoke["embeddings"]["error_type"] == "insufficient_quota"
+    assert smoke["embeddings"]["category"] == "credit_balance_exhausted"
+    assert smoke["embeddings"]["key_source"] == "EMBEDDING_API_KEY"
+    assert smoke["llm"]["error_code"] == "project_spend_limit_exceeded"
+    assert smoke["llm"]["error_type"] == "insufficient_quota"
+    assert smoke["llm"]["category"] == "project_spend_limit_exceeded"
+    assert smoke["llm"]["key_source"] == "LLM_API_KEY"
+    assert emb_key not in str(smoke) and llm_key not in str(smoke) and "sk-fallback-must-not-be-used" not in str(smoke)

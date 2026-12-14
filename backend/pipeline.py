@@ -110,7 +110,7 @@ class LeaseLostError(PipelineError):
 
 
 class AIProviderRequestError(PipelineError):
-    """Structured non-secret AI provider failure preserving HTTP status and category."""
+    """Structured non-secret AI provider failure preserving HTTP status, code/type, and rate-limit metadata."""
 
     def __init__(
         self,
@@ -118,10 +118,18 @@ class AIProviderRequestError(PipelineError):
         *,
         status_code: int | None = None,
         category: str = "request_failed",
+        error_code: str | None = None,
+        error_type: str | None = None,
+        rate_limit_metadata: dict[str, str] | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.category = category
+        self.error_code = error_code
+        self.error_type = error_type
+        self.rate_limit_metadata = dict(rate_limit_metadata or {})
+        self.retryable = bool(retryable)
 
 
 INGESTION_LEASE_SECONDS = 180.0
@@ -1906,24 +1914,94 @@ def compute_vector_fingerprints(
     }
 
 
-def _extract_allowlisted_ai_error_code(response: Any) -> str | None:
-    """Read only a known static provider error code without exposing raw response bodies."""
+_ALLOWLISTED_AI_ERROR_CODES = frozenset({
+    "credit_balance_exhausted",
+    "organization_usage_limit_exceeded",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+    "rate_limit_exceeded",
+    "slow_down",
+    "insufficient_quota",
+    "invalid_api_key",
+    "model_not_found",
+})
+
+_NON_RETRYABLE_429_CODES = frozenset({
+    "credit_balance_exhausted",
+    "organization_usage_limit_exceeded",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+    "insufficient_quota",
+})
+
+_RETRYABLE_429_CODES = frozenset({
+    "rate_limit_exceeded",
+    "slow_down",
+})
+
+_SAFE_RATE_LIMIT_HEADER_MAP: tuple[tuple[str, str], ...] = (
+    ("Retry-After", "retry_after"),
+    ("x-ratelimit-remaining-requests", "x_ratelimit_remaining_requests"),
+    ("x-ratelimit-remaining-tokens", "x_ratelimit_remaining_tokens"),
+    ("x-ratelimit-reset-requests", "x_ratelimit_reset_requests"),
+    ("x-ratelimit-reset-tokens", "x_ratelimit_reset_tokens"),
+)
+_SAFE_RATE_LIMIT_SCALAR_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|us|ns|[smhd])?)+$", re.I)
+
+
+def _extract_allowlisted_ai_error_details(response: Any) -> dict[str, str | None]:
+    """Read allowlisted error.code and error.type independently without exposing raw response bodies."""
+    details: dict[str, str | None] = {"error_code": None, "error_type": None}
     try:
         json_fn = getattr(response, "json", None)
         if not callable(json_fn):
-            return None
+            return details
         body = json_fn()
         if not isinstance(body, dict):
-            return None
+            return details
         err = body.get("error")
         if not isinstance(err, dict):
-            return None
-        code = str(err.get("code") or err.get("type") or "").strip().lower()
-        if code in {"insufficient_quota", "rate_limit_exceeded", "model_not_found", "invalid_api_key"}:
-            return code
+            return details
+        raw_code = str(err.get("code") or "").strip().lower()
+        raw_type = str(err.get("type") or "").strip().lower()
+        if raw_code in _ALLOWLISTED_AI_ERROR_CODES:
+            details["error_code"] = raw_code
+        if raw_type in _ALLOWLISTED_AI_ERROR_CODES:
+            details["error_type"] = raw_type
     except Exception:
-        return None
-    return None
+        return details
+    return details
+
+
+def _extract_allowlisted_ai_error_code(response: Any) -> str | None:
+    """Compatibility helper returning allowlisted error.code (or error.type if code is absent)."""
+    details = _extract_allowlisted_ai_error_details(response)
+    return details["error_code"] or details["error_type"]
+
+
+def _extract_safe_rate_limit_metadata(response: Any) -> dict[str, str]:
+    """Extract strictly bounded scalar rate-limit headers without exposing sensitive headers."""
+    headers = getattr(response, "headers", None)
+    if not headers or not hasattr(headers, "items"):
+        return {}
+    lowered: dict[str, str] = {}
+    try:
+        for k, v in headers.items():
+            key_str = str(k or "").strip().lower()
+            if key_str:
+                lowered[key_str] = str(v or "").strip()
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for header_name, out_key in _SAFE_RATE_LIMIT_HEADER_MAP:
+        raw_val = lowered.get(header_name.lower(), "").strip()
+        if not raw_val or len(raw_val) > 32:
+            continue
+        if _SAFE_RATE_LIMIT_SCALAR_RE.fullmatch(raw_val):
+            out[out_key] = raw_val
+    return out
 
 
 def _classify_ai_http_status(
@@ -1931,51 +2009,113 @@ def _classify_ai_http_status(
     endpoint: str,
     *,
     allowlisted_code: str | None = None,
-) -> tuple[str, str]:
+    error_code: str | None = None,
+    error_type: str | None = None,
+) -> tuple[str, str, bool]:
     clean_endpoint = str(endpoint or "request").strip() or "request"
+    resolved_code = error_code or allowlisted_code
+    effective = resolved_code or error_type
+
     if status_code == 401:
+        if effective == "invalid_api_key":
+            return (
+                "invalid_api_key",
+                "Configured AI provider rejected invalid API key (HTTP 401: invalid_api_key).",
+                False,
+            )
         return (
             "auth_error",
             "Configured AI provider authentication failed (HTTP 401): verify API key configuration.",
+            False,
         )
     if status_code == 403:
         return (
             "permission_error",
             "Configured AI provider permission denied (HTTP 403): verify account and model permissions.",
+            False,
         )
     if status_code == 404:
+        if effective == "model_not_found":
+            return (
+                "model_not_found",
+                f"Configured AI provider model not found (HTTP 404: model_not_found) for '{clean_endpoint}'.",
+                False,
+            )
         return (
             "endpoint_or_model_not_found",
             f"Configured AI provider endpoint or model not found (HTTP 404) for '{clean_endpoint}'.",
+            False,
         )
     if status_code in (400, 422):
         return (
             "invalid_config_or_request",
             f"Configured AI provider rejected request configuration (HTTP {status_code}) for '{clean_endpoint}'.",
+            False,
         )
     if status_code == 429:
-        if allowlisted_code == "insufficient_quota":
+        if effective == "credit_balance_exhausted":
+            return (
+                "credit_balance_exhausted",
+                "Configured AI provider prepaid credit balance exhausted (HTTP 429: credit_balance_exhausted).",
+                False,
+            )
+        if effective == "organization_usage_limit_exceeded":
+            return (
+                "organization_usage_limit_exceeded",
+                "Configured AI provider organization usage limit exceeded (HTTP 429: organization_usage_limit_exceeded).",
+                False,
+            )
+        if effective == "organization_spend_limit_exceeded":
+            return (
+                "organization_spend_limit_exceeded",
+                "Configured AI provider organization spend limit exceeded (HTTP 429: organization_spend_limit_exceeded).",
+                False,
+            )
+        if effective == "project_spend_limit_exceeded":
+            return (
+                "project_spend_limit_exceeded",
+                "Configured AI provider project spend limit exceeded (HTTP 429: project_spend_limit_exceeded).",
+                False,
+            )
+        if effective == "api_key_spend_limit_exceeded":
+            return (
+                "api_key_spend_limit_exceeded",
+                "Configured AI provider API key spend limit exceeded (HTTP 429: api_key_spend_limit_exceeded).",
+                False,
+            )
+        if effective == "insufficient_quota":
             return (
                 "insufficient_quota",
-                "Configured AI provider billing quota exhausted (HTTP 429: insufficient_quota).",
+                "Configured AI provider billing or spending quota restriction (HTTP 429: insufficient_quota; may reflect prepaid credits or an organization, project, or key spend limit).",
+                False,
             )
-        if allowlisted_code == "rate_limit_exceeded":
+        if effective == "rate_limit_exceeded":
             return (
                 "rate_limit_exceeded",
-                "Configured AI provider rate limit exceeded (HTTP 429: rate_limit_exceeded).",
+                "Configured AI provider request rate limit exceeded (HTTP 429: rate_limit_exceeded; retryable throttling).",
+                True,
+            )
+        if effective == "slow_down":
+            return (
+                "slow_down",
+                "Configured AI provider requested client slow down (HTTP 429: slow_down; retryable throttling).",
+                True,
             )
         return (
-            "quota_or_rate_limit",
-            "Configured AI provider quota or rate limit exceeded (HTTP 429).",
+            "unknown_429",
+            "Configured AI provider returned HTTP 429 without a recognized allowlisted error code (unknown_429).",
+            True,
         )
     if 500 <= status_code < 600:
         return (
             "provider_unavailable",
             f"Configured AI provider service unavailable (HTTP {status_code}).",
+            True,
         )
     return (
         f"http_{status_code}",
         f"Configured AI provider request failed (HTTP {status_code}).",
+        False,
     )
 
 
@@ -1983,8 +2123,33 @@ class EmbeddingProvider:
     _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
     def __init__(self):
-        self.embedding_api_key = os.getenv("EMBEDDING_API_KEY", "") or os.getenv("LLM_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
-        self.llm_api_key = os.getenv("LLM_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
+        emb_env = os.getenv("EMBEDDING_API_KEY", "").strip()
+        llm_env = os.getenv("LLM_API_KEY", "").strip()
+        openai_env = os.getenv("OPENAI_API_KEY", "").strip()
+
+        if emb_env:
+            self.embedding_api_key = emb_env
+            self.embedding_key_source = "EMBEDDING_API_KEY"
+        elif llm_env:
+            self.embedding_api_key = llm_env
+            self.embedding_key_source = "LLM_API_KEY"
+        elif openai_env:
+            self.embedding_api_key = openai_env
+            self.embedding_key_source = "OPENAI_API_KEY"
+        else:
+            self.embedding_api_key = ""
+            self.embedding_key_source = "missing"
+
+        if llm_env:
+            self.llm_api_key = llm_env
+            self.llm_key_source = "LLM_API_KEY"
+        elif openai_env:
+            self.llm_api_key = openai_env
+            self.llm_key_source = "OPENAI_API_KEY"
+        else:
+            self.llm_api_key = ""
+            self.llm_key_source = "missing"
+
         self.base_url = (os.getenv("LLM_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
         self.model = os.getenv("EMBEDDING_MODEL", "").strip() or "text-embedding-3-small"
         self.dimension = _configured_embedding_dimension(self.model)
@@ -2002,7 +2167,7 @@ class EmbeddingProvider:
         sleep_fn: Callable[[float], Any] | None = None,
     ) -> dict[str, Any]:
         if not api_key:
-            raise AIProviderRequestError(configuration_error, status_code=None, category="not_configured")
+            raise AIProviderRequestError(configuration_error, status_code=None, category="not_configured", retryable=False)
         retries = max(0, int(os.getenv("RAG_AI_MAX_RETRIES", "2") if max_retries is None else max_retries))
         req_timeout = (8, 90) if timeout is None else timeout
         sleeper = sleep_fn or time.sleep
@@ -2016,23 +2181,33 @@ class EmbeddingProvider:
                     timeout=req_timeout,
                 )
                 status_code = int(getattr(response, "status_code", 200) or 200)
-                if status_code in self._RETRYABLE_STATUS_CODES and attempt < retries:
-                    retry_after_raw = response.headers.get("Retry-After") if hasattr(response, "headers") else None
-                    try:
-                        retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
-                    except (TypeError, ValueError):
-                        retry_after = None
-                    delay = retry_after if retry_after is not None else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
-                    sleeper(delay)
-                    continue
                 if status_code >= 400:
-                    allowlisted_code = _extract_allowlisted_ai_error_code(response)
-                    category, message = _classify_ai_http_status(
+                    err_details = _extract_allowlisted_ai_error_details(response)
+                    rate_meta = _extract_safe_rate_limit_metadata(response)
+                    category, message, retryable = _classify_ai_http_status(
                         status_code,
                         endpoint,
-                        allowlisted_code=allowlisted_code,
+                        error_code=err_details["error_code"],
+                        error_type=err_details["error_type"],
                     )
-                    raise AIProviderRequestError(message, status_code=status_code, category=category)
+                    if status_code in self._RETRYABLE_STATUS_CODES and retryable and attempt < retries:
+                        retry_after_raw = rate_meta.get("retry_after")
+                        try:
+                            retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
+                        except (TypeError, ValueError):
+                            retry_after = None
+                        delay = retry_after if retry_after is not None else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
+                        sleeper(delay)
+                        continue
+                    raise AIProviderRequestError(
+                        message,
+                        status_code=status_code,
+                        category=category,
+                        error_code=err_details["error_code"],
+                        error_type=err_details["error_type"],
+                        rate_limit_metadata=rate_meta,
+                        retryable=retryable,
+                    )
                 response.raise_for_status()
                 body = response.json()
                 if not isinstance(body, dict):
@@ -2045,10 +2220,26 @@ class EmbeddingProvider:
             except AIProviderRequestError:
                 raise
             except requests.HTTPError as exc:
-                err_status = getattr(getattr(exc, "response", None), "status_code", None)
+                err_resp = getattr(exc, "response", None)
+                err_status = getattr(err_resp, "status_code", None)
                 if isinstance(err_status, int) and not isinstance(err_status, bool):
-                    category, message = _classify_ai_http_status(err_status, endpoint)
-                    raise AIProviderRequestError(message, status_code=err_status, category=category) from exc
+                    err_details = _extract_allowlisted_ai_error_details(err_resp)
+                    rate_meta = _extract_safe_rate_limit_metadata(err_resp)
+                    category, message, retryable = _classify_ai_http_status(
+                        err_status,
+                        endpoint,
+                        error_code=err_details["error_code"],
+                        error_type=err_details["error_type"],
+                    )
+                    raise AIProviderRequestError(
+                        message,
+                        status_code=err_status,
+                        category=category,
+                        error_code=err_details["error_code"],
+                        error_type=err_details["error_type"],
+                        rate_limit_metadata=rate_meta,
+                        retryable=retryable,
+                    ) from exc
                 raise AIProviderRequestError(
                     "Configured AI provider request failed (HTTPError).",
                     status_code=None,
@@ -8470,20 +8661,34 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
     """Explicit opt-in smoke test verifying live embedding and LLM provider calls with strict caps."""
     cfg = load_settings()
     provider = EmbeddingProvider()
+    parsed_base = urlparse(provider.base_url)
+    safe_base_url = f"{parsed_base.scheme}://{parsed_base.hostname}" if parsed_base.scheme and parsed_base.hostname else None
+    if safe_base_url and parsed_base.port:
+        safe_base_url = f"{safe_base_url}:{parsed_base.port}"
+    if safe_base_url and parsed_base.path and parsed_base.path != "/":
+        safe_base_url = f"{safe_base_url}{parsed_base.path.rstrip('/')}"
+
     emb_result: dict[str, Any] = {
         "requested": bool(test_embeddings),
         "configured": bool(provider.embedding_api_key),
+        "key_source": provider.embedding_key_source,
+        "base_url": safe_base_url,
         "available": False,
         "model": provider.model,
         "dimension": provider.dimension,
         "latency_ms": None,
         "status_code": None,
         "category": "not_requested" if not test_embeddings else "pending",
+        "error_code": None,
+        "error_type": None,
+        "retryable": None,
+        "rate_limit_metadata": {},
         "reason": None,
     }
     if test_embeddings:
         if not provider.embedding_api_key:
             emb_result["category"] = "not_configured"
+            emb_result["retryable"] = False
             emb_result["reason"] = "EMBEDDING_API_KEY (or LLM_API_KEY) is not configured."
         else:
             t0 = time.perf_counter()
@@ -8499,34 +8704,48 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 if emb_result["available"]:
                     emb_result["status_code"] = 200
                     emb_result["category"] = "ok"
+                    emb_result["retryable"] = False
                 else:
                     emb_result["category"] = "empty_response"
+                    emb_result["retryable"] = False
                     emb_result["reason"] = "Embedding provider returned an empty vector."
             except AIProviderRequestError as exc:
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 emb_result["status_code"] = exc.status_code
                 emb_result["category"] = exc.category
+                emb_result["error_code"] = exc.error_code
+                emb_result["error_type"] = exc.error_type
+                emb_result["retryable"] = exc.retryable
+                emb_result["rate_limit_metadata"] = dict(exc.rate_limit_metadata)
                 emb_result["reason"] = str(exc)
             except Exception as exc:
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 emb_result["category"] = "request_failed"
+                emb_result["retryable"] = False
                 emb_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "Embedding smoke request failed."
 
     max_tokens = min(32, max(1, int(cfg.smoke_ai_max_tokens)))
     llm_result: dict[str, Any] = {
         "requested": bool(test_llm),
         "configured": bool(provider.llm_api_key),
+        "key_source": provider.llm_key_source,
+        "base_url": safe_base_url,
         "available": False,
         "model": provider.chat_model,
         "max_tokens": max_tokens,
         "latency_ms": None,
         "status_code": None,
         "category": "not_requested" if not test_llm else "pending",
+        "error_code": None,
+        "error_type": None,
+        "retryable": None,
+        "rate_limit_metadata": {},
         "reason": None,
     }
     if test_llm:
         if not provider.llm_api_key:
             llm_result["category"] = "not_configured"
+            llm_result["retryable"] = False
             llm_result["reason"] = "LLM_API_KEY is not configured."
         else:
             t0 = time.perf_counter()
@@ -8546,17 +8765,24 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 if llm_result["available"]:
                     llm_result["status_code"] = 200
                     llm_result["category"] = "ok"
+                    llm_result["retryable"] = False
                 else:
                     llm_result["category"] = "empty_response"
+                    llm_result["retryable"] = False
                     llm_result["reason"] = "LLM provider returned an empty completion."
             except AIProviderRequestError as exc:
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["status_code"] = exc.status_code
                 llm_result["category"] = exc.category
+                llm_result["error_code"] = exc.error_code
+                llm_result["error_type"] = exc.error_type
+                llm_result["retryable"] = exc.retryable
+                llm_result["rate_limit_metadata"] = dict(exc.rate_limit_metadata)
                 llm_result["reason"] = str(exc)
             except Exception as exc:
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["category"] = "request_failed"
+                llm_result["retryable"] = False
                 llm_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "LLM smoke request failed."
 
     checks_ok = (not test_embeddings or emb_result["available"]) and (not test_llm or llm_result["available"])
