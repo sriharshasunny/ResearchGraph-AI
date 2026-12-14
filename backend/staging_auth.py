@@ -20,6 +20,111 @@ from backend import staging_preflight
 class StagingAuthError(RuntimeError):
     """Raised when staging user authentication fails or fails safety validation."""
 
+    def __init__(self, message: str, *, category: str = "unexpected_auth_response") -> None:
+        super().__init__(message)
+        self.category = category
+
+
+def _probe_auth_settings(
+    *,
+    supabase_url: str,
+    publishable_key: str,
+    timeout: tuple[float, float] = (3.0, 5.0),
+) -> dict[str, Any]:
+    """Read-only probe of /auth/v1/settings to separate wrong URL, bad apikey, and disabled email auth."""
+    settings_url = f"{supabase_url}/auth/v1/settings"
+    try:
+        resp = requests.get(
+            settings_url,
+            headers={"apikey": publishable_key, "Accept": "application/json"},
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        return {"reachable": False, "category": "unexpected_auth_response", "detail": exc.__class__.__name__}
+
+    if resp.status_code in {401, 403}:
+        return {"reachable": True, "category": "invalid_api_key", "http_status": resp.status_code}
+    if resp.status_code == 404:
+        return {"reachable": True, "category": "wrong_project_url", "http_status": resp.status_code}
+    if resp.status_code != 200:
+        return {"reachable": True, "category": "unexpected_auth_response", "http_status": resp.status_code}
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"reachable": True, "category": "wrong_project_url", "http_status": resp.status_code}
+    if not isinstance(data, dict) or not isinstance(data.get("external"), dict):
+        return {"reachable": True, "category": "wrong_project_url", "http_status": resp.status_code}
+
+    email_enabled = data["external"].get("email")
+    if email_enabled is False:
+        return {"reachable": True, "category": "email_provider_disabled", "email_enabled": False}
+    return {"reachable": True, "category": "ok", "email_enabled": bool(email_enabled)}
+
+
+def classify_auth_failure(
+    *,
+    status_code: int,
+    payload: Any,
+    settings_probe: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Classify a failed /auth/v1/token response into a safe non-secret diagnostic category."""
+    body = payload if isinstance(payload, dict) else {}
+    err_code = str(body.get("error_code") or body.get("code") or "").strip().lower()
+    err_name = str(body.get("error") or "").strip().lower()
+    err_desc = str(body.get("error_description") or body.get("msg") or body.get("message") or "").strip().lower()
+    combined = " ".join(part for part in (err_code, err_name, err_desc) if part)
+
+    probe_cat = (settings_probe or {}).get("category")
+    if status_code == 404 or probe_cat == "wrong_project_url":
+        return (
+            "wrong_project_url",
+            f"wrong_project_url (HTTP {status_code}; target did not serve Supabase Auth endpoint)",
+        )
+    if (
+        probe_cat == "invalid_api_key"
+        or status_code in {401, 403}
+        or any(tok in combined for tok in ("invalid api key", "no api key", "invalid_api_key", "apikey", "secret api key"))
+    ):
+        return (
+            "invalid_api_key",
+            f"invalid_api_key (HTTP {status_code}; publishable apikey was rejected by Supabase)",
+        )
+    if (
+        err_code in {"email_provider_disabled", "provider_disabled"}
+        or "email logins are disabled" in combined
+        or "provider is disabled" in combined
+        or probe_cat == "email_provider_disabled"
+    ):
+        return (
+            "email_provider_disabled",
+            f"email_provider_disabled (HTTP {status_code}; Supabase email/password sign-in is disabled)",
+        )
+    if err_code == "email_not_confirmed" or "email not confirmed" in combined:
+        return (
+            "email_not_confirmed",
+            f"email_not_confirmed (HTTP {status_code}; staging account email is not confirmed)",
+        )
+    if (
+        err_code in {"invalid_credentials", "invalid_grant"}
+        or err_name == "invalid_grant"
+        or "invalid login credentials" in combined
+        or "invalid_credentials" in combined
+    ):
+        settings_note = (
+            "settings_ok+email_enabled"
+            if probe_cat == "ok" and (settings_probe or {}).get("email_enabled") is True
+            else f"settings={probe_cat or 'unknown'}"
+        )
+        return (
+            "invalid_credentials",
+            f"invalid_credentials (HTTP {status_code}; {settings_note})",
+        )
+    return (
+        "unexpected_auth_response",
+        f"unexpected_auth_response (HTTP {status_code})",
+    )
+
 
 def _validate_staging_auth_target(supabase_url: str) -> str:
     cleaned = (supabase_url or "").strip().rstrip("/")
@@ -143,8 +248,27 @@ def authenticate_staging_user(
         ) from exc
 
     if resp.status_code != 200:
+        try:
+            err_payload = resp.json()
+        except ValueError:
+            err_payload = None
+        settings_probe = _probe_auth_settings(supabase_url=supabase_url, publishable_key=clean_key)
+        category, diag_detail = classify_auth_failure(
+            status_code=resp.status_code,
+            payload=err_payload,
+            settings_probe=settings_probe,
+        )
+        has_newline = ("\n" in password) or ("\r" in password)
+        has_edge_ws = password != password.strip()
+        had_email_ws = email != clean_email
+        shape_note = (
+            f"password_has_newline={has_newline}, "
+            f"password_edge_whitespace={has_edge_ws}, "
+            f"email_had_whitespace={had_email_ws}"
+        )
         raise StagingAuthError(
-            f"Staging authentication failed for {label} with HTTP {resp.status_code}."
+            f"Staging authentication failed for {label}: {diag_detail} [{shape_note}].",
+            category=category,
         )
 
     try:
@@ -184,9 +308,11 @@ def mint_and_export_staging_jwts(*, github_env_path: str | Path | None = None) -
     if not publishable_key:
         raise StagingAuthError("TEST_SUPABASE_PUBLISHABLE_KEY is required for staging authentication.")
 
-    email_a = os.getenv("TEST_SUPABASE_USER_A_EMAIL", "").strip()
+    raw_email_a = os.getenv("TEST_SUPABASE_USER_A_EMAIL", "")
+    email_a = raw_email_a.strip()
     password_a = os.getenv("TEST_SUPABASE_USER_A_PASSWORD", "")
-    email_b = os.getenv("TEST_SUPABASE_USER_B_EMAIL", "").strip()
+    raw_email_b = os.getenv("TEST_SUPABASE_USER_B_EMAIL", "")
+    email_b = raw_email_b.strip()
     password_b = os.getenv("TEST_SUPABASE_USER_B_PASSWORD", "")
 
     if not email_a or not password_a.strip():
@@ -205,20 +331,36 @@ def mint_and_export_staging_jwts(*, github_env_path: str | Path | None = None) -
         raise StagingAuthError("GITHUB_ENV path is required to export generated staging JWTs.")
     target_env = Path(raw_env_path)
 
-    token_a, user_a_id = authenticate_staging_user(
-        supabase_url=base_url,
-        publishable_key=publishable_key,
-        email=email_a,
-        password=password_a,
-        label="TEST_SUPABASE_USER_A",
-    )
-    token_b, user_b_id = authenticate_staging_user(
-        supabase_url=base_url,
-        publishable_key=publishable_key,
-        email=email_b,
-        password=password_b,
-        label="TEST_SUPABASE_USER_B",
-    )
+    auth_errors: list[str] = []
+    token_a = user_a_id = ""
+    token_b = user_b_id = ""
+    try:
+        token_a, user_a_id = authenticate_staging_user(
+            supabase_url=base_url,
+            publishable_key=publishable_key,
+            email=raw_email_a,
+            password=password_a,
+            label="TEST_SUPABASE_USER_A",
+        )
+    except StagingAuthError as exc:
+        auth_errors.append(str(exc))
+
+    try:
+        token_b, user_b_id = authenticate_staging_user(
+            supabase_url=base_url,
+            publishable_key=publishable_key,
+            email=raw_email_b,
+            password=password_b,
+            label="TEST_SUPABASE_USER_B",
+        )
+    except StagingAuthError as exc:
+        auth_errors.append(str(exc))
+
+    if auth_errors:
+        if len(auth_errors) == 1:
+            other_label = "TEST_SUPABASE_USER_B" if "TEST_SUPABASE_USER_A" in auth_errors[0] else "TEST_SUPABASE_USER_A"
+            auth_errors.append(f"{other_label} authenticated successfully.")
+        raise StagingAuthError(" | ".join(auth_errors))
 
     if user_a_id == user_b_id:
         raise StagingAuthError("TEST_SUPABASE_USER_A and TEST_SUPABASE_USER_B resolved to the same user ID.")

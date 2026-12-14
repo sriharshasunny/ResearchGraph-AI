@@ -119,14 +119,22 @@ def test_mint_staging_jwts_failed_auth_and_no_secret_leakage(monkeypatch, tmp_pa
             json=lambda: {"error": "invalid_grant"},
         )
 
+    def _ok_settings_get(url: str, **_kw):
+        assert url == f"{STAGING_URL}/auth/v1/settings"
+        return SimpleNamespace(status_code=200, json=lambda: {"external": {"email": True}})
+
     with (
         patch("backend.staging_auth.requests.post", side_effect=_fail_post),
+        patch("backend.staging_auth.requests.get", side_effect=_ok_settings_get),
         pytest.raises(staging_auth.StagingAuthError, match="HTTP 400") as exc_info,
     ):
         staging_auth.mint_and_export_staging_jwts()
 
     err_msg = str(exc_info.value)
+    assert "invalid_credentials" in err_msg
+    assert "TEST_SUPABASE_USER_A" in err_msg and "TEST_SUPABASE_USER_B" in err_msg
     assert PASS_A not in err_msg and PASS_B not in err_msg and PUB_KEY not in err_msg
+    assert "refresh=canary" not in err_msg
     assert not env_file.exists()
     captured = capsys.readouterr()
     assert PASS_A not in caplog.text + captured.out + captured.err
@@ -313,3 +321,90 @@ def test_mint_staging_jwts_rejects_missing_sub_missing_exp_expired_and_mismatche
         assert bad_tok not in combined
         assert PASS_A not in combined
         assert PUB_KEY not in combined
+
+
+@pytest.mark.parametrize(
+    ("token_status", "token_body", "settings_status", "settings_body", "expected_category"),
+    [
+        (400, {"error_code": "invalid_credentials", "msg": f"Invalid login credentials secret={PASS_A}"}, 200, {"external": {"email": True}}, "invalid_credentials"),
+        (400, {"error_code": "email_not_confirmed", "msg": "Email not confirmed"}, 200, {"external": {"email": True}}, "email_not_confirmed"),
+        (400, {"error_code": "email_provider_disabled", "msg": "Email logins are disabled"}, 200, {"external": {"email": False}}, "email_provider_disabled"),
+        (400, {"error_code": "invalid_credentials"}, 200, {"external": {"email": False}}, "email_provider_disabled"),
+        (401, {"message": f"Invalid API key {PUB_KEY}"}, 401, {"message": "Invalid API key"}, "invalid_api_key"),
+        (404, {"message": "Not Found"}, 404, {"message": "Not Found"}, "wrong_project_url"),
+        (502, {"message": f"Bad Gateway raw={PASS_A}"}, 200, {"external": {"email": True}}, "unexpected_auth_response"),
+    ],
+)
+def test_mint_staging_jwts_diagnostic_categories_without_secret_leaks(
+    monkeypatch,
+    tmp_path,
+    caplog,
+    capsys,
+    token_status,
+    token_body,
+    settings_status,
+    settings_body,
+    expected_category,
+):
+    env_file = tmp_path / "github.env"
+    _configure_env(monkeypatch, env_file)
+    caplog.set_level(logging.DEBUG)
+
+    def _post_err(url: str, *, json=None, headers=None, **_kw):
+        assert url == f"{STAGING_URL}/auth/v1/token?grant_type=password"
+        assert headers == {"apikey": PUB_KEY, "Content-Type": "application/json"}
+        assert set(json.keys()) == {"email", "password"}
+        return SimpleNamespace(status_code=token_status, json=lambda: token_body)
+
+    def _get_settings(url: str, *, headers=None, **_kw):
+        assert url == f"{STAGING_URL}/auth/v1/settings"
+        assert headers == {"apikey": PUB_KEY, "Accept": "application/json"}
+        return SimpleNamespace(status_code=settings_status, json=lambda: settings_body)
+
+    with (
+        patch("backend.staging_auth.requests.post", side_effect=_post_err),
+        patch("backend.staging_auth.requests.get", side_effect=_get_settings),
+        pytest.raises(staging_auth.StagingAuthError, match=expected_category) as exc_info,
+    ):
+        staging_auth.mint_and_export_staging_jwts()
+
+    assert not env_file.exists()
+    combined = str(exc_info.value) + caplog.text + capsys.readouterr().out
+    assert PASS_A not in combined
+    assert PASS_B not in combined
+    assert PUB_KEY not in combined
+
+
+def test_mint_staging_jwts_checks_user_b_separately_and_flags_shape_anomalies(monkeypatch, tmp_path):
+    env_file = tmp_path / "github.env"
+    _configure_env(monkeypatch, env_file)
+    monkeypatch.setenv("TEST_SUPABASE_USER_A_EMAIL", " stage-a@example.com ")
+    monkeypatch.setenv("TEST_SUPABASE_USER_A_PASSWORD", PASS_A + "\n")
+    tok_b = _make_test_jwt(USER_B_ID)
+
+    def _a_fails_b_ok(url: str, *, json=None, **_kw):
+        if json["email"] == "stage-a@example.com":
+            return SimpleNamespace(status_code=400, json=lambda: {"error_code": "invalid_credentials"})
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"access_token": tok_b, "user": {"id": USER_B_ID}},
+        )
+
+    def _ok_settings(url: str, **_kw):
+        return SimpleNamespace(status_code=200, json=lambda: {"external": {"email": True}})
+
+    with (
+        patch("backend.staging_auth.requests.post", side_effect=_a_fails_b_ok),
+        patch("backend.staging_auth.requests.get", side_effect=_ok_settings),
+        pytest.raises(staging_auth.StagingAuthError) as exc_info,
+    ):
+        staging_auth.mint_and_export_staging_jwts()
+
+    msg = str(exc_info.value)
+    assert "TEST_SUPABASE_USER_A" in msg
+    assert "invalid_credentials" in msg
+    assert "password_has_newline=True" in msg
+    assert "email_had_whitespace=True" in msg
+    assert "TEST_SUPABASE_USER_B authenticated successfully" in msg
+    assert PASS_A not in msg and tok_b not in msg
+    assert not env_file.exists()
