@@ -249,10 +249,10 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         "NEO4J_URI": _is_set("NEO4J_URI"),
         "NEO4J_USERNAME": _is_set("NEO4J_USERNAME"),
         "NEO4J_PASSWORD": _is_set("NEO4J_PASSWORD"),
-        "EMBEDDING_API_KEY": _is_set("EMBEDDING_API_KEY") or _is_set("LLM_API_KEY") or _is_set("OPENAI_API_KEY"),
-        "LLM_API_KEY": _is_set("LLM_API_KEY") or _is_set("OPENAI_API_KEY"),
-        "LLM_MODEL": _is_set("LLM_MODEL"),
-        "EMBEDDING_MODEL": _is_set("EMBEDDING_MODEL"),
+        "GEMINI_API_KEY": _is_set("GEMINI_API_KEY"),
+        "GEMINI_LLM_MODEL": _is_set("GEMINI_LLM_MODEL"),
+        "GEMINI_EMBEDDING_MODEL": _is_set("GEMINI_EMBEDDING_MODEL"),
+        "GEMINI_EMBEDDING_DIMENSION": _is_set("GEMINI_EMBEDDING_DIMENSION"),
         "VITE_API_BASE_URL": _is_set("VITE_API_BASE_URL"),
     }
 
@@ -318,12 +318,12 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         chroma_state = STATE_NOT_CONFIGURED
         blockers.append("Chroma Cloud (CHROMA_API_KEY/TENANT/DATABASE) or CHROMA_HOST not configured; only local PersistentClient is available.")
 
-    llm_state = STATE_READY if env_presence["LLM_API_KEY"] else STATE_NOT_CONFIGURED
-    emb_state = STATE_READY if env_presence["EMBEDDING_API_KEY"] else STATE_NOT_CONFIGURED
+    llm_state = STATE_READY if env_presence["GEMINI_API_KEY"] else STATE_NOT_CONFIGURED
+    emb_state = STATE_READY if env_presence["GEMINI_API_KEY"] else STATE_NOT_CONFIGURED
     if llm_state != STATE_READY:
-        blockers.append("Missing LLM_API_KEY (or OPENAI_API_KEY) for live completion/workflow verification.")
+        blockers.append("Missing GEMINI_API_KEY for live Gemini completion/workflow verification.")
     if emb_state != STATE_READY:
-        blockers.append("Missing EMBEDDING_API_KEY for live vector generation/querying verification.")
+        blockers.append("Missing GEMINI_API_KEY for live Gemini embedding/querying verification.")
 
     if env_presence["VITE_API_BASE_URL"] and not _safe_http_or_https_ok("VITE_API_BASE_URL"):
         cors_state = STATE_INVALID
@@ -346,8 +346,8 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
             "supabase_storage": {"config_status": supabase_state, "live_health": STATE_NOT_TESTED},
             "neo4j_staging": {"config_status": neo4j_state, "live_health": STATE_NOT_TESTED},
             "chromadb_staging": {"config_status": chroma_state, "mode": settings.chroma_host or ("cloud" if chroma_cloud_all else "local_persistent"), "live_health": STATE_NOT_TESTED},
-            "external_embeddings": {"config_status": emb_state, "model": settings.embedding_model, "live_health": STATE_NOT_TESTED},
-            "external_llm": {"config_status": llm_state, "model": settings.llm_model, "live_health": STATE_NOT_TESTED},
+            "external_embeddings": {"config_status": emb_state, "provider": "google_gemini", "model": settings.gemini_embedding_model, "dimension": settings.gemini_embedding_dimension, "live_health": STATE_NOT_TESTED},
+            "external_llm": {"config_status": llm_state, "provider": "google_gemini", "model": settings.gemini_llm_model, "live_health": STATE_NOT_TESTED},
             "frontend_cors_and_origin": {"config_status": cors_state},
         },
         "blockers": blockers,

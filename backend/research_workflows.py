@@ -677,7 +677,7 @@ def _run_research_gap_analysis(
 
     llm_used = False
     llm_error_note: str | None = None
-    if os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"):
+    if os.getenv("GEMINI_API_KEY", "").strip():
         excerpts = "\n\n".join(
             f'<evidence_passage id="{item.citation_id}" paper_id="{item.paper_uuid}" title="{item.paper_title}" page="{item.page}">\n{item.supporting_passage}\n</evidence_passage>'
             for item in ledger[:16]
@@ -700,7 +700,7 @@ def _run_research_gap_analysis(
             ensure_ascii=False,
         )
         try:
-            raw = pipeline.EmbeddingProvider().complete(
+            raw = pipeline.GeminiProvider().complete(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 json_mode=True,
             )

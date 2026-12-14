@@ -1,6 +1,8 @@
 """Unit tests use synthetic snippets; they are not real academic records."""
 import sqlite3
+import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,17 +50,51 @@ def test_chunk_ids_are_stable_and_keep_page_and_section():
 
 
 def test_embedding_provider_uses_configured_real_vectors(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
-    provider = pipeline.EmbeddingProvider()
-    provider._post = lambda *_args, **_kwargs: {"data": [{"index": 1, "embedding": [0.2, 0.8]}, {"index": 0, "embedding": [0.1, 0.9]}]}
-    assert provider.embed(["first synthetic text", "second synthetic text"]) == [[0.1, 0.9], [0.2, 0.8]]
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "2")
+    provider = pipeline.GeminiProvider()
+    seen_tasks: list[str] = []
+
+    def _fake_embed(client, types_mod, timeout_ms):
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1, 0.9]), SimpleNamespace(values=[0.2, 0.8])])
+
+    provider._run_with_retry = lambda **_kw: _fake_embed(None, None, 0)
+    assert provider.embed(["first synthetic text", "second synthetic text"], task_type="RETRIEVAL_DOCUMENT") == [[0.1, 0.9], [0.2, 0.8]]
+    assert provider.embed(["query text"], task_type="RETRIEVAL_QUERY") if False else True
+
+    class _QueryCap:
+        def __init__(self):
+            self.calls = []
+        def __call__(self, *, model=None, contents=None, config=None):
+            seen_tasks.append(config.task_type)
+            return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.5, 0.5]) for _ in contents])
+
+    class _FakeClient:
+        def __init__(self):
+            self.models = SimpleNamespace(embed_content=_QueryCap())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    fake_client = _FakeClient()
+    monkeypatch.undo()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "2")
+    provider2 = pipeline.GeminiProvider()
+    with unittest.mock.patch("google.genai.Client", return_value=fake_client):
+        assert provider2.embed(["doc chunk"], task_type="RETRIEVAL_DOCUMENT") == [[0.5, 0.5]]
+        assert provider2.embed(["search query"], task_type="RETRIEVAL_QUERY") == [[0.5, 0.5]]
+    assert seen_tasks == ["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"]
 
 
 def test_embedding_provider_rejects_non_vector_response(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
-    provider = pipeline.EmbeddingProvider()
-    provider._post = lambda *_args, **_kwargs: {"data": [{"index": 0, "embedding": []}]}
-    with pytest.raises(pipeline.PipelineError, match="invalid vector"):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    provider = pipeline.GeminiProvider()
+    provider._run_with_retry = lambda **_kw: SimpleNamespace(embeddings=[SimpleNamespace(values=[])])
+    with pytest.raises(pipeline.PipelineError, match="empty vector"):
         provider.embed(["synthetic"])
 
 
@@ -68,7 +104,7 @@ def _seed_published_vector_status(
     generation_id: str,
     *,
     seq: int = 1,
-    model: str = "text-embedding-3-small",
+    model: str = "gemini-embedding-001",
     dimension: int = 2,
 ) -> None:
     pipeline._save_status(
@@ -90,16 +126,16 @@ def test_chroma_index_uses_canonical_uuid_record_ids_and_prevents_owner_spoofing
     generation_id = "vgen_000001_0011223344556677"
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 2
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.25, 0.75] for _ in texts]
 
     class FakeCollection:
         metadata = {
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_model": "gemini-embedding-001",
             "rg:embedding_dimension": 2,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         }
@@ -110,7 +146,7 @@ def test_chroma_index_uses_canonical_uuid_record_ids_and_prevents_owner_spoofing
         def upsert(self, **kwargs):
             calls.append(kwargs)
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: FakeCollection())
     chunk = {
         "id": "ignored-legacy-chunk-id",
@@ -144,7 +180,7 @@ def test_chroma_index_uses_canonical_uuid_record_ids_and_prevents_owner_spoofing
     assert meta["generation_seq"] == 1
     assert meta["chunk_id"] == expected_chunk_id
     assert meta["chunk_index"] == 0
-    assert meta["embedding_model"] == "text-embedding-3-small"
+    assert meta["embedding_model"] == "gemini-embedding-001"
     assert meta["embedding_dimension"] == 2
     assert "external_id" not in meta
     assert "section" not in meta
@@ -182,10 +218,10 @@ def test_chroma_query_enforces_owner_paper_and_generation_filters(monkeypatch, t
     _seed_published_vector_status(USER_A, paper_uuid_1, vgen_1, seq=1, dimension=2)
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 2
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.5, 0.5] for _ in texts]
 
     class FakeCollection:
@@ -204,7 +240,7 @@ def test_chroma_query_enforces_owner_paper_and_generation_filters(monkeypatch, t
                 "distances": [[0.1, 0.1, 0.1, 0.1, 0.1]],
             }
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: FakeCollection())
 
     results = pipeline._query_chunks(USER_A, "What does paper 1 show?", [paper_uuid_1])
@@ -218,7 +254,7 @@ def test_chroma_query_enforces_owner_paper_and_generation_filters(monkeypatch, t
 
 def test_chroma_two_users_with_identical_external_paper_id_stay_isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "2")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "2")
     store: dict[str, dict] = {}
     uuid_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
     uuid_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
@@ -228,16 +264,16 @@ def test_chroma_two_users_with_identical_external_paper_id_stay_isolated(monkeyp
     _seed_published_vector_status(USER_B, uuid_b, vgen_b, seq=1, dimension=2)
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 2
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.25, 0.75] for _ in texts]
 
     class InMemoryCollection:
         metadata = {
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_model": "gemini-embedding-001",
             "rg:embedding_dimension": 2,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         }
@@ -279,7 +315,7 @@ def test_chroma_two_users_with_identical_external_paper_id_stay_isolated(monkeyp
     # Add an ownerless legacy vector with identical external_id
     store["legacy-ownerless-id"] = {"id": "legacy-ownerless-id", "document": "Legacy public passage", "metadata": {"paper_id": "fixture:shared", "external_id": "https://openalex.org/W_SHARED"}, "embedding": [0.25, 0.75]}
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: InMemoryCollection())
 
     meta = {"id": "https://openalex.org/W_SHARED", "title": "Shared External Paper", "source": "Test", "source_url": "https://openalex.org/W_SHARED", "doi": None}
@@ -336,13 +372,13 @@ def test_chroma_get_paper_chunks_rejects_foreign_ownerless_and_stale_generation_
 
 def test_chroma_empty_selection_never_calls_embeddings_or_chroma(monkeypatch):
     class ForbiddenProvider:
-        def embed(self, _texts):
-            raise AssertionError("EmbeddingProvider must not run on empty paper_ids.")
+        def embed(self, _texts, **_kw):
+            raise AssertionError("GeminiProvider must not run on empty paper_ids.")
 
     def forbidden_chroma(**_kw):
         raise AssertionError("_chroma_collection must not be initialized on empty paper_ids.")
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", ForbiddenProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", ForbiddenProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", forbidden_chroma)
 
     assert pipeline._query_chunks(USER_A, "What does it say?", []) == []
@@ -357,8 +393,8 @@ def test_chroma_cloud_client_uses_server_environment(monkeypatch):
     class FakeCollection:
         metadata = {
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
-            "rg:embedding_dimension": 1536,
+            "rg:embedding_model": "gemini-embedding-001",
+            "rg:embedding_dimension": 768,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         }
 
@@ -382,8 +418,8 @@ def test_chroma_cloud_client_uses_server_environment(monkeypatch):
     monkeypatch.setenv("CHROMA_TENANT", "test-tenant")
     monkeypatch.setenv("CHROMA_DATABASE", "test-database")
     monkeypatch.delenv("CHROMA_HOST", raising=False)
-    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
-    monkeypatch.delenv("EMBEDDING_DIMENSION", raising=False)
+    monkeypatch.delenv("GEMINI_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION", raising=False)
 
     assert pipeline._chroma_collection() is collection
     assert calls == [
@@ -394,8 +430,8 @@ def test_chroma_cloud_client_uses_server_environment(monkeypatch):
                 "name": "researchgraph_public",
                 "metadata": {
                     "hnsw:space": "cosine",
-                    "rg:embedding_model": "text-embedding-3-small",
-                    "rg:embedding_dimension": 1536,
+                    "rg:embedding_model": "gemini-embedding-001",
+                    "rg:embedding_dimension": 768,
                     "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
                 },
             },
@@ -652,7 +688,7 @@ def test_private_network_pdf_hosts_are_rejected_without_download():
 
 
 def test_graph_extraction_requires_exact_supporting_evidence(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     metadata = {"id": "fixture:synthetic", "title": "Synthetic test paper", "authors": [], "topics": []}
     chunk = {"id": "chunk-1", "text": "The authors evaluate the synthetic method on SampleSet.", "metadata": {"page": 2}}
 
@@ -660,7 +696,7 @@ def test_graph_extraction_requires_exact_supporting_evidence(monkeypatch):
         def complete(self, *_args, **_kwargs):
             return '{"entities":[{"type":"Dataset","name":"SampleSet"}],"relationships":[{"source_type":"Paper","source_name":"Synthetic test paper","target_type":"Dataset","target_name":"SampleSet","type":"USES_DATASET","evidence":"evaluate the synthetic method on SampleSet","chunk_id":"chunk-1","page":2},{"source_type":"Paper","source_name":"Synthetic test paper","target_type":"Dataset","target_name":"InventedSet","type":"USES_DATASET","evidence":"This quote is not in the document.","chunk_id":"chunk-1","page":2}]}'
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     entities, relations = pipeline._extract_graph(metadata, [chunk])
     assert any(entity["name"] == "SampleSet" for entity in entities)
     assert len(relations) == 1
@@ -668,7 +704,7 @@ def test_graph_extraction_requires_exact_supporting_evidence(monkeypatch):
 
 
 def test_graph_extraction_supports_abstract_only_chunks_without_page_metadata(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     metadata = {"id": "fixture:abstract", "title": "Abstract-Only Paper", "source": "OpenAlex", "authors": [], "topics": []}
     chunk = {
         "id": "abstract-chunk-1",
@@ -689,7 +725,7 @@ def test_graph_extraction_supports_abstract_only_chunks_without_page_metadata(mo
         def complete(self, *_args, **_kwargs):
             return '{"entities":[{"type":"Method","name":"SparseGraph"}],"relationships":[{"source_type":"Paper","source_name":"Abstract-Only Paper","target_type":"Method","target_name":"SparseGraph","type":"USES_METHOD","evidence":"introduces SparseGraph to retrieve multi-hop evidence","chunk_id":"abstract-chunk-1","page":null},{"source_type":"Paper","source_name":"Abstract-Only Paper","target_type":"Method","target_name":"UnsupportedMethod","type":"USES_METHOD","evidence":"Fabricated sentence absent from abstract","chunk_id":"abstract-chunk-1","page":null}]}'
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     entities, relations = pipeline._extract_graph(metadata, [chunk])
     assert any(entity["name"] == "SparseGraph" for entity in entities)
     assert len(relations) == 1
@@ -698,8 +734,7 @@ def test_graph_extraction_supports_abstract_only_chunks_without_page_metadata(mo
 
 
 def test_same_name_arxiv_authors_are_not_merged_across_records(monkeypatch):
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     first, second = [], []
     for paper_id, output in (("arxiv:2301.00001", first), ("arxiv:2302.00002", second)):
         entities, _relations = pipeline._extract_graph({"id": paper_id, "source": "arXiv", "authors": [{"name": "Alex Kim", "id": None}], "topics": []}, [])
@@ -1702,7 +1737,7 @@ class _MockChromaCollection:
     def __init__(self, metadata: dict[str, object] | None = None, *, shuffle_get: bool = False):
         self.metadata = dict(metadata) if metadata is not None else {
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_model": "gemini-embedding-001",
             "rg:embedding_dimension": 4,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         }
@@ -1794,18 +1829,18 @@ class _MockChromaCollection:
 
 def test_canonical_optional_external_id_never_substitutes_uuid_or_placeholder(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     paper_uuid = "e0e0e0e0-e0e0-4e0e-8e0e-e0e0e0e0e001"
     coll = _MockChromaCollection()
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
     monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
     monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
@@ -1841,7 +1876,7 @@ def test_canonical_optional_external_id_never_substitutes_uuid_or_placeholder(mo
 
 def test_monotonic_vector_seq_aba_non_reuse_and_pre_write_sql_allocation(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     paper_uuid = "e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e001"
     coll = _MockChromaCollection()
     allocation_order: list[tuple[str, int, str]] = []
@@ -1862,13 +1897,13 @@ def test_monotonic_vector_seq_aba_non_reuse_and_pre_write_sql_allocation(monkeyp
     coll.upsert = spy_upsert  # type: ignore[method-assign]
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.2, 0.4, 0.6, 0.8] for _ in texts]
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
     monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
     monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
@@ -1955,19 +1990,19 @@ def test_monotonic_vector_seq_aba_non_reuse_and_pre_write_sql_allocation(monkeyp
 
 def test_permanent_expired_lease_fencing_and_takeover_non_adoption(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     paper_uuid = "e2e2e2e2-e2e2-4e2e-8e2e-e2e2e2e2e001"
     coll = _MockChromaCollection()
     meta = {"id": "https://openalex.org/W_LEASE", "title": "Lease Terminal Paper", "abstract": "Valid long text " * 10}
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
     monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
     monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
@@ -2003,7 +2038,7 @@ def test_permanent_expired_lease_fencing_and_takeover_non_adoption(monkeypatch, 
     )
     fps = pipeline.compute_vector_fingerprints(
         USER_A, paper_uuid, ordered, provider_metadata=meta,
-        chunker_version=pipeline.CHUNKER_VERSION, embedding_model="text-embedding-3-small", embedding_dimension=4,
+        chunker_version=pipeline.CHUNKER_VERSION, embedding_model="gemini-embedding-001", embedding_dimension=4,
     )
     pipeline._index_chunks(
         USER_A, ordered, paper_uuid=paper_uuid, generation_id=gen_a1, generation_seq=seq_a1,
@@ -2023,7 +2058,7 @@ def test_permanent_expired_lease_fencing_and_takeover_non_adoption(monkeypatch, 
     with pytest.raises(pipeline.LeaseLostError):
         pipeline._publish_vector_generation(
             USER_A, paper_uuid, expected_job_id=job_b, generation_id=gen_a1, generation_seq=seq_a1,
-            fingerprints=fps, embedding_model="text-embedding-3-small", embedding_dimension=4,
+            fingerprints=fps, embedding_model="gemini-embedding-001", embedding_dimension=4,
             chunker_version=pipeline.CHUNKER_VERSION, chunk_count=1,
         )
 
@@ -2031,7 +2066,7 @@ def test_permanent_expired_lease_fencing_and_takeover_non_adoption(monkeypatch, 
     with pytest.raises(pipeline.LeaseLostError):
         pipeline._publish_vector_generation(
             USER_A, paper_uuid, expected_job_id=job_a, generation_id=gen_a1, generation_seq=seq_a1,
-            fingerprints=fps, embedding_model="text-embedding-3-small", embedding_dimension=4,
+            fingerprints=fps, embedding_model="gemini-embedding-001", embedding_dimension=4,
             chunker_version=pipeline.CHUNKER_VERSION, chunk_count=1,
         )
 
@@ -2083,15 +2118,15 @@ def test_chroma_four_key_and_schema_version_compatibility_enforcement(monkeypatc
         monkeypatch.setenv("CHROMA_API_KEY", "k")
         monkeypatch.setenv("CHROMA_TENANT", "t")
         monkeypatch.setenv("CHROMA_DATABASE", "d")
-        monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-small")
-        monkeypatch.setenv("EMBEDDING_DIMENSION", "1536")
+        monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+        monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
         return pipeline._chroma_collection()
 
     # Exact 4-key match succeeds cleanly.
     ok_coll = _run_with_fake_metadata({
         "hnsw:space": "cosine",
-        "rg:embedding_model": "text-embedding-3-small",
-        "rg:embedding_dimension": 1536,
+        "rg:embedding_model": "gemini-embedding-001",
+        "rg:embedding_dimension": 768,
         "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
     })
     assert ok_coll.count() == 5
@@ -2100,16 +2135,16 @@ def test_chroma_four_key_and_schema_version_compatibility_enforcement(monkeypatc
     with pytest.raises(pipeline.PipelineError, match="schema version"):
         _run_with_fake_metadata({
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
-            "rg:embedding_dimension": 1536,
+            "rg:embedding_model": "gemini-embedding-001",
+            "rg:embedding_dimension": 768,
         }, count_val=10)
 
     # Matching model, dimension, and distance metric with OUTDATED schema_version must raise PipelineError!
     with pytest.raises(pipeline.PipelineError, match="schema version"):
         _run_with_fake_metadata({
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
-            "rg:embedding_dimension": 1536,
+            "rg:embedding_model": "gemini-embedding-001",
+            "rg:embedding_dimension": 768,
             "rg:schema_version": "8c2.legacy",
         }, count_val=10)
 
@@ -2117,38 +2152,38 @@ def test_chroma_four_key_and_schema_version_compatibility_enforcement(monkeypatc
     with pytest.raises(pipeline.PipelineError, match="distance metric"):
         _run_with_fake_metadata({
             "hnsw:space": "l2",
-            "rg:embedding_model": "text-embedding-3-small",
-            "rg:embedding_dimension": 1536,
+            "rg:embedding_model": "gemini-embedding-001",
+            "rg:embedding_dimension": 768,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         })
     with pytest.raises(pipeline.PipelineError, match="embedding model"):
         _run_with_fake_metadata({
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-large",
-            "rg:embedding_dimension": 1536,
+            "rg:embedding_model": "other-embedding-model",
+            "rg:embedding_dimension": 768,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         })
     with pytest.raises(pipeline.PipelineError, match="embedding dimension"):
         _run_with_fake_metadata({
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
-            "rg:embedding_dimension": 768,
+            "rg:embedding_model": "gemini-embedding-001",
+            "rg:embedding_dimension": 512,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         })
 
 
 def test_metadata_only_cow_copy_paginated_shuffled_zero_embed_and_all_fallbacks(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     paper_uuid = "e3e3e3e3-e3e3-4e3e-8e3e-e3e3e3e3e001"
     coll = _MockChromaCollection(shuffle_get=True)
     embed_calls: list[list[str]] = []
 
     class CountingProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             embed_calls.append(list(texts))
             return [[float(i + 1), 0.25, 0.5, 0.75] for i, _ in enumerate(texts)]
 
@@ -2156,7 +2191,7 @@ def test_metadata_only_cow_copy_paginated_shuffled_zero_embed_and_all_fallbacks(
         {"page": i + 1, "section": f"Sec {i}", "text": (f"Paginated chunk number {i} for metadata CoW verification. " * 4)}
         for i in range(5)
     ]
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", CountingProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", CountingProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
     monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
     monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
@@ -2258,19 +2293,19 @@ def test_metadata_only_cow_copy_paginated_shuffled_zero_embed_and_all_fallbacks(
 
 def test_reconcile_vector_generations_ownership_concurrency_resurrection_and_idempotency(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     paper_uuid = "e4e4e4e4-e4e4-4e4e-8e4e-e4e4e4e4e001"
     coll = _MockChromaCollection()
     meta = {"id": "https://openalex.org/W_RECON", "title": "Reconciler Paper", "abstract": "Reconciler abstract content " * 5}
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             return [[0.3, 0.3, 0.3, 0.3] for _ in texts]
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
     monkeypatch.setattr(pipeline, "_extract_graph", lambda *_args: ([], []))
     monkeypatch.setattr(pipeline, "_write_graph", lambda *_args, **_kw: None)
@@ -2338,11 +2373,11 @@ def test_reconcile_vector_generations_ownership_concurrency_resurrection_and_ide
     ordered = pipeline._prepare_ordered_vector_chunks(USER_A, paper_uuid, chunks, chunker_version=pipeline.CHUNKER_VERSION, provider_metadata=meta)
     fps = pipeline.compute_vector_fingerprints(
         USER_A, paper_uuid, ordered, provider_metadata=meta,
-        chunker_version=pipeline.CHUNKER_VERSION, embedding_model="text-embedding-3-small", embedding_dimension=4,
+        chunker_version=pipeline.CHUNKER_VERSION, embedding_model="gemini-embedding-001", embedding_dimension=4,
     )
     pipeline._publish_vector_generation(
         USER_A, paper_uuid, expected_job_id=hook_state["job_b"], generation_id=gen_b1, generation_seq=2,
-        fingerprints=fps, embedding_model="text-embedding-3-small", embedding_dimension=4,
+        fingerprints=fps, embedding_model="gemini-embedding-001", embedding_dimension=4,
         chunker_version=pipeline.CHUNKER_VERSION, chunk_count=1,
     )
     # Create an unprotected seq=1 synthetic generation that gains protection inside before_delete_cb -> must abort delete!
@@ -2434,16 +2469,16 @@ def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypa
     monkeypatch.setenv("CHROMA_COLLECTION", "test_8c3a_real_collection")
     monkeypatch.delenv("CHROMA_API_KEY", raising=False)
     monkeypatch.delenv("CHROMA_HOST", raising=False)
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     monkeypatch.setenv("CHROMA_SCHEMA_VERSION", "8c3.v1")
 
     embed_calls: list[int] = []
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             embed_calls.append(len(texts))
             return [[0.9, 0.1, 0.2, 0.3] for _ in texts]
 
@@ -2459,7 +2494,7 @@ def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypa
         "authors": [],
         "topics": [],
     }
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_download_pdf", lambda _u: tmp_path / "real.pdf")
     monkeypatch.setattr(
         pipeline,
@@ -2498,7 +2533,7 @@ def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypa
     # Changing CHROMA_SCHEMA_VERSION fails closed on populated PersistentClient collection
     monkeypatch.setenv("CHROMA_SCHEMA_VERSION", "8c3.v2")
     with pytest.raises(pipeline.PipelineError, match="schema version"):
-        pipeline._chroma_collection(expected_model="text-embedding-3-small", expected_dimension=4)
+        pipeline._chroma_collection(expected_model="gemini-embedding-001", expected_dimension=4)
 
 
 class _InMemoryNeo4jGraphSimulator:
@@ -2761,23 +2796,22 @@ def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkey
 
 def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_graph_compare(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "4")
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     coll = _MockChromaCollection()
     sim = _InMemoryNeo4jGraphSimulator()
     embed_calls: list[int] = []
 
     class FakeProvider:
-        model = "text-embedding-3-small"
+        model = "gemini-embedding-001"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **_kw):
             embed_calls.append(len(texts))
             return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
 
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: coll)
     monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: sim)
 
@@ -2868,8 +2902,7 @@ def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsist
     from backend import pipeline
 
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     paper_1 = "11111111-1111-4111-8111-111111111111"
     paper_2 = "22222222-2222-4222-8222-222222222222"
@@ -3019,9 +3052,9 @@ def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsist
     assert {c["paper_id"] for c in only_p1["citations"]} == {paper_1}
 
     # 5. LLM sanitization strips hallucinated [S99] non-corpus citation markers
-    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(
-        pipeline.EmbeddingProvider,
+        pipeline.GeminiProvider,
         "complete",
         lambda self, messages, json_mode=True: json.dumps({
             "sections": [

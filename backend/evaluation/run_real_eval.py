@@ -51,11 +51,9 @@ def inspect_real_corpus_readiness(
             continue
         staged.append({"paper_key": pkey, "path": str(resolved), "sha256": sha})
 
-    has_emb_key = bool(
-        os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    )
+    has_emb_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
     if not has_emb_key:
-        blockers.append("EMBEDDING_API_KEY / LLM_API_KEY is not configured in environment.")
+        blockers.append("GEMINI_API_KEY is not configured in environment.")
 
     return {
         "dataset_version": manifest.get("dataset_version"),

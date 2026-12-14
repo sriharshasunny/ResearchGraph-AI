@@ -26,16 +26,14 @@ services:
         sync: false
       - key: CHROMA_COLLECTION
         value: researchgraph_public
-      - key: LLM_API_KEY
+      - key: GEMINI_API_KEY
         sync: false
-      - key: EMBEDDING_API_KEY
-        sync: false
-      - key: LLM_BASE_URL
-        value: https://api.openai.com/v1
-      - key: LLM_MODEL
-        value: gpt-4o-mini
-      - key: EMBEDDING_MODEL
-        value: text-embedding-3-small
+      - key: GEMINI_LLM_MODEL
+        value: gemini-3.8-flash
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: GEMINI_EMBEDDING_DIMENSION
+        value: 768
       - key: NEO4J_URI
         sync: false
       - key: NEO4J_USERNAME

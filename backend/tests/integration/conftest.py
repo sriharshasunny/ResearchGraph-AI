@@ -46,7 +46,7 @@ def has_live_staging_neo4j() -> bool:
 
 
 def has_live_staging_ai() -> bool:
-    return bool((os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip())
+    return bool(os.getenv("GEMINI_API_KEY", "").strip())
 
 
 def make_valid_academic_pdf_bytes(text: str) -> bytes:

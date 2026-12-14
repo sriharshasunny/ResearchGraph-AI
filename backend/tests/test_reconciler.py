@@ -17,7 +17,7 @@ class _MockChromaForReconciler:
         self.records: dict[str, dict] = {}
         self.metadata = {
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_model": "gemini-embedding-001",
             "rg:embedding_dimension": 4,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         }

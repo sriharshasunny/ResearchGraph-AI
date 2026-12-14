@@ -675,11 +675,14 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
         model = "test-embed"
         dimension = 4
 
-        def embed(self, texts):
+        def embed(self, texts, **kwargs):
+            task = kwargs.get("task_type")
+            if task is not None:
+                assert task in {"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"}
             return [[0.25, 0.25, 0.25, 0.25] for _ in texts]
 
     monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: mem_collection)
-    monkeypatch.setattr(pipeline, "EmbeddingProvider", _FakeEmbedder)
+    monkeypatch.setattr(pipeline, "GeminiProvider", _FakeEmbedder)
     monkeypatch.setattr(
         pipeline,
         "_extract_graph",

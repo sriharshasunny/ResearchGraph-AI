@@ -102,8 +102,7 @@ def test_evidence_ledger_deduplicates_merges_vector_and_graph_and_rejects_bad_cl
 
 def test_compare_papers_includes_12_dimensions_not_reported_and_comparability_safeguard(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     pipeline._save_status(USER_A, P1, paper={"id": P1, "paper_uuid": P1, "title": "P1 Clinical", "year": 2025, "abstract": "Address QA latency.", "authors": []}, vector_ready=True, vector_generation_id="v1")
     pipeline._save_status(USER_A, P2, paper={"id": P2, "paper_uuid": P2, "title": "P2 Vision", "year": 2024, "abstract": "Address classification.", "authors": []}, vector_ready=True, vector_generation_id="v2")
@@ -130,7 +129,7 @@ def test_compare_papers_includes_12_dimensions_not_reported_and_comparability_sa
 
 
 def test_research_gap_analysis_prevents_global_novelty_and_rejects_uncited_llm_gaps(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     with research_workflow_eval._workflow_eval_env():
         fake_llm_json = json.dumps({
             "candidates": [
@@ -152,7 +151,7 @@ def test_research_gap_analysis_prevents_global_novelty_and_rejects_uncited_llm_g
                 },
             ]
         })
-        with patch.object(pipeline.EmbeddingProvider, "complete", return_value=fake_llm_json):
+        with patch.object(pipeline.GeminiProvider, "complete", return_value=fake_llm_json):
             wf = research_workflows.run_research_workflow(
                 research_workflow_eval.WF_EVAL_OWNER,
                 research_workflows.WorkflowRequest(workflow_type="research_gap_analysis", question="Open gaps in Clinical QA"),
@@ -166,9 +165,9 @@ def test_research_gap_analysis_prevents_global_novelty_and_rejects_uncited_llm_g
 
 
 def test_workflow_handles_llm_failure_and_empty_scope_safely(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     with research_workflow_eval._workflow_eval_env():
-        with patch.object(pipeline.EmbeddingProvider, "complete", side_effect=pipeline.PipelineError("LLM rate limit 429")):
+        with patch.object(pipeline.GeminiProvider, "complete", side_effect=pipeline.PipelineError("LLM rate limit 429")):
             wf = research_workflows.run_research_workflow(
                 research_workflow_eval.WF_EVAL_OWNER,
                 research_workflows.WorkflowRequest(workflow_type="research_question_analysis", question="Which models are used in Clinical QA?"),

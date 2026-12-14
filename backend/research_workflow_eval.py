@@ -135,11 +135,11 @@ def _workflow_eval_env():
         with (
             patch.object(pipeline, "_root", return_value=tmp_root),
             patch.object(pipeline, "_chroma_collection", return_value=chroma),
-            patch.object(pipeline.EmbeddingProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)),
+            patch.object(pipeline.GeminiProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)),
             patch.object(pipeline, "_neo4j_driver", side_effect=lambda: graph_eval._EvalDriver(graph_store)),
             patch.dict(
                 os.environ,
-                {"EMBEDDING_MODEL": embedder.model, "EMBEDDING_DIMENSION": str(embedder.dimension), "RAG_MAX_COSINE_DISTANCE": "0.95"},
+                {"GEMINI_EMBEDDING_MODEL": embedder.model, "GEMINI_EMBEDDING_DIMENSION": str(embedder.dimension), "RAG_MAX_COSINE_DISTANCE": "0.95"},
                 clear=False,
             ),
         ):
@@ -178,7 +178,7 @@ def run_workflow_evaluation_benchmark() -> dict[str, Any]:
     latencies: list[float] = []
     with _workflow_eval_env():
         # Ensure deterministic no-LLM retrieval_only baseline first (isolated from external API keys)
-        with patch.dict(os.environ, {"LLM_API_KEY": "", "OPENAI_API_KEY": ""}):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
             # 1. Literature Review
             t0 = time.perf_counter()
             lit = research_workflows.run_research_workflow(

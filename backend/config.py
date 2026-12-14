@@ -77,12 +77,10 @@ class AppSettings:
     supabase_publishable_key: str
     supabase_private_bucket: str
     cors_origins: tuple[str, ...]
-    llm_base_url: str
-    llm_model: str
-    embedding_model: str
-    embedding_dimension: int | None
-    has_llm_key: bool
-    has_embedding_key: bool
+    gemini_llm_model: str
+    gemini_embedding_model: str
+    gemini_embedding_dimension: int
+    has_gemini_key: bool
     chroma_api_key_set: bool
     chroma_tenant_set: bool
     chroma_database_set: bool
@@ -137,8 +135,7 @@ def load_settings() -> AppSettings:
     else:
         cors_raw = cors_env
     cors_origins = tuple(origin.strip().rstrip("/") for origin in cors_raw.split(",") if origin.strip())
-    emb_dim_raw = os.getenv("EMBEDDING_DIMENSION", "").strip()
-    emb_dim = _parse_int_env("EMBEDDING_DIMENSION", 0, minimum=1, maximum=16384) if emb_dim_raw else None
+    emb_dim = _parse_int_env("GEMINI_EMBEDDING_DIMENSION", 768, minimum=1, maximum=16384)
     neo4j_required_raw = os.getenv("NEO4J_REQUIRED", "").strip()
     neo4j_required = (
         _parse_bool_env("NEO4J_REQUIRED", app_env in _STRICT_ENVS)
@@ -152,16 +149,10 @@ def load_settings() -> AppSettings:
         supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
         supabase_private_bucket=os.getenv("SUPABASE_PRIVATE_BUCKET", "research-papers").strip() or "research-papers",
         cors_origins=cors_origins,
-        llm_base_url=(os.getenv("LLM_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/"),
-        llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
-        embedding_model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip() or "text-embedding-3-small",
-        embedding_dimension=emb_dim,
-        has_llm_key=bool(os.getenv("LLM_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()),
-        has_embedding_key=bool(
-            os.getenv("EMBEDDING_API_KEY", "").strip()
-            or os.getenv("LLM_API_KEY", "").strip()
-            or os.getenv("OPENAI_API_KEY", "").strip()
-        ),
+        gemini_llm_model=os.getenv("GEMINI_LLM_MODEL", "").strip() or "gemini-3.8-flash",
+        gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or "gemini-embedding-001",
+        gemini_embedding_dimension=emb_dim,
+        has_gemini_key=bool(os.getenv("GEMINI_API_KEY", "").strip()),
         chroma_api_key_set=bool(os.getenv("CHROMA_API_KEY", "").strip()),
         chroma_tenant_set=bool(os.getenv("CHROMA_TENANT", "").strip()),
         chroma_database_set=bool(os.getenv("CHROMA_DATABASE", "").strip()),
@@ -219,10 +210,6 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
     if any(neo4j_flags) and not all(neo4j_flags):
         raise ConfigurationError("Neo4j requires NEO4J_URI, NEO4J_USERNAME, and NEO4J_PASSWORD together.")
 
-    parsed_llm = urlparse(cfg.llm_base_url)
-    if parsed_llm.scheme not in {"https", "http"} or not parsed_llm.netloc:
-        raise ConfigurationError("LLM_BASE_URL must be a valid HTTP/HTTPS base URL.")
-
     strict = cfg.app_env in _STRICT_ENVS or _parse_bool_env("RG_STRICT_CONFIG", False)
     if strict:
         if not cfg.supabase_url:
@@ -241,8 +228,6 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
             for origin in cfg.cors_origins
         ):
             raise ConfigurationError("Localhost origins in CORS_ORIGINS are forbidden in production.")
-        if parsed_llm.scheme != "https":
-            raise ConfigurationError("LLM_BASE_URL must use HTTPS in staging/production.")
 
     return cfg
 
@@ -255,10 +240,11 @@ def redacted_config_summary(settings: AppSettings | None = None) -> dict[str, ob
         "supabase_configured": bool(cfg.supabase_url and cfg.supabase_publishable_key),
         "private_bucket": cfg.supabase_private_bucket,
         "cors_origin_count": len(cfg.cors_origins),
-        "llm_configured": cfg.has_llm_key,
-        "embeddings_configured": cfg.has_embedding_key,
-        "embedding_model": cfg.embedding_model,
-        "llm_model": cfg.llm_model,
+        "ai_provider": "google_gemini",
+        "gemini_configured": cfg.has_gemini_key,
+        "gemini_embedding_model": cfg.gemini_embedding_model,
+        "gemini_embedding_dimension": cfg.gemini_embedding_dimension,
+        "gemini_llm_model": cfg.gemini_llm_model,
         "chroma_mode": "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local_persistent"),
         "neo4j_configured": bool(cfg.neo4j_uri and cfg.neo4j_username_set and cfg.neo4j_password_set),
         "neo4j_required": cfg.neo4j_required,

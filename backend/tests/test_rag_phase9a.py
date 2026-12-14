@@ -274,59 +274,90 @@ def test_chunking_respects_boundaries_overlap_determinism_and_monotonic_order(mo
 
 
 def test_embedding_provider_batches_retries_transient_errors_and_validates_vectors(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_API_KEY", "test-embed-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     monkeypatch.setenv("RAG_EMBED_BATCH_SIZE", "2")
     monkeypatch.setenv("RAG_AI_MAX_RETRIES", "3")
 
     sleep_delays: list[float] = []
-    provider = pipeline.EmbeddingProvider()
-    post_calls = {"count": 0}
+    provider = pipeline.GeminiProvider()
+    sdk_calls: list[dict] = []
 
-    def fake_requests_post(url, json=None, headers=None, timeout=None):
-        post_calls["count"] += 1
-        batch_inputs = json["input"]
-        if post_calls["count"] == 1:
-            resp = SimpleNamespace(status_code=429, headers={"Retry-After": "0.1"})
-            resp.raise_for_status = lambda: None
-            return resp
-        body = {
-            "data": [
-                {"index": idx, "embedding": [float(len(text)), 0.5, 0.25, 0.1]}
-                for idx, text in enumerate(batch_inputs)
+    def _fake_embed_content(*, model=None, contents=None, config=None):
+        sdk_calls.append({"model": model, "contents": list(contents), "config": config})
+        if len(sdk_calls) == 1:
+            raise SimpleNamespace  # placeholder replaced below
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[float(len(text)), 0.5, 0.25, 0.1])
+                for text in contents
             ]
-        }
-        resp = SimpleNamespace(status_code=200, headers={}, json=lambda: body)
-        resp.raise_for_status = lambda: None
-        return resp
+        )
 
-    orig_post = provider._post
+    from google.genai import errors as genai_errors
+
+    call_idx = {"n": 0}
+
+    def _embed_with_retry(*, model=None, contents=None, config=None):
+        call_idx["n"] += 1
+        sdk_calls.append({"model": model, "contents": list(contents), "config": config})
+        if call_idx["n"] == 1:
+            resp = SimpleNamespace(headers={"Retry-After": "0.1"})
+            raise genai_errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}, resp)
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[float(len(text)), 0.5, 0.25, 0.1])
+                for text in contents
+            ]
+        )
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.models = SimpleNamespace(embed_content=_embed_with_retry)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    fake_client = _FakeClient()
+
+    orig_run = provider._run_with_retry
     with (
-        patch.object(pipeline.requests, "post", side_effect=fake_requests_post),
+        patch("google.genai.Client", return_value=fake_client),
         patch.object(
             provider,
-            "_post",
-            side_effect=lambda ep, pl, key, err: orig_post(ep, pl, key, err, sleep_fn=sleep_delays.append),
+            "_run_with_retry",
+            side_effect=lambda **kw: orig_run(**{**kw, "sleep_fn": sleep_delays.append}),
         ),
     ):
-        vectors = provider.embed(["alpha", "beta", "gamma", "delta", "epsilon"], expected_dimension=4)
+        vectors = provider.embed(
+            ["alpha", "beta", "gamma", "delta", "epsilon"],
+            task_type="RETRIEVAL_DOCUMENT",
+            expected_dimension=4,
+        )
 
     assert len(vectors) == 5
     assert sleep_delays == [0.1]
-    assert post_calls["count"] == 4  # 1 retry + 3 batches
+    assert len(sdk_calls) == 4  # 1 retry + 3 batches
+    assert all(c["model"] == "gemini-embedding-001" for c in sdk_calls)
+    assert all(c["config"].task_type == "RETRIEVAL_DOCUMENT" for c in sdk_calls)
+    assert all(c["config"].output_dimensionality == 4 for c in sdk_calls)
 
     # Reject non-finite vector values and dimension mismatches
     with patch.object(
         provider,
-        "_post",
-        return_value={"data": [{"index": 0, "embedding": [math.nan, 0.2]}]},
+        "_run_with_retry",
+        return_value=SimpleNamespace(embeddings=[SimpleNamespace(values=[math.nan, 0.2, 0.3, 0.4])]),
     ):
-        with pytest.raises(pipeline.PipelineError, match="invalid vector"):
-            provider.embed(["bad-nan"])
+        with pytest.raises(pipeline.PipelineError, match="non-finite vector"):
+            provider.embed(["bad-nan"], expected_dimension=4)
 
     with patch.object(
         provider,
-        "_post",
-        return_value={"data": [{"index": 0, "embedding": [0.1, 0.2]}]},
+        "_run_with_retry",
+        return_value=SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1, 0.2])]),
     ):
         with pytest.raises(pipeline.PipelineError, match="dimension mismatch"):
             provider.embed(["wrong-dim"], expected_dimension=4)
@@ -376,8 +407,8 @@ def test_real_local_chroma_roundtrip_enforces_owner_paper_and_generation_isolati
     with (
         patch.object(pipeline, "_root", return_value=tmp_path),
         patch.object(pipeline, "_chroma_collection", return_value=collection),
-        patch.object(pipeline, "EmbeddingProvider", return_value=embedder),
-        patch.dict(os.environ, {"EMBEDDING_MODEL": "eval-semantic-v1", "EMBEDDING_DIMENSION": "8"}),
+        patch.object(pipeline, "GeminiProvider", return_value=embedder),
+        patch.dict(os.environ, {"GEMINI_EMBEDDING_MODEL": "eval-semantic-v1", "GEMINI_EMBEDDING_DIMENSION": "8"}),
     ):
         pipeline._save_status("owner-a", p1, paper_uuid=p1, status="ready", chunk_count=1, vector_ready=True, vector_generation_id=f"{p1}:v2")
         pipeline._save_status("owner-b", p2_other, paper_uuid=p2_other, status="ready", chunk_count=1, vector_ready=True, vector_generation_id=f"{p2_other}:v1")
@@ -419,8 +450,8 @@ def test_hybrid_bm25_rrf_rescues_exact_token_and_optional_reranker_fails_safe(tm
     with (
         patch.object(pipeline, "_root", return_value=tmp_path),
         patch.object(pipeline, "_chroma_collection", return_value=collection),
-        patch.object(pipeline, "EmbeddingProvider", return_value=embedder),
-        patch.dict(os.environ, {"EMBEDDING_MODEL": "eval-semantic-v1", "EMBEDDING_DIMENSION": "8"}),
+        patch.object(pipeline, "GeminiProvider", return_value=embedder),
+        patch.dict(os.environ, {"GEMINI_EMBEDDING_MODEL": "eval-semantic-v1", "GEMINI_EMBEDDING_DIMENSION": "8"}),
     ):
         pipeline._save_status("u1", pid, paper_uuid=pid, status="ready", chunk_count=3, vector_ready=True, vector_generation_id=vgen)
 
@@ -488,11 +519,11 @@ def test_query_research_citation_validation_prompt_injection_and_llm_fallback(mo
     ]
 
     # Case 1: Fabricated [S99] citation is rejected -> insufficient_context
-    monkeypatch.setenv("LLM_API_KEY", "test-llm-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     with (
         patch.object(pipeline, "_query_chunks", return_value=fake_chunks),
         patch.object(pipeline, "_query_graph", side_effect=pipeline.PipelineError("Neo4j offline")),
-        patch.object(pipeline.EmbeddingProvider, "complete", return_value="ViT scored 92% [S1] and 99% [S99].") as complete_mock,
+        patch.object(pipeline.GeminiProvider, "complete", return_value="ViT scored 92% [S1] and 99% [S99].") as complete_mock,
     ):
         res = pipeline.query_research("owner-1", "What F1 did ViT achieve?", ["77777777-7777-4777-8777-777777777771"])
 
@@ -508,7 +539,7 @@ def test_query_research_citation_validation_prompt_injection_and_llm_fallback(mo
     with (
         patch.object(pipeline, "_query_chunks", return_value=fake_chunks),
         patch.object(pipeline, "_query_graph", return_value=[]),
-        patch.object(pipeline.EmbeddingProvider, "complete", return_value="ViT achieved 92% F1 on evaluation [S1]."),
+        patch.object(pipeline.GeminiProvider, "complete", return_value="ViT achieved 92% F1 on evaluation [S1]."),
     ):
         ok_res = pipeline.query_research("owner-1", "What F1 did ViT achieve?", ["77777777-7777-4777-8777-777777777771"])
 
@@ -522,7 +553,7 @@ def test_query_research_citation_validation_prompt_injection_and_llm_fallback(mo
     with (
         patch.object(pipeline, "_query_chunks", return_value=fake_chunks),
         patch.object(pipeline, "_query_graph", return_value=[]),
-        patch.object(pipeline.EmbeddingProvider, "complete", side_effect=pipeline.PipelineError("LLM timeout")),
+        patch.object(pipeline.GeminiProvider, "complete", side_effect=pipeline.PipelineError("LLM timeout")),
     ):
         degraded = pipeline.query_research("owner-1", "What F1 did ViT achieve?", ["77777777-7777-4777-8777-777777777771"])
 
@@ -574,8 +605,8 @@ def test_query_chunks_drops_irrelevant_distant_chunks_below_threshold(tmp_path):
     with (
         patch.object(pipeline, "_root", return_value=tmp_path),
         patch.object(pipeline, "_chroma_collection", return_value=_FarDistanceCollection()),
-        patch.object(pipeline, "EmbeddingProvider", return_value=embedder),
-        patch.dict(os.environ, {"EMBEDDING_MODEL": "eval-semantic-v1", "EMBEDDING_DIMENSION": "8"}),
+        patch.object(pipeline, "GeminiProvider", return_value=embedder),
+        patch.dict(os.environ, {"GEMINI_EMBEDDING_MODEL": "eval-semantic-v1", "GEMINI_EMBEDDING_DIMENSION": "8"}),
     ):
         pipeline._save_status("u1", pid, paper_uuid=pid, status="ready", chunk_count=1, vector_ready=True, vector_generation_id=vgen)
         assert pipeline._query_chunks("u1", "quantum transformer optimization", [pid], limit=5) == []

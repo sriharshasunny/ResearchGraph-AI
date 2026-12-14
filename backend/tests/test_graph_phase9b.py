@@ -23,7 +23,7 @@ PAPER_2 = "22222222-2222-4222-8222-222222222222"
 # ---------------------------------------------------------------------------
 
 def test_extract_graph_batched_entities_relationships_metrics_findings_and_rejection(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-llm-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.setenv("RAG_GRAPH_EXTRACT_BATCH_SIZE", "1")
     monkeypatch.setenv("RAG_GRAPH_MAX_WORKERS", "1")
 
@@ -81,7 +81,7 @@ def test_extract_graph_batched_entities_relationships_metrics_findings_and_rejec
             self.calls += 1
             return responses[idx]
 
-    with patch.object(pipeline, "EmbeddingProvider", _FakeProvider):
+    with patch.object(pipeline, "GeminiProvider", _FakeProvider):
         entities, relations = pipeline._extract_graph(meta, chunks)
 
     entity_names = {e["name"] for e in entities}
@@ -101,15 +101,15 @@ def test_extract_graph_batched_entities_relationships_metrics_findings_and_rejec
 
 
 def test_extract_graph_rejects_malformed_json_and_missing_fields(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-llm-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     meta = {"id": PAPER_1, "paper_uuid": PAPER_1, "title": "Malformed Test", "authors": [], "topics": []}
     chunks = [{"id": "c1", "text": "Transformer benchmark evaluation passage.", "metadata": {"chunk_id": "c1"}}]
 
-    with patch.object(pipeline.EmbeddingProvider, "complete", return_value="{bad json"):
+    with patch.object(pipeline.GeminiProvider, "complete", return_value="{bad json"):
         with pytest.raises(pipeline.PipelineError, match="valid JSON"):
             pipeline._extract_graph(meta, chunks)
 
-    with patch.object(pipeline.EmbeddingProvider, "complete", return_value='{"entities": "not-a-list"}'):
+    with patch.object(pipeline.GeminiProvider, "complete", return_value='{"entities": "not-a-list"}'):
         with pytest.raises(pipeline.PipelineError, match="expected schema"):
             pipeline._extract_graph(meta, chunks)
 
@@ -487,7 +487,7 @@ def test_cross_paper_discovery_multihop_and_owner_generation_isolation():
 # ---------------------------------------------------------------------------
 
 def test_query_research_returns_separated_vector_and_graph_collections_and_fallback(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     fake_chunks = [
         {
             "chunk_id": "c1",
@@ -501,7 +501,7 @@ def test_query_research_returns_separated_vector_and_graph_collections_and_fallb
         patch.object(pipeline, "_query_chunks", return_value=fake_chunks),
         patch.object(pipeline, "_query_graph", return_value=[{"paper_id": PAPER_1, "paper_title": "Paper 1", "relation": "USES_MODEL", "entity": "BERT", "entity_type": "Model", "evidence": "Our BERT model pipeline", "chunk_id": "c1"}]),
         patch.object(pipeline, "discover_graph_insights", return_value={"shared_entities": [{"entity": "BERT", "entity_type": "Model", "paper_ids": [PAPER_1, PAPER_2], "paper_titles": ["Paper 1", "Paper 2"], "relations": ["USES_MODEL"], "evidences": ["Our BERT model pipeline"]}], "graph_connections": [{"paper_id": PAPER_1, "relation": "USES_MODEL", "subject": "Paper 1", "object": "BERT", "evidence": "Our BERT model pipeline", "chunk_id": "c1"}]}),
-        patch.object(pipeline.EmbeddingProvider, "complete", return_value="Both studies rely on BERT [S1]."),
+        patch.object(pipeline.GeminiProvider, "complete", return_value="Both studies rely on BERT [S1]."),
     ):
         res = pipeline.query_research(USER_A, "Which papers use BERT?", [PAPER_1, PAPER_2])
 
@@ -516,7 +516,7 @@ def test_query_research_returns_separated_vector_and_graph_collections_and_fallb
     with (
         patch.object(pipeline, "_query_chunks", return_value=fake_chunks),
         patch.object(pipeline, "_query_graph", side_effect=pipeline.PipelineError("Neo4j unreachable")),
-        patch.object(pipeline.EmbeddingProvider, "complete", return_value="Paper 1 evaluates BERT [S1]."),
+        patch.object(pipeline.GeminiProvider, "complete", return_value="Paper 1 evaluates BERT [S1]."),
     ):
         degraded = pipeline.query_research(USER_A, "Which papers use BERT?", [PAPER_1])
     assert degraded["answer_type"] == "grounded_generation"

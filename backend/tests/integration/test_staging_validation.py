@@ -41,8 +41,10 @@ def test_staging_preflight_and_gate_refuse_fake_go_without_live_credentials(monk
         "TEST_NEO4J_URI",
         "TEST_NEO4J_USER",
         "TEST_NEO4J_PASSWORD",
-        "LLM_API_KEY",
-        "EMBEDDING_API_KEY",
+        "GEMINI_API_KEY",
+        "GEMINI_LLM_MODEL",
+        "GEMINI_EMBEDDING_MODEL",
+        "GEMINI_EMBEDDING_DIMENSION",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APP_ENV", "test")
@@ -80,8 +82,8 @@ def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypa
     monkeypatch.delenv("NEO4J_URI", raising=False)
 
     embedder = rag_eval.DeterministicEvalEmbedder()
-    monkeypatch.setenv("EMBEDDING_MODEL", embedder.model)
-    monkeypatch.setenv("EMBEDDING_DIMENSION", str(embedder.dimension))
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", embedder.model)
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", str(embedder.dimension))
     monkeypatch.setenv("RAG_MAX_COSINE_DISTANCE", "0.95")
 
     pdf_a = make_valid_academic_pdf_bytes(
@@ -112,7 +114,7 @@ def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypa
     claimed_rec, should_run = pipeline.claim_ingestion_status(USER_A, PAPER_A, provider_metadata=meta_a)
     assert should_run is True
     with (
-        patch.object(pipeline.EmbeddingProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)),
+        patch.object(pipeline.GeminiProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)),
         patch.object(pipeline, "_neo4j_driver", side_effect=pipeline.PipelineError("Neo4j staging offline")),
     ):
         pipeline.ingest_paper(
@@ -269,7 +271,7 @@ def test_live_staging_chromadb_vector_roundtrip():
         pytest.fail("Live staging CHROMA_HOST is missing in strict live mode.")
 
     collection = pipeline._chroma_collection()
-    dimension = pipeline.EmbeddingProvider().dimension
+    dimension = pipeline.GeminiProvider().dimension
     probe_id = f"rg-staging-probe-{uuid.uuid4().hex}"
     probe_vector = [1.0] + [0.0] * (dimension - 1)
     try:
@@ -291,25 +293,26 @@ def test_live_staging_chromadb_vector_roundtrip():
 
 @pytest.mark.skipif(
     not has_live_staging_ai() and not _strict_live_mode(),
-    reason="Live external EMBEDDING_API_KEY / LLM_API_KEY not configured.",
+    reason="Live external GEMINI_API_KEY not configured.",
 )
 def test_live_staging_external_ai_provider_smoke():
     if not has_live_staging_ai():
-        pytest.fail("Live external EMBEDDING_API_KEY / LLM_API_KEY missing in strict live mode.")
+        pytest.fail("Live external GEMINI_API_KEY missing in strict live mode.")
 
     smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
     emb = smoke["embeddings"]
     llm = smoke["llm"]
     assert emb["available"] and llm["available"], (
         f"AI smoke check failed: embeddings(status={emb.get('status_code')}, "
-        f"model={emb.get('model')}, category={emb.get('category')}, "
+        f"model={emb.get('model')}, doc_dim={emb.get('document_dimension')}, "
+        f"query_dim={emb.get('query_dimension')}, category={emb.get('category')}, "
         f"error_code={emb.get('error_code')}, error_type={emb.get('error_type')}, "
         f"retryable={emb.get('retryable')}, key_source={emb.get('key_source')}, "
-        f"base_url={emb.get('base_url')}, rate_limit_metadata={emb.get('rate_limit_metadata')}, "
+        f"rate_limit_metadata={emb.get('rate_limit_metadata')}, "
         f"reason={emb.get('reason')}); "
         f"llm(status={llm.get('status_code')}, model={llm.get('model')}, "
         f"category={llm.get('category')}, error_code={llm.get('error_code')}, "
         f"error_type={llm.get('error_type')}, retryable={llm.get('retryable')}, "
-        f"key_source={llm.get('key_source')}, base_url={llm.get('base_url')}, "
+        f"key_source={llm.get('key_source')}, "
         f"rate_limit_metadata={llm.get('rate_limit_metadata')}, reason={llm.get('reason')})."
     )

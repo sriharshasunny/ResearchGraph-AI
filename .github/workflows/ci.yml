@@ -161,8 +161,10 @@ jobs:
           CHROMA_HOST: 127.0.0.1
           CHROMA_PORT: "8000"
           CHROMA_SSL: "false"
-          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.8-flash
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: |
           if [ -z "${RG_STAGING_PROJECT_ALLOWLIST:-}" ]; then
@@ -190,8 +192,10 @@ jobs:
           CHROMA_HOST: 127.0.0.1
           CHROMA_PORT: "8000"
           CHROMA_SSL: "false"
-          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.8-flash
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: |
           python -m pytest backend/tests/integration/ backend/tests/test_paper_identity.py backend/tests/test_private_assets.py backend/tests/test_graph_phase9b.py backend/tests/test_production_hardening.py --strict-markers --junitxml=/tmp/live-staging-junit.xml -q -rs
@@ -214,23 +218,23 @@ jobs:
           pip install -r backend/requirements.txt pytest
       - name: Verify dependency integrity
         run: python -m pip check
-      - name: Verify dedicated AI provider secrets are non-empty
+      - name: Verify dedicated Gemini secret is non-empty
         env:
-          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          if [ -z "${EMBEDDING_API_KEY:-}" ] || [ -z "${LLM_API_KEY:-}" ]; then
-            echo "::error::Both EMBEDDING_API_KEY and LLM_API_KEY must be set and non-empty."
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::error::GEMINI_API_KEY secret must be set and non-empty."
             exit 1
           fi
-          echo "Both EMBEDDING_API_KEY and LLM_API_KEY are set (non-empty)."
-      - name: Run isolated external AI provider smoke diagnostic
+          echo "GEMINI_API_KEY secret is set (non-empty)."
+      - name: Run isolated external Gemini AI provider smoke diagnostic
         env:
           APP_ENV: test
           RG_STRICT_LIVE_TESTS: "1"
-          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          OPENAI_API_KEY: ""
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.8-flash
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
         run: |
           python -m pytest backend/tests/integration/test_staging_validation.py -k "test_live_staging_external_ai_provider_smoke" --strict-markers --junitxml=/tmp/ai-diagnostics-junit.xml -q -rs
           python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/ai-diagnostics-junit.xml'))"

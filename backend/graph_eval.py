@@ -390,7 +390,7 @@ def _eval_graph_environment(fixtures: list[dict[str, Any]]):
         with (
             patch.object(pipeline, "_root", return_value=tmp_root),
             patch.object(pipeline, "_neo4j_driver", side_effect=lambda: _EvalDriver(store)),
-            patch.dict(os.environ, {"LLM_API_KEY": "eval-dummy-key"}),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "eval-dummy-key"}),
         ):
             for idx, item in enumerate(fixtures, start=1):
                 pid = item["paper_uuid"]
@@ -398,7 +398,7 @@ def _eval_graph_environment(fixtures: list[dict[str, Any]]):
                 vgen = f"vgen_00000{idx}_{pid[:12]}"
                 ggen = f"ggen_00000{idx}_{pid[:12]}"
                 meta = {"id": pid, "paper_uuid": pid, "title": item["title"], "authors": [], "topics": []}
-                with patch.object(pipeline.EmbeddingProvider, "complete", return_value=json.dumps(item["llm_response"])):
+                with patch.object(pipeline.GeminiProvider, "complete", return_value=json.dumps(item["llm_response"])):
                     entities, relations = pipeline._extract_graph(meta, item["chunks"])
                 store.add_paper_graph(
                     owner_id=GRAPH_EVAL_OWNER,
@@ -439,12 +439,12 @@ def run_graph_evaluation_benchmark(fixtures: list[dict[str, Any]] | None = None)
     rejected_noisy_count = 0
     canonical_model_keys: set[str] = set()
 
-    with patch.dict(os.environ, {"LLM_API_KEY": "eval-dummy-key"}):
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "eval-dummy-key"}):
         for item in dataset:
             pid = item["paper_uuid"]
             meta = {"id": pid, "paper_uuid": pid, "title": item["title"], "authors": [], "topics": []}
             chunk_texts = {str(c["id"]): str(c["text"]) for c in item["chunks"]}
-            with patch.object(pipeline.EmbeddingProvider, "complete", return_value=json.dumps(item["llm_response"])):
+            with patch.object(pipeline.GeminiProvider, "complete", return_value=json.dumps(item["llm_response"])):
                 entities, relations = pipeline._extract_graph(meta, item["chunks"])
             ent_nodes, _, _ = pipeline._normalize_graph_facts(GRAPH_EVAL_OWNER, pid, meta, entities, relations, item["chunks"])
             ent_name_by_key = {e["key"]: e["name"].casefold() for e in entities}

@@ -8,7 +8,7 @@ ResearchGraph AI combines OpenAlex scholarly discovery with a Supabase-authentic
 2. Copy `.env.example` to `.env` (`.env` is gitignored — never commit it) and fill in:
    - Frontend: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_API_BASE_URL=http://localhost:8000`
    - Backend: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173`
-   - Services: `EMBEDDING_API_KEY` (or `LLM_API_KEY`), `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, and Chroma Cloud (`CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`) or `CHROMA_HOST` (falls back to local storage under `RESEARCHGRAPH_DATA_DIR` if unset).
+   - Services: `GEMINI_API_KEY` (`gemini-3.8-flash` for generation, `gemini-embedding-001` 768-dim for embeddings), `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, and Chroma Cloud (`CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`) or `CHROMA_HOST` (falls back to local storage under `RESEARCHGRAPH_DATA_DIR` if unset).
 3. Create a virtual environment and install dependencies (`pip install -r backend/requirements.txt`, or `pip install -r requirements-dev.txt` for tests), then start FastAPI:
    ```sh
    python -m uvicorn backend.main:app --reload --port 8000 --env-file .env
@@ -71,4 +71,4 @@ Missing, malformed, or expired tokens return HTTP `401`; missing auth config or 
 - Unit isolation & auth lifecycle checks on Node.js 22.12–22.17 (Node.js 20.19 cannot execute `.ts` files directly):
   `node --experimental-strip-types --test tests/authLifecycle.test.ts tests/phase2Isolation.test.ts`
 - Backend tests (with mocked external services / temporary SQLite): `python -m pytest -q backend/tests`
-- Live verification requires reachable Supabase Auth/JWKS, OpenAlex, an OpenAI-compatible embeddings/chat endpoint, ChromaDB, and Neo4j; mocked unit/API tests and builds do not verify live hosted services.
+- Live verification requires reachable Supabase Auth/JWKS, OpenAlex, Google Gemini API (`GEMINI_API_KEY`), ChromaDB, and Neo4j; mocked unit/API tests and builds do not verify live hosted services. Do **not** send confidential private user-uploaded PDFs through an unpaid Gemini API tier; use a billing-enabled Gemini API project or local inference for confidential corpora.

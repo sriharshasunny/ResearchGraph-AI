@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ def test_production_config_validation_fails_closed_on_missing_or_wildcard_settin
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_secret_value")
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
-    monkeypatch.setenv("LLM_API_KEY", "sk-live-very-secret-key-99999")
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-live-very-secret-key-99999")
     monkeypatch.setenv("NEO4J_URI", "neo4j+s://example.databases.neo4j.io")
     monkeypatch.setenv("NEO4J_USERNAME", "neo4j")
     monkeypatch.setenv("NEO4J_PASSWORD", "neo4j-super-secret-password")
@@ -359,8 +360,8 @@ def test_readiness_healthy_production_verifies_real_probes_without_ai_spend(monk
         patch("backend.pipeline.requests.get", side_effect=_fake_get),
         patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
-        patch.object(pipeline.EmbeddingProvider, "embed", side_effect=AssertionError("Readiness must not embed")),
-        patch.object(pipeline.EmbeddingProvider, "complete", side_effect=AssertionError("Readiness must not call LLM")),
+        patch.object(pipeline.GeminiProvider, "embed", side_effect=AssertionError("Readiness must not embed")),
+        patch.object(pipeline.GeminiProvider, "complete", side_effect=AssertionError("Readiness must not call LLM")),
     ):
         res = client.get("/api/health/ready")
         health = client.get("/api/health")
@@ -607,12 +608,12 @@ def test_explicit_ai_smoke_endpoint_is_gated_and_validates_providers():
                     "RG_DIAGNOSTICS_ENABLED": "true",
                     "RG_OPERATOR_USER_IDS": USER_A,
                     "RG_SMOKE_AI_GLOBAL_LIMIT": "2",
-                    "EMBEDDING_API_KEY": "sk-emb-secret",
-                    "LLM_API_KEY": "sk-llm-secret",
+                    "GEMINI_API_KEY": "AIza-gemini-secret",
+                    "GEMINI_EMBEDDING_DIMENSION": "3",
                 },
             ),
-            patch.object(pipeline.EmbeddingProvider, "embed", return_value=[[0.1, 0.2, 0.3]]),
-            patch.object(pipeline.EmbeddingProvider, "complete", side_effect=_fake_complete),
+            patch.object(pipeline.GeminiProvider, "embed", return_value=[[0.1, 0.2, 0.3]]),
+            patch.object(pipeline.GeminiProvider, "complete", side_effect=_fake_complete),
         ):
             res = client.post("/api/diagnostics/smoke-ai")
             res2 = client.post("/api/diagnostics/smoke-ai")
@@ -630,8 +631,7 @@ def test_explicit_ai_smoke_endpoint_is_gated_and_validates_providers():
         assert captured_complete_kwargs.get("max_retries") == 0
         raw_text = res.text
         assert "SECRET_CANARY_COMPLETION" not in raw_text
-        assert "sk-emb-secret" not in raw_text
-        assert "sk-llm-secret" not in raw_text
+        assert "AIza-gemini-secret" not in raw_text
     finally:
         main.app.dependency_overrides.clear()
         observability.RATE_LIMITER.reset()
@@ -747,7 +747,10 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "python -m backend.staging_auth" in ci_yml
     assert "run_ai_provider_diagnostics" in ci_yml
     assert "if: github.event_name == 'workflow_dispatch' && inputs.run_ai_provider_diagnostics == true" in ci_yml
-    assert '          OPENAI_API_KEY: ""' in ci_yml
+    assert "          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}" in ci_yml
+    assert "OPENAI_API_KEY" not in ci_yml
+    assert "LLM_API_KEY" not in ci_yml
+    assert "EMBEDDING_API_KEY" not in ci_yml
     assert 'backend/tests/integration/test_staging_validation.py -k "test_live_staging_external_ai_provider_smoke"' in ci_yml
 
     env_example = (root / ".env.example").read_text(encoding="utf-8")
@@ -767,8 +770,8 @@ def test_liveness_makes_zero_external_or_store_calls(monkeypatch, tmp_path):
         patch("backend.pipeline.requests.post", side_effect=AssertionError("Liveness must not perform HTTP posts")),
         patch.object(pipeline, "_chroma_collection", side_effect=AssertionError("Liveness must not touch ChromaDB")),
         patch.object(pipeline, "_neo4j_driver", side_effect=AssertionError("Liveness must not touch Neo4j")),
-        patch.object(pipeline.EmbeddingProvider, "embed", side_effect=AssertionError("Liveness must not embed")),
-        patch.object(pipeline.EmbeddingProvider, "complete", side_effect=AssertionError("Liveness must not call LLM")),
+        patch.object(pipeline.GeminiProvider, "embed", side_effect=AssertionError("Liveness must not embed")),
+        patch.object(pipeline.GeminiProvider, "complete", side_effect=AssertionError("Liveness must not call LLM")),
     ):
         res = client.get("/api/health/live")
     assert res.status_code == 200
@@ -788,9 +791,7 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         "TEST_NEO4J_USER",
         "TEST_NEO4J_PASSWORD",
         "CHROMA_HOST",
-        "EMBEDDING_API_KEY",
-        "LLM_API_KEY",
-        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -800,7 +801,7 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         test_staging_validation.test_live_staging_neo4j_connectivity_and_constraints(monkeypatch)
     with pytest.raises(BaseException, match="CHROMA_HOST"):
         test_staging_validation.test_live_staging_chromadb_vector_roundtrip()
-    with pytest.raises(BaseException, match="EMBEDDING_API_KEY"):
+    with pytest.raises(BaseException, match="GEMINI_API_KEY"):
         test_staging_validation.test_live_staging_external_ai_provider_smoke()
 
 
@@ -1024,8 +1025,8 @@ def test_chroma_cloud_and_self_hosted_compatibility_and_auth(monkeypatch, tmp_pa
                         "id": "c1",
                         "metadata": {
                             "hnsw:space": "cosine",
-                            "rg:embedding_model": "text-embedding-3-small",
-                            "rg:embedding_dimension": 1536,
+                            "rg:embedding_model": "gemini-embedding-001",
+                            "rg:embedding_dimension": 768,
                             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
                         },
                     },
@@ -1110,12 +1111,11 @@ def test_smoke_ai_process_local_aggregate_limit_across_operators():
                     "RG_DIAGNOSTICS_ENABLED": "true",
                     "RG_OPERATOR_USER_IDS": f"{USER_A},{USER_B}",
                     "RG_SMOKE_AI_GLOBAL_LIMIT": "2",
-                    "EMBEDDING_API_KEY": "sk-emb",
-                    "LLM_API_KEY": "sk-llm",
+                    "GEMINI_API_KEY": "AIza-smoke-key",
                 },
             ),
-            patch.object(pipeline.EmbeddingProvider, "embed", return_value=[[0.1, 0.2]]),
-            patch.object(pipeline.EmbeddingProvider, "complete", return_value="ok"),
+            patch.object(pipeline.GeminiProvider, "embed", return_value=[[0.1, 0.2]]),
+            patch.object(pipeline.GeminiProvider, "complete", return_value="ok"),
         ):
             active = op_a
             assert client.post("/api/diagnostics/smoke-ai").status_code == 200
@@ -1401,50 +1401,65 @@ def test_supabase_postgrest_readiness_recognizes_42p01_undefined_table(monkeypat
     assert pg["state"] == "postgrest_error"
 
 
+def _make_fake_genai_client(embed_fn, generate_fn):
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            self.models = SimpleNamespace(
+                embed_content=embed_fn,
+                generate_content=generate_fn,
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    return _FakeClient()
+
+
 @pytest.mark.parametrize(
-    ("status_code", "expected_category"),
+    ("status_code", "rpc_status", "reason", "expected_category"),
     [
-        (401, "auth_error"),
-        (403, "permission_error"),
-        (404, "endpoint_or_model_not_found"),
-        (422, "invalid_config_or_request"),
-        (429, "unknown_429"),
-        (503, "provider_unavailable"),
+        (401, "UNAUTHENTICATED", "API_KEY_INVALID", "invalid_api_key"),
+        (403, "PERMISSION_DENIED", "API_KEY_SERVICE_BLOCKED", "permission_error"),
+        (404, "NOT_FOUND", "MODEL_NOT_FOUND", "model_or_endpoint_not_found"),
+        (400, "INVALID_ARGUMENT", None, "invalid_config_or_request"),
+        (429, "RESOURCE_EXHAUSTED", None, "rate_limit_or_quota"),
+        (503, "UNAVAILABLE", None, "provider_unavailable"),
     ],
 )
 def test_ai_provider_http_diagnostics_report_status_without_leaking_secrets(
-    monkeypatch, status_code: int, expected_category: str
+    monkeypatch, status_code: int, rpc_status: str, reason: str | None, expected_category: str
 ):
     import json
-    emb_secret = "sk-embed-supersecret-canary-999"
-    llm_secret = "sk-llm-supersecret-canary-888"
-    raw_body_canary = f"upstream raw error echoing {emb_secret} and internal trace"
-    monkeypatch.setenv("EMBEDDING_API_KEY", emb_secret)
-    monkeypatch.setenv("LLM_API_KEY", llm_secret)
+    from google.genai import errors as genai_errors
 
-    def _fake_post(url: str, json=None, headers=None, timeout=None):
-        if url.endswith("/embeddings"):
-            return SimpleNamespace(
-                status_code=status_code,
-                headers={"Authorization": f"Bearer {emb_secret}"},
-                text=raw_body_canary,
-                json=lambda: {"error": {"message": raw_body_canary}},
-                raise_for_status=lambda: None,
-            )
-        return SimpleNamespace(
-            status_code=200,
-            headers={},
-            json=lambda: {"choices": [{"message": {"content": "ok"}}]},
-            raise_for_status=lambda: None,
+    gemini_secret = "AIza-gemini-supersecret-canary-999"
+    raw_body_canary = f"upstream raw error echoing {gemini_secret} and internal trace"
+    monkeypatch.setenv("GEMINI_API_KEY", gemini_secret)
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
+
+    details = [{"reason": reason}] if reason else []
+    fake_resp = SimpleNamespace(headers={"Retry-After": "9", "x-goog-api-key": gemini_secret, "x-secret-debug": gemini_secret})
+
+    def _embed_fail(**_kwargs):
+        raise genai_errors.APIError(
+            status_code,
+            {"error": {"code": status_code, "status": rpc_status, "message": raw_body_canary, "details": details}},
+            fake_resp,
         )
 
-    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
+    def _gen_ok(**_kwargs):
+        return SimpleNamespace(text="ok")
+
+    fake_client = _make_fake_genai_client(_embed_fail, _gen_ok)
+    with patch("google.genai.Client", return_value=fake_client):
         smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
 
     assert smoke["ok"] is False
     emb = smoke["embeddings"]
     llm = smoke["llm"]
-    # Both embeddings and LLM run and report independently
     assert emb["available"] is False
     assert emb["status_code"] == status_code
     assert emb["category"] == expected_category
@@ -1454,235 +1469,187 @@ def test_ai_provider_http_diagnostics_report_status_without_leaking_secrets(
     assert llm["category"] == "ok"
 
     serialized = json.dumps(smoke)
-    assert emb_secret not in serialized
-    assert llm_secret not in serialized
+    assert gemini_secret not in serialized
     assert "raw error echoing" not in serialized
-    assert "Authorization" not in serialized
-
-
-@pytest.mark.parametrize(
-    ("error_code", "expected_category"),
-    [
-        ("insufficient_quota", "insufficient_quota"),
-        ("rate_limit_exceeded", "rate_limit_exceeded"),
-    ],
-)
-def test_ai_provider_429_distinguishes_allowlisted_quota_codes_safely(
-    monkeypatch, error_code: str, expected_category: str
-):
-    secret = "sk-quota-secret-canary-777"
-    monkeypatch.setenv("EMBEDDING_API_KEY", secret)
-    monkeypatch.setenv("LLM_API_KEY", secret)
-
-    def _fake_post(url: str, json=None, headers=None, timeout=None):
-        return SimpleNamespace(
-            status_code=429,
-            headers={},
-            json=lambda: {
-                "error": {
-                    "code": error_code,
-                    "message": f"You exceeded quota for {secret}",
-                }
-            },
-            raise_for_status=lambda: None,
-        )
-
-    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
-        smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=False)
-
-    emb = smoke["embeddings"]
-    assert emb["available"] is False
-    assert emb["status_code"] == 429
-    assert emb["category"] == expected_category
-    assert error_code in str(emb["reason"])
-    assert secret not in str(emb["reason"])
-    assert "You exceeded quota" not in str(emb["reason"])
-
-
-@pytest.mark.parametrize(
-    ("status_code", "error_code", "error_type", "expected_category", "expected_retryable"),
-    [
-        (429, "credit_balance_exhausted", "insufficient_quota", "credit_balance_exhausted", False),
-        (429, "organization_usage_limit_exceeded", "insufficient_quota", "organization_usage_limit_exceeded", False),
-        (429, "organization_spend_limit_exceeded", "insufficient_quota", "organization_spend_limit_exceeded", False),
-        (429, "project_spend_limit_exceeded", "insufficient_quota", "project_spend_limit_exceeded", False),
-        (429, "api_key_spend_limit_exceeded", "insufficient_quota", "api_key_spend_limit_exceeded", False),
-        (429, None, "insufficient_quota", "insufficient_quota", False),
-        (429, "rate_limit_exceeded", "requests", "rate_limit_exceeded", True),
-        (429, "slow_down", "server_error", "slow_down", True),
-        (429, "unrecognized_vendor_code", "other_type", "unknown_429", True),
-        (429, None, None, "unknown_429", True),
-        (401, "invalid_api_key", "invalid_request_error", "invalid_api_key", False),
-        (404, "model_not_found", "invalid_request_error", "model_not_found", False),
-    ],
-)
-def test_ai_provider_extended_allowlist_and_billing_vs_throttling_classification(
-    monkeypatch,
-    status_code: int,
-    error_code: str | None,
-    error_type: str | None,
-    expected_category: str,
-    expected_retryable: bool,
-):
-    secret = "sk-extended-secret-canary-429"
-    monkeypatch.setenv("EMBEDDING_API_KEY", secret)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-
-    err_payload: dict[str, object] = {"message": f"Raw sensitive body {secret}"}
-    if error_code is not None:
-        err_payload["code"] = error_code
-    if error_type is not None:
-        err_payload["type"] = error_type
-
-    def _fake_post(url: str, json=None, headers=None, timeout=None):
-        return SimpleNamespace(
-            status_code=status_code,
-            headers={
-                "Retry-After": "12",
-                "x-ratelimit-remaining-requests": "0",
-                "x-ratelimit-remaining-tokens": "500",
-                "x-ratelimit-reset-requests": "1m0s",
-                "x-ratelimit-reset-tokens": "250ms",
-                "Authorization": f"Bearer {secret}",
-                "x-secret-debug": secret,
-            },
-            json=lambda: {"error": err_payload},
-            raise_for_status=lambda: None,
-        )
-
-    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
-        smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=False)
-
-    emb = smoke["embeddings"]
-    assert emb["available"] is False
-    assert emb["status_code"] == status_code
-    assert emb["category"] == expected_category
-    assert emb["retryable"] is expected_retryable
-    if error_code in pipeline._ALLOWLISTED_AI_ERROR_CODES:
-        assert emb["error_code"] == error_code
-    else:
-        assert emb["error_code"] is None
-    if error_type in pipeline._ALLOWLISTED_AI_ERROR_CODES:
-        assert emb["error_type"] == error_type
-    else:
-        assert emb["error_type"] is None
-
-    # Safe rate-limit headers extracted cleanly without sensitive headers
-    assert emb["rate_limit_metadata"] == {
-        "retry_after": "12",
-        "x_ratelimit_remaining_requests": "0",
-        "x_ratelimit_remaining_tokens": "500",
-        "x_ratelimit_reset_requests": "1m0s",
-        "x_ratelimit_reset_tokens": "250ms",
-    }
-
-    # insufficient_quota without a specific credit_balance_exhausted code must not claim prepaid credits alone
-    if expected_category == "insufficient_quota":
-        assert "spend limit" in str(emb["reason"]).lower()
-
-    serialized = str(smoke)
-    assert secret not in serialized
-    assert "Raw sensitive body" not in serialized
+    assert "x-goog-api-key" not in serialized
     assert "x-secret-debug" not in serialized
 
 
-def test_ai_provider_non_retryable_billing_429_does_not_retry_while_throttling_retries(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_API_KEY", "sk-emb-retry-test")
-    monkeypatch.setenv("LLM_API_KEY", "sk-llm-retry-test")
-    provider = pipeline.EmbeddingProvider()
-    calls = {"billing": 0, "throttle": 0}
+def test_gemini_provider_embed_and_complete_contract(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-contract-secret-123")
+    monkeypatch.delenv("GEMINI_LLM_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION", raising=False)
 
-    def _billing_post(url: str, json=None, headers=None, timeout=None):
-        calls["billing"] += 1
-        return SimpleNamespace(
-            status_code=429,
-            headers={},
-            json=lambda: {"error": {"code": "organization_spend_limit_exceeded", "type": "insufficient_quota"}},
-            raise_for_status=lambda: None,
+    captured_embed: list[dict[str, object]] = []
+    captured_gen: list[dict[str, object]] = []
+
+    def _embed_ok(*, model, contents, config):
+        captured_embed.append({"model": model, "contents": list(contents), "config": config})
+        dim = int(config.output_dimensionality)
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.25] * dim) for _ in contents])
+
+    def _gen_ok(*, model, contents, config):
+        captured_gen.append({"model": model, "contents": contents, "config": config})
+        return SimpleNamespace(text='{"status": "grounded"}')
+
+    fake_client = _make_fake_genai_client(_embed_ok, _gen_ok)
+    with patch("google.genai.Client", return_value=fake_client):
+        provider = pipeline.GeminiProvider()
+        doc_vecs = provider.embed(["Doc chunk one"], task_type="RETRIEVAL_DOCUMENT")
+        query_vecs = provider.embed(["Search query"], task_type="RETRIEVAL_QUERY")
+        assert len(doc_vecs[0]) == 768
+        assert len(query_vecs[0]) == 768
+        assert captured_embed[0]["model"] == "gemini-embedding-001"
+        assert str(captured_embed[0]["config"].task_type) == "RETRIEVAL_DOCUMENT"
+        assert captured_embed[0]["config"].output_dimensionality == 768
+        assert str(captured_embed[1]["config"].task_type) == "RETRIEVAL_QUERY"
+        assert captured_embed[1]["config"].output_dimensionality == 768
+
+        with pytest.raises(pipeline.PipelineError, match="task_type"):
+            provider.embed(["bad task"], task_type="INVALID_TASK")
+
+        reply = provider.complete(
+            [
+                {"role": "system", "content": "Cite only [S1]."},
+                {"role": "user", "content": "Summarize [S1]."},
+            ],
+            json_mode=True,
+            max_tokens=128,
+        )
+        assert reply == '{"status": "grounded"}'
+        assert captured_gen[0]["model"] == "gemini-3.8-flash"
+        assert captured_gen[0]["config"].system_instruction == "Cite only [S1]."
+        assert captured_gen[0]["config"].max_output_tokens == 128
+        assert captured_gen[0]["config"].response_mime_type == "application/json"
+
+
+def test_gemini_provider_retryable_vs_non_retryable_errors_and_timeouts(monkeypatch):
+    from google.genai import errors as genai_errors
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-retry-test-key")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
+    provider = pipeline.GeminiProvider()
+    calls = {"auth": 0, "throttle": 0, "timeout": 0}
+
+    def _auth_fail(**_kwargs):
+        calls["auth"] += 1
+        raise genai_errors.APIError(
+            401,
+            {"error": {"code": 401, "status": "UNAUTHENTICATED", "details": [{"reason": "API_KEY_INVALID"}]}},
+            SimpleNamespace(headers={}),
         )
 
+    fake_client1 = _make_fake_genai_client(_auth_fail, lambda **_kw: SimpleNamespace(text="ok"))
     with (
-        patch("backend.pipeline.requests.post", side_effect=_billing_post),
-        pytest.raises(pipeline.AIProviderRequestError) as exc_info,
+        patch("google.genai.Client", return_value=fake_client1),
+        pytest.raises(pipeline.AIProviderRequestError) as auth_exc,
     ):
-        provider._post("embeddings", {"model": "text-embedding-3-small", "input": ["hi"]}, provider.embedding_api_key, "err", max_retries=2, sleep_fn=lambda _d: None)
-    assert calls["billing"] == 1
-    assert exc_info.value.category == "organization_spend_limit_exceeded"
-    assert exc_info.value.retryable is False
+        provider.embed(["hi"], max_retries=2, sleep_fn=lambda _d: None)
+    assert calls["auth"] == 1
+    assert auth_exc.value.category == "invalid_api_key"
+    assert auth_exc.value.retryable is False
 
-    def _throttle_post(url: str, json=None, headers=None, timeout=None):
+    def _throttle_then_ok(**_kwargs):
         calls["throttle"] += 1
         if calls["throttle"] == 1:
-            return SimpleNamespace(
-                status_code=429,
-                headers={"Retry-After": "0.05"},
-                json=lambda: {"error": {"code": "rate_limit_exceeded", "type": "requests"}},
-                raise_for_status=lambda: None,
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}},
+                SimpleNamespace(headers={"Retry-After": "0.05"}),
             )
-        return SimpleNamespace(
-            status_code=200,
-            headers={},
-            json=lambda: {"data": [{"index": 0, "embedding": [0.1, 0.2]}]},
-            raise_for_status=lambda: None,
-        )
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1, 0.2, 0.3, 0.4])])
 
-    with patch("backend.pipeline.requests.post", side_effect=_throttle_post):
-        out = provider._post("embeddings", {"model": "text-embedding-3-small", "input": ["hi"]}, provider.embedding_api_key, "err", max_retries=1, sleep_fn=lambda _d: None)
+    fake_client2 = _make_fake_genai_client(_throttle_then_ok, lambda **_kw: SimpleNamespace(text="ok"))
+    with patch("google.genai.Client", return_value=fake_client2):
+        vecs = provider.embed(["hi"], max_retries=1, sleep_fn=lambda _d: None)
     assert calls["throttle"] == 2
-    assert "data" in out
+    assert vecs == [[0.1, 0.2, 0.3, 0.4]]
+
+    def _timeout_fail(**_kwargs):
+        calls["timeout"] += 1
+        raise TimeoutError("timed out")
+
+    fake_client3 = _make_fake_genai_client(lambda **_kw: None, _timeout_fail)
+    with (
+        patch("google.genai.Client", return_value=fake_client3),
+        pytest.raises(pipeline.AIProviderRequestError) as to_exc,
+    ):
+        provider.complete([{"role": "user", "content": "hi"}], max_retries=1, sleep_fn=lambda _d: None)
+    assert calls["timeout"] == 2
+    assert to_exc.value.category == "connection_or_timeout"
 
 
-def test_ai_provider_defaults_and_independent_key_routing_and_errors(monkeypatch):
-    emb_key = "sk-emb-independent-111"
-    llm_key = "sk-llm-independent-222"
-    monkeypatch.setenv("EMBEDDING_API_KEY", emb_key)
-    monkeypatch.setenv("LLM_API_KEY", llm_key)
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-fallback-must-not-be-used")
-    for var in ("LLM_BASE_URL", "LLM_MODEL", "EMBEDDING_MODEL"):
+def test_ai_provider_defaults_and_independent_smoke_reporting(monkeypatch):
+    gemini_key = "AIza-smoke-independent-111"
+    monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
+    for var in ("GEMINI_LLM_MODEL", "GEMINI_EMBEDDING_MODEL", "GEMINI_EMBEDDING_DIMENSION"):
         monkeypatch.delenv(var, raising=False)
 
-    provider = pipeline.EmbeddingProvider()
-    assert provider.base_url == "https://api.openai.com/v1"
-    assert provider.model == "text-embedding-3-small"
-    assert provider.chat_model == "gpt-4o-mini"
-    assert provider.embedding_api_key == emb_key
-    assert provider.llm_api_key == llm_key
-    assert provider.embedding_key_source == "EMBEDDING_API_KEY"
-    assert provider.llm_key_source == "LLM_API_KEY"
+    provider = pipeline.GeminiProvider()
+    assert provider.model == "gemini-embedding-001"
+    assert provider.chat_model == "gemini-3.8-flash"
+    assert provider.dimension == 768
+    assert provider.api_key == gemini_key
+    assert provider.key_source == "GEMINI_API_KEY"
 
-    seen: list[tuple[str, str, str]] = []
+    from google.genai import errors as genai_errors
 
-    def _fake_post(url: str, json=None, headers=None, timeout=None):
-        seen.append((url, headers["Authorization"], json["model"]))
-        if url.endswith("/embeddings"):
-            return SimpleNamespace(
-                status_code=429,
-                headers={"x-ratelimit-remaining-requests": "0"},
-                json=lambda: {"error": {"code": "credit_balance_exhausted", "type": "insufficient_quota"}},
-                raise_for_status=lambda: None,
-            )
-        return SimpleNamespace(
-            status_code=429,
-            headers={"Retry-After": "30"},
-            json=lambda: {"error": {"code": "project_spend_limit_exceeded", "type": "insufficient_quota"}},
-            raise_for_status=lambda: None,
+    def _embed_ok(*, model, contents, config):
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[0.1] * int(config.output_dimensionality))])
+
+    def _gen_quota(**_kwargs):
+        raise genai_errors.APIError(
+            429,
+            {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}},
+            SimpleNamespace(headers={"Retry-After": "30"}),
         )
 
-    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
+    fake_client = _make_fake_genai_client(_embed_ok, _gen_quota)
+    with patch("google.genai.Client", return_value=fake_client):
         smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
-
-    assert seen == [
-        ("https://api.openai.com/v1/embeddings", f"Bearer {emb_key}", "text-embedding-3-small"),
-        ("https://api.openai.com/v1/chat/completions", f"Bearer {llm_key}", "gpt-4o-mini"),
-    ]
     assert smoke["ok"] is False
-    assert smoke["embeddings"]["error_code"] == "credit_balance_exhausted"
-    assert smoke["embeddings"]["error_type"] == "insufficient_quota"
-    assert smoke["embeddings"]["category"] == "credit_balance_exhausted"
-    assert smoke["embeddings"]["key_source"] == "EMBEDDING_API_KEY"
-    assert smoke["llm"]["error_code"] == "project_spend_limit_exceeded"
-    assert smoke["llm"]["error_type"] == "insufficient_quota"
-    assert smoke["llm"]["category"] == "project_spend_limit_exceeded"
-    assert smoke["llm"]["key_source"] == "LLM_API_KEY"
-    assert emb_key not in str(smoke) and llm_key not in str(smoke) and "sk-fallback-must-not-be-used" not in str(smoke)
+    assert smoke["embeddings"]["available"] is True
+    assert smoke["embeddings"]["document_dimension"] == 768
+    assert smoke["embeddings"]["query_dimension"] == 768
+    assert smoke["embeddings"]["key_source"] == "GEMINI_API_KEY"
+    assert smoke["llm"]["available"] is False
+    assert smoke["llm"]["category"] == "rate_limit_or_quota"
+    assert smoke["llm"]["error_code"] == "RESOURCE_EXHAUSTED"
+    assert smoke["llm"]["key_source"] == "GEMINI_API_KEY"
+    assert smoke["llm"]["rate_limit_metadata"] == {"retry_after": "30"}
+    assert gemini_key not in str(smoke)
+
+
+def test_zero_active_openai_references_remain_in_runtime_and_config():
+    root = Path(__file__).resolve().parents[2]
+    runtime_paths = [
+        root / "backend" / "config.py",
+        root / "backend" / "pipeline.py",
+        root / "backend" / "main.py",
+        root / "backend" / "research_workflows.py",
+        root / "backend" / "rag_eval.py",
+        root / "backend" / "graph_eval.py",
+        root / "backend" / "research_workflow_eval.py",
+        root / "backend" / "staging_preflight.py",
+        root / "backend" / "evaluation" / "run_real_eval.py",
+        root / "backend" / "requirements.txt",
+        root / "requirements.txt",
+        root / ".env.example",
+        root / "render.yaml",
+        root / ".github" / "workflows" / "ci.yml",
+    ]
+    forbidden_tokens = (
+        "OPENAI_API_KEY",
+        "LLM_API_KEY",
+        "EMBEDDING_API_KEY",
+        "LLM_BASE_URL",
+        "api.openai.com",
+        "text-embedding-3-small",
+        "gpt-4o-mini",
+        "EmbeddingProvider",
+    )
+    for path in runtime_paths:
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden_tokens:
+            assert token not in text, f"Unexpected leftover OpenAI token '{token}' in {path}"

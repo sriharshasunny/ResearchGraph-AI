@@ -190,8 +190,15 @@ class DeterministicEvalEmbedder:
     model = "eval-semantic-v1"
     dimension = 8
 
-    def embed(self, texts: list[str], *, expected_dimension: int | None = None) -> list[list[float]]:
-        del expected_dimension
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        expected_dimension: int | None = None,
+        **_kw: object,
+    ) -> list[list[float]]:
+        del task_type, expected_dimension, _kw
         vectors: list[list[float]] = []
         for text in texts:
             lower = text.lower()
@@ -358,8 +365,8 @@ def _temp_eval_status_db(corpus: list[dict[str, Any]], collection: InMemoryEvalC
         with (
             patch.object(pipeline, "_root", return_value=tmp_root),
             patch.object(pipeline, "_chroma_collection", return_value=collection),
-            patch.object(pipeline, "EmbeddingProvider", return_value=embedder),
-            patch.dict(os.environ, {"EMBEDDING_MODEL": embedder.model, "EMBEDDING_DIMENSION": str(embedder.dimension)}),
+            patch.object(pipeline, "GeminiProvider", return_value=embedder),
+            patch.dict(os.environ, {"GEMINI_EMBEDDING_MODEL": embedder.model, "GEMINI_EMBEDDING_DIMENSION": str(embedder.dimension)}),
         ):
             for paper in corpus:
                 pid = paper["paper_uuid"]

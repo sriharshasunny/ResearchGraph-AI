@@ -337,8 +337,7 @@ def test_rag_api_returns_insufficient_context_instead_of_fabricating(monkeypatch
 
 
 def test_rag_api_returns_citations_with_retrieved_passage_when_llm_is_unconfigured(monkeypatch, signed_in_user):
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(pipeline, "_query_chunks", lambda *_args, **_kwargs: [{
         "chunk_id": "synthetic-chunk-1",
         "text": "Synthetic test passage: the fixture describes a sample method.",

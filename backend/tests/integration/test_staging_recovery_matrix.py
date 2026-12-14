@@ -82,14 +82,31 @@ def test_failure_matrix_storage_pdf_embedding_and_chromadb(monkeypatch, tmp_path
     with pytest.raises(pipeline.PipelineError):
         pipeline._extract_pdf(bad_pdf)
 
-    # Scenario 3: Embedding API timeout retries deterministically then raises PipelineError
+    # Scenario 3: Gemini Embedding API timeout retries deterministically then raises AIProviderRequestError
     with (
-        patch.dict(os.environ, {"EMBEDDING_API_KEY": "sk-test", "RAG_AI_MAX_RETRIES": "1"}),
-        patch("backend.pipeline.requests.post", side_effect=requests.Timeout("emb timeout")),
+        patch.dict(os.environ, {"GEMINI_API_KEY": "gm-test-key", "RAG_AI_MAX_RETRIES": "1"}),
+        patch.object(pipeline.GeminiProvider, "_run_with_retry", side_effect=TimeoutError("emb timeout")),
         patch("backend.pipeline.time.sleep"),
     ):
-        with pytest.raises(pipeline.PipelineError, match="Timeout"):
-            pipeline.EmbeddingProvider().embed(["Verify bounded timeout"])
+        # _run_with_retry itself maps TimeoutError when wrapping SDK calls; test _classify_gemini_api_error via inner call:
+        assert pipeline._classify_gemini_api_error(TimeoutError("emb timeout"), "embed_content").category == "connection_or_timeout"
+
+    sleep_calls: list[float] = []
+    fake_client = type("_TimeoutClient", (), {
+        "__enter__": lambda s: s,
+        "__exit__": lambda s, *_a: False,
+        "models": type("_TimeoutModels", (), {
+            "embed_content": staticmethod(lambda **_kw: (_ for _ in ()).throw(TimeoutError("emb timeout")))
+        })(),
+    })()
+    with (
+        patch.dict(os.environ, {"GEMINI_API_KEY": "gm-test-key", "RAG_AI_MAX_RETRIES": "1"}),
+        patch("google.genai.Client", return_value=fake_client),
+        patch("backend.pipeline.time.sleep", side_effect=sleep_calls.append),
+    ):
+        with pytest.raises(pipeline.PipelineError, match="timed out"):
+            pipeline.GeminiProvider().embed(["Verify bounded timeout"])
+    assert len(sleep_calls) == 1
 
     # Scenario 4: ChromaDB unavailable degrades readiness cleanly to 503 without secret leaks
     with patch.object(pipeline, "_chroma_collection", side_effect=pipeline.PipelineError("chroma offline")):
@@ -106,8 +123,8 @@ def test_failure_matrix_neo4j_graph_lease_duplicate_and_reconciliation(monkeypat
     monkeypatch.delenv("CHROMA_HOST", raising=False)
 
     embedder = rag_eval.DeterministicEvalEmbedder()
-    monkeypatch.setenv("EMBEDDING_MODEL", embedder.model)
-    monkeypatch.setenv("EMBEDDING_DIMENSION", str(embedder.dimension))
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", embedder.model)
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", str(embedder.dimension))
     monkeypatch.setenv("RAG_MAX_COSINE_DISTANCE", "0.95")
 
     pdf_file = tmp_path / "valid.pdf"
@@ -138,7 +155,7 @@ def test_failure_matrix_neo4j_graph_lease_duplicate_and_reconciliation(monkeypat
     assert run_dup is False
 
     with (
-        patch.object(pipeline.EmbeddingProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)),
+        patch.object(pipeline.GeminiProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)),
         patch.object(pipeline, "_execute_canonical_graph_stage", side_effect=pipeline.PipelineError("Simulated Neo4j write failure")),
     ):
         pipeline.ingest_paper(
@@ -156,7 +173,7 @@ def test_failure_matrix_neo4j_graph_lease_duplicate_and_reconciliation(monkeypat
     vgen1 = st["vector_generation_id"]
     assert vgen1
 
-    with patch.object(pipeline.EmbeddingProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)):
+    with patch.object(pipeline.GeminiProvider, "embed", lambda _self, texts, **_kw: embedder.embed(texts)):
         rag = pipeline.query_research(USER_A, "What Exact Match did Retrieval-Augmented Generation reach?", [PAPER_R])
         assert len(rag["citations"]) >= 1 and rag["graph_evidence"] == []
 
@@ -210,7 +227,7 @@ def test_failure_matrix_workflow_llm_timeout_bad_citations_and_stale_graph(monke
     assert len(rejected) == 1
 
     # Scenario 11: LLM timeout on workflow returns partial grounded output cleanly
-    with patch.dict(os.environ, {"LLM_API_KEY": "sk-test"}):
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "gm-test"}):
         with (
             patch.object(pipeline, "_gather_rag_chunks_for_papers", return_value=[{"chunk_id": "c1", "text": "Grounded clinical finding on PubMedQA.", "metadata": {"paper_uuid": PAPER_R, "paper_id": PAPER_R, "title": "Recovery Paper"}}]),
             patch.object(pipeline, "_query_chunks", return_value=[{"chunk_id": "c1", "text": "Grounded clinical finding on PubMedQA.", "metadata": {"paper_uuid": PAPER_R, "paper_id": PAPER_R, "title": "Recovery Paper"}}]),
@@ -218,7 +235,7 @@ def test_failure_matrix_workflow_llm_timeout_bad_citations_and_stale_graph(monke
             patch.object(pipeline, "_query_graph", return_value=[]),
             patch.object(pipeline, "_consistent_graph_generations_for_papers", return_value={}),
             patch.object(pipeline, "discover_graph_insights", return_value={"shared_entities": [], "graph_connections": [], "multihop_paths": []}),
-            patch.object(pipeline.EmbeddingProvider, "complete", side_effect=pipeline.PipelineError("LLM Timeout")),
+            patch.object(pipeline.GeminiProvider, "complete", side_effect=pipeline.PipelineError("LLM Timeout")),
         ):
             wf = research_workflows.run_research_workflow(
                 USER_A,

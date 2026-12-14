@@ -79,11 +79,13 @@ CHROMA_SCHEMA_VERSION = os.getenv("CHROMA_SCHEMA_VERSION", "8c3.v1")
 GRAPH_SCHEMA_VERSION = os.getenv("GRAPH_SCHEMA_VERSION", "8c3.v1")
 GRAPH_EXTRACTION_VERSION = os.getenv("GRAPH_EXTRACTION_VERSION", "v1")
 LATE_WRITE_RECLAIM_GRACE_SECONDS = 120.0
+DEFAULT_GEMINI_LLM_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+DEFAULT_GEMINI_EMBEDDING_DIMENSION = 768
 _DEFAULT_EMBEDDING_DIMENSIONS = {
-    "text-embedding-3-small": 1536,
-    "text-embedding-3-large": 3072,
-    "text-embedding-ada-002": 1536,
+    "gemini-embedding-001": 768,
 }
+_VALID_GEMINI_EMBED_TASK_TYPES = frozenset({"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"})
 _PLACEHOLDER_EXTERNAL_IDS = {"none", "null", "n/a", "na", "unknown", "placeholder"}
 ALLOWED_RELATIONS = {
     "AUTHORED_BY", "USES_METHOD", "USES_MODEL", "USES_DATASET", "USES_ALGORITHM",
@@ -184,6 +186,10 @@ def _configured_reclaim_grace_seconds(override: float | None = None) -> float:
         return LATE_WRITE_RECLAIM_GRACE_SECONDS
 
 
+def _has_gemini_api_key() -> bool:
+    return bool(os.getenv("GEMINI_API_KEY", "").strip())
+
+
 def _configured_embedding_dimension(
     model: str | None = None,
     override: int | None = None,
@@ -192,17 +198,17 @@ def _configured_embedding_dimension(
         if isinstance(override, bool) or not isinstance(override, int) or override <= 0:
             raise PipelineError("Embedding dimension must be a positive integer.")
         return override
-    raw_env = os.getenv("EMBEDDING_DIMENSION", "").strip()
+    raw_env = os.getenv("GEMINI_EMBEDDING_DIMENSION", "").strip()
     if raw_env:
         try:
             parsed = int(raw_env)
         except ValueError as exc:
-            raise PipelineError("EMBEDDING_DIMENSION must be a positive integer.") from exc
+            raise PipelineError("GEMINI_EMBEDDING_DIMENSION must be a positive integer.") from exc
         if parsed <= 0:
-            raise PipelineError("EMBEDDING_DIMENSION must be a positive integer.")
+            raise PipelineError("GEMINI_EMBEDDING_DIMENSION must be a positive integer.")
         return parsed
-    active_model = (model or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
-    return _DEFAULT_EMBEDDING_DIMENSIONS.get(active_model, 1536)
+    active_model = (model or os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
+    return _DEFAULT_EMBEDDING_DIMENSIONS.get(active_model, DEFAULT_GEMINI_EMBEDDING_DIMENSION)
 
 
 def _configured_chunker_version(override: str | None = None) -> str:
@@ -1914,31 +1920,25 @@ def compute_vector_fingerprints(
     }
 
 
-_ALLOWLISTED_AI_ERROR_CODES = frozenset({
-    "credit_balance_exhausted",
-    "organization_usage_limit_exceeded",
-    "organization_spend_limit_exceeded",
-    "project_spend_limit_exceeded",
-    "api_key_spend_limit_exceeded",
-    "rate_limit_exceeded",
-    "slow_down",
-    "insufficient_quota",
-    "invalid_api_key",
-    "model_not_found",
+_ALLOWLISTED_GEMINI_STATUSES = frozenset({
+    "INVALID_ARGUMENT",
+    "UNAUTHENTICATED",
+    "PERMISSION_DENIED",
+    "NOT_FOUND",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "UNAVAILABLE",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
 })
 
-_NON_RETRYABLE_429_CODES = frozenset({
-    "credit_balance_exhausted",
-    "organization_usage_limit_exceeded",
-    "organization_spend_limit_exceeded",
-    "project_spend_limit_exceeded",
-    "api_key_spend_limit_exceeded",
-    "insufficient_quota",
-})
-
-_RETRYABLE_429_CODES = frozenset({
-    "rate_limit_exceeded",
-    "slow_down",
+_ALLOWLISTED_GEMINI_REASONS = frozenset({
+    "API_KEY_INVALID",
+    "API_KEY_SERVICE_BLOCKED",
+    "RATE_LIMIT_EXCEEDED",
+    "QUOTA_EXCEEDED",
+    "RESOURCE_EXHAUSTED",
+    "MODEL_NOT_FOUND",
 })
 
 _SAFE_RATE_LIMIT_HEADER_MAP: tuple[tuple[str, str], ...] = (
@@ -1949,36 +1949,6 @@ _SAFE_RATE_LIMIT_HEADER_MAP: tuple[tuple[str, str], ...] = (
     ("x-ratelimit-reset-tokens", "x_ratelimit_reset_tokens"),
 )
 _SAFE_RATE_LIMIT_SCALAR_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ms|us|ns|[smhd])?)+$", re.I)
-
-
-def _extract_allowlisted_ai_error_details(response: Any) -> dict[str, str | None]:
-    """Read allowlisted error.code and error.type independently without exposing raw response bodies."""
-    details: dict[str, str | None] = {"error_code": None, "error_type": None}
-    try:
-        json_fn = getattr(response, "json", None)
-        if not callable(json_fn):
-            return details
-        body = json_fn()
-        if not isinstance(body, dict):
-            return details
-        err = body.get("error")
-        if not isinstance(err, dict):
-            return details
-        raw_code = str(err.get("code") or "").strip().lower()
-        raw_type = str(err.get("type") or "").strip().lower()
-        if raw_code in _ALLOWLISTED_AI_ERROR_CODES:
-            details["error_code"] = raw_code
-        if raw_type in _ALLOWLISTED_AI_ERROR_CODES:
-            details["error_type"] = raw_type
-    except Exception:
-        return details
-    return details
-
-
-def _extract_allowlisted_ai_error_code(response: Any) -> str | None:
-    """Compatibility helper returning allowlisted error.code (or error.type if code is absent)."""
-    details = _extract_allowlisted_ai_error_details(response)
-    return details["error_code"] or details["error_type"]
 
 
 def _extract_safe_rate_limit_metadata(response: Any) -> dict[str, str]:
@@ -2004,334 +1974,320 @@ def _extract_safe_rate_limit_metadata(response: Any) -> dict[str, str]:
     return out
 
 
-def _classify_ai_http_status(
-    status_code: int,
-    endpoint: str,
-    *,
-    allowlisted_code: str | None = None,
-    error_code: str | None = None,
-    error_type: str | None = None,
-) -> tuple[str, str, bool]:
-    clean_endpoint = str(endpoint or "request").strip() or "request"
-    resolved_code = error_code or allowlisted_code
-    effective = resolved_code or error_type
+def _extract_gemini_error_details(exc: Exception) -> dict[str, Any]:
+    """Read only allowlisted Gemini error metadata (code/status/reason) without exposing secrets or raw payloads."""
+    status_code_raw = getattr(exc, "code", None)
+    status_code = int(status_code_raw) if isinstance(status_code_raw, int) and not isinstance(status_code_raw, bool) else None
+    rpc_status: str | None = None
+    reason: str | None = None
 
-    if status_code == 401:
-        if effective == "invalid_api_key":
-            return (
-                "invalid_api_key",
-                "Configured AI provider rejected invalid API key (HTTP 401: invalid_api_key).",
-                False,
-            )
-        return (
-            "auth_error",
-            "Configured AI provider authentication failed (HTTP 401): verify API key configuration.",
-            False,
+    raw_status = str(getattr(exc, "status", "") or "").strip().upper()
+    if raw_status in _ALLOWLISTED_GEMINI_STATUSES:
+        rpc_status = raw_status
+
+    resp_json = getattr(exc, "response_json", None)
+    if isinstance(resp_json, dict):
+        err_obj = resp_json.get("error")
+        if isinstance(err_obj, dict):
+            if status_code is None and isinstance(err_obj.get("code"), int) and not isinstance(err_obj.get("code"), bool):
+                status_code = int(err_obj["code"])
+            json_status = str(err_obj.get("status") or "").strip().upper()
+            if rpc_status is None and json_status in _ALLOWLISTED_GEMINI_STATUSES:
+                rpc_status = json_status
+            details_list = err_obj.get("details")
+            if isinstance(details_list, list):
+                for item in details_list:
+                    if not isinstance(item, dict):
+                        continue
+                    item_reason = str(item.get("reason") or "").strip().upper()
+                    if item_reason in _ALLOWLISTED_GEMINI_REASONS:
+                        reason = item_reason
+                        break
+
+    rate_meta = _extract_safe_rate_limit_metadata(getattr(exc, "response", None))
+    return {
+        "status_code": status_code,
+        "rpc_status": rpc_status,
+        "reason": reason,
+        "rate_limit_metadata": rate_meta,
+    }
+
+
+def _classify_gemini_api_error(exc: Exception, operation: str) -> AIProviderRequestError:
+    """Map Google GenAI SDK / transport exceptions to non-secret AIProviderRequestError."""
+    if isinstance(exc, AIProviderRequestError):
+        return exc
+
+    if isinstance(exc, (TimeoutError, socket.timeout)) or exc.__class__.__name__ in {
+        "TimeoutException",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+    }:
+        return AIProviderRequestError(
+            f"Gemini API {operation} request timed out ({exc.__class__.__name__}).",
+            status_code=None,
+            category="connection_or_timeout",
+            retryable=True,
         )
-    if status_code == 403:
-        return (
-            "permission_error",
-            "Configured AI provider permission denied (HTTP 403): verify account and model permissions.",
-            False,
+
+    if isinstance(exc, ConnectionError) or exc.__class__.__name__ in {
+        "ConnectError",
+        "NetworkError",
+        "RemoteProtocolError",
+    }:
+        return AIProviderRequestError(
+            f"Gemini API {operation} connection failed ({exc.__class__.__name__}).",
+            status_code=None,
+            category="connection_or_timeout",
+            retryable=True,
         )
-    if status_code == 404:
-        if effective == "model_not_found":
-            return (
-                "model_not_found",
-                f"Configured AI provider model not found (HTTP 404: model_not_found) for '{clean_endpoint}'.",
-                False,
-            )
-        return (
-            "endpoint_or_model_not_found",
-            f"Configured AI provider endpoint or model not found (HTTP 404) for '{clean_endpoint}'.",
-            False,
+
+    details = _extract_gemini_error_details(exc)
+    status_code = details["status_code"]
+    rpc_status = details["rpc_status"]
+    reason = details["reason"]
+    rate_meta = details["rate_limit_metadata"]
+
+    if reason == "API_KEY_INVALID" or status_code == 401 or rpc_status == "UNAUTHENTICATED":
+        return AIProviderRequestError(
+            f"Gemini API authentication failed (HTTP {status_code or 401}): verify GEMINI_API_KEY configuration.",
+            status_code=status_code,
+            category="invalid_api_key",
+            error_code=reason or rpc_status,
+            error_type=rpc_status,
+            rate_limit_metadata=rate_meta,
+            retryable=False,
         )
-    if status_code in (400, 422):
-        return (
-            "invalid_config_or_request",
-            f"Configured AI provider rejected request configuration (HTTP {status_code}) for '{clean_endpoint}'.",
-            False,
+    if status_code == 403 or rpc_status == "PERMISSION_DENIED" or reason == "API_KEY_SERVICE_BLOCKED":
+        return AIProviderRequestError(
+            f"Gemini API permission denied (HTTP {status_code or 403}): check API enablement and permissions.",
+            status_code=status_code,
+            category="permission_error",
+            error_code=reason or rpc_status,
+            error_type=rpc_status,
+            rate_limit_metadata=rate_meta,
+            retryable=False,
         )
-    if status_code == 429:
-        if effective == "credit_balance_exhausted":
-            return (
-                "credit_balance_exhausted",
-                "Configured AI provider prepaid credit balance exhausted (HTTP 429: credit_balance_exhausted).",
-                False,
-            )
-        if effective == "organization_usage_limit_exceeded":
-            return (
-                "organization_usage_limit_exceeded",
-                "Configured AI provider organization usage limit exceeded (HTTP 429: organization_usage_limit_exceeded).",
-                False,
-            )
-        if effective == "organization_spend_limit_exceeded":
-            return (
-                "organization_spend_limit_exceeded",
-                "Configured AI provider organization spend limit exceeded (HTTP 429: organization_spend_limit_exceeded).",
-                False,
-            )
-        if effective == "project_spend_limit_exceeded":
-            return (
-                "project_spend_limit_exceeded",
-                "Configured AI provider project spend limit exceeded (HTTP 429: project_spend_limit_exceeded).",
-                False,
-            )
-        if effective == "api_key_spend_limit_exceeded":
-            return (
-                "api_key_spend_limit_exceeded",
-                "Configured AI provider API key spend limit exceeded (HTTP 429: api_key_spend_limit_exceeded).",
-                False,
-            )
-        if effective == "insufficient_quota":
-            return (
-                "insufficient_quota",
-                "Configured AI provider billing or spending quota restriction (HTTP 429: insufficient_quota; may reflect prepaid credits or an organization, project, or key spend limit).",
-                False,
-            )
-        if effective == "rate_limit_exceeded":
-            return (
-                "rate_limit_exceeded",
-                "Configured AI provider request rate limit exceeded (HTTP 429: rate_limit_exceeded; retryable throttling).",
-                True,
-            )
-        if effective == "slow_down":
-            return (
-                "slow_down",
-                "Configured AI provider requested client slow down (HTTP 429: slow_down; retryable throttling).",
-                True,
-            )
-        return (
-            "unknown_429",
-            "Configured AI provider returned HTTP 429 without a recognized allowlisted error code (unknown_429).",
-            True,
+    if status_code == 404 or rpc_status == "NOT_FOUND" or reason == "MODEL_NOT_FOUND":
+        return AIProviderRequestError(
+            f"Gemini API model or resource not found (HTTP {status_code or 404}) for {operation}.",
+            status_code=status_code,
+            category="model_or_endpoint_not_found",
+            error_code=reason or rpc_status,
+            error_type=rpc_status,
+            rate_limit_metadata=rate_meta,
+            retryable=False,
         )
-    if 500 <= status_code < 600:
-        return (
-            "provider_unavailable",
-            f"Configured AI provider service unavailable (HTTP {status_code}).",
-            True,
+    if status_code == 429 or rpc_status == "RESOURCE_EXHAUSTED":
+        return AIProviderRequestError(
+            f"Gemini API rate limit or quota exceeded (HTTP {status_code or 429}: {reason or rpc_status or 'RESOURCE_EXHAUSTED'}).",
+            status_code=status_code or 429,
+            category="rate_limit_or_quota",
+            error_code=reason or rpc_status or "RESOURCE_EXHAUSTED",
+            error_type=rpc_status or "RESOURCE_EXHAUSTED",
+            rate_limit_metadata=rate_meta,
+            retryable=True,
         )
-    return (
-        f"http_{status_code}",
-        f"Configured AI provider request failed (HTTP {status_code}).",
-        False,
+    if status_code in (400, 422) or rpc_status == "INVALID_ARGUMENT":
+        return AIProviderRequestError(
+            f"Gemini API rejected {operation} request configuration (HTTP {status_code or 400}).",
+            status_code=status_code,
+            category="invalid_config_or_request",
+            error_code=reason or rpc_status,
+            error_type=rpc_status,
+            rate_limit_metadata=rate_meta,
+            retryable=False,
+        )
+    if (status_code is not None and 500 <= status_code < 600) or rpc_status in {"UNAVAILABLE", "INTERNAL"}:
+        return AIProviderRequestError(
+            f"Gemini API service temporarily unavailable (HTTP {status_code or 503}).",
+            status_code=status_code,
+            category="provider_unavailable",
+            error_code=reason or rpc_status,
+            error_type=rpc_status,
+            rate_limit_metadata=rate_meta,
+            retryable=True,
+        )
+    if status_code is not None:
+        return AIProviderRequestError(
+            f"Gemini API {operation} request failed (HTTP {status_code}).",
+            status_code=status_code,
+            category=f"http_{status_code}",
+            error_code=reason or rpc_status,
+            error_type=rpc_status,
+            rate_limit_metadata=rate_meta,
+            retryable=False,
+        )
+    return AIProviderRequestError(
+        f"Gemini API {operation} request failed ({exc.__class__.__name__}).",
+        status_code=None,
+        category="request_failed",
+        retryable=False,
     )
 
 
-class EmbeddingProvider:
-    _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+def _resolve_gemini_timeout_ms(timeout: tuple[float, float] | float | None) -> int:
+    if timeout is None:
+        seconds = 90.0
+    elif isinstance(timeout, tuple):
+        seconds = float(timeout[-1] if timeout else 90.0)
+    else:
+        seconds = float(timeout)
+    return max(1000, int(round(seconds * 1000.0)))
 
-    def __init__(self):
-        emb_env = os.getenv("EMBEDDING_API_KEY", "").strip()
-        llm_env = os.getenv("LLM_API_KEY", "").strip()
-        openai_env = os.getenv("OPENAI_API_KEY", "").strip()
 
-        if emb_env:
-            self.embedding_api_key = emb_env
-            self.embedding_key_source = "EMBEDDING_API_KEY"
-        elif llm_env:
-            self.embedding_api_key = llm_env
-            self.embedding_key_source = "LLM_API_KEY"
-        elif openai_env:
-            self.embedding_api_key = openai_env
-            self.embedding_key_source = "OPENAI_API_KEY"
-        else:
-            self.embedding_api_key = ""
-            self.embedding_key_source = "missing"
+class GeminiProvider:
+    """Single active AI provider powered exclusively by the Google GenAI SDK (`google-genai`)."""
 
-        if llm_env:
-            self.llm_api_key = llm_env
-            self.llm_key_source = "LLM_API_KEY"
-        elif openai_env:
-            self.llm_api_key = openai_env
-            self.llm_key_source = "OPENAI_API_KEY"
-        else:
-            self.llm_api_key = ""
-            self.llm_key_source = "missing"
-
-        self.base_url = (os.getenv("LLM_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
-        self.model = os.getenv("EMBEDDING_MODEL", "").strip() or "text-embedding-3-small"
+    def __init__(self) -> None:
+        self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.key_source = "GEMINI_API_KEY" if self.api_key else "missing"
+        self.model = os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL
         self.dimension = _configured_embedding_dimension(self.model)
-        self.chat_model = os.getenv("LLM_MODEL", "").strip() or "gpt-4o-mini"
+        self.chat_model = os.getenv("GEMINI_LLM_MODEL", "").strip() or DEFAULT_GEMINI_LLM_MODEL
 
-    def _post(
+    def _run_with_retry(
         self,
-        endpoint: str,
-        payload: dict[str, Any],
-        api_key: str,
-        configuration_error: str,
         *,
+        operation: str,
+        fn: Callable[[Any, Any, int], Any],
+        configuration_error: str,
         max_retries: int | None = None,
         timeout: tuple[float, float] | float | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
-    ) -> dict[str, Any]:
-        if not api_key:
-            raise AIProviderRequestError(configuration_error, status_code=None, category="not_configured", retryable=False)
+    ) -> Any:
+        if not self.api_key:
+            raise AIProviderRequestError(
+                configuration_error,
+                status_code=None,
+                category="not_configured",
+                retryable=False,
+            )
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError as exc:
+            raise AIProviderRequestError(
+                "google-genai SDK is required for Gemini operations.",
+                status_code=None,
+                category="sdk_missing",
+                retryable=False,
+            ) from exc
+
         retries = max(0, int(os.getenv("RAG_AI_MAX_RETRIES", "2") if max_retries is None else max_retries))
-        req_timeout = (8, 90) if timeout is None else timeout
+        timeout_ms = _resolve_gemini_timeout_ms(timeout)
         sleeper = sleep_fn or time.sleep
-        last_exc: Exception | None = None
+        last_err: AIProviderRequestError | None = None
+
         for attempt in range(retries + 1):
             try:
-                response = requests.post(
-                    f"{self.base_url}/{endpoint}",
-                    json=payload,
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    timeout=req_timeout,
-                )
-                status_code = int(getattr(response, "status_code", 200) or 200)
-                if status_code >= 400:
-                    err_details = _extract_allowlisted_ai_error_details(response)
-                    rate_meta = _extract_safe_rate_limit_metadata(response)
-                    category, message, retryable = _classify_ai_http_status(
-                        status_code,
-                        endpoint,
-                        error_code=err_details["error_code"],
-                        error_type=err_details["error_type"],
+                with genai.Client(
+                    api_key=self.api_key,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
+                ) as client:
+                    return fn(client, types, timeout_ms)
+            except Exception as exc:
+                mapped = _classify_gemini_api_error(exc, operation)
+                last_err = mapped
+                if mapped.retryable and attempt < retries:
+                    retry_after_raw = mapped.rate_limit_metadata.get("retry_after")
+                    try:
+                        retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
+                    except (TypeError, ValueError):
+                        retry_after = None
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
                     )
-                    if status_code in self._RETRYABLE_STATUS_CODES and retryable and attempt < retries:
-                        retry_after_raw = rate_meta.get("retry_after")
-                        try:
-                            retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
-                        except (TypeError, ValueError):
-                            retry_after = None
-                        delay = retry_after if retry_after is not None else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
-                        sleeper(delay)
-                        continue
-                    raise AIProviderRequestError(
-                        message,
-                        status_code=status_code,
-                        category=category,
-                        error_code=err_details["error_code"],
-                        error_type=err_details["error_type"],
-                        rate_limit_metadata=rate_meta,
-                        retryable=retryable,
-                    )
-                response.raise_for_status()
-                body = response.json()
-                if not isinstance(body, dict):
-                    raise AIProviderRequestError(
-                        "Configured AI provider returned a non-object JSON response.",
-                        status_code=status_code,
-                        category="invalid_response",
-                    )
-                return body
-            except AIProviderRequestError:
-                raise
-            except requests.HTTPError as exc:
-                err_resp = getattr(exc, "response", None)
-                err_status = getattr(err_resp, "status_code", None)
-                if isinstance(err_status, int) and not isinstance(err_status, bool):
-                    err_details = _extract_allowlisted_ai_error_details(err_resp)
-                    rate_meta = _extract_safe_rate_limit_metadata(err_resp)
-                    category, message, retryable = _classify_ai_http_status(
-                        err_status,
-                        endpoint,
-                        error_code=err_details["error_code"],
-                        error_type=err_details["error_type"],
-                    )
-                    raise AIProviderRequestError(
-                        message,
-                        status_code=err_status,
-                        category=category,
-                        error_code=err_details["error_code"],
-                        error_type=err_details["error_type"],
-                        rate_limit_metadata=rate_meta,
-                        retryable=retryable,
-                    ) from exc
-                raise AIProviderRequestError(
-                    "Configured AI provider request failed (HTTPError).",
-                    status_code=None,
-                    category="http_error",
-                ) from exc
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                last_exc = exc
-                if attempt < retries:
-                    sleeper(min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15)))
+                    sleeper(delay)
                     continue
-                raise AIProviderRequestError(
-                    f"Configured AI provider connection/timeout error ({exc.__class__.__name__}).",
-                    status_code=None,
-                    category="connection_or_timeout",
-                ) from exc
-            except requests.RequestException as exc:
-                raise AIProviderRequestError(
-                    f"Configured AI provider request failed ({exc.__class__.__name__}).",
-                    status_code=None,
-                    category="request_failed",
-                ) from exc
-            except ValueError as exc:
-                raise AIProviderRequestError(
-                    "Configured AI provider returned malformed JSON.",
-                    status_code=None,
-                    category="malformed_json",
-                ) from exc
-        raise AIProviderRequestError(
-            f"Configured AI provider request failed ({last_exc.__class__.__name__ if last_exc else 'RetryExhausted'}).",
-            status_code=None,
-            category="retry_exhausted",
-        )
+                raise mapped from exc
+
+        assert last_err is not None
+        raise last_err
 
     def embed(
         self,
         texts: list[str],
         *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
         batch_size: int | None = None,
         expected_dimension: int | None = None,
         max_retries: int | None = None,
         timeout: tuple[float, float] | float | None = None,
+        sleep_fn: Callable[[float], Any] | None = None,
     ) -> list[list[float]]:
         if not texts:
             return []
         if any(not isinstance(item, str) or not item.strip() for item in texts):
             raise PipelineError("Embedding input texts must be non-empty strings.")
-        bsize = max(1, min(128, int(batch_size or os.getenv("RAG_EMBED_BATCH_SIZE", "64"))))
-        explicit_dim = expected_dimension
-        if explicit_dim is None and os.getenv("EMBEDDING_DIMENSION", "").strip():
-            explicit_dim = _configured_embedding_dimension(self.model)
+        clean_task_type = str(task_type or "").strip().upper()
+        if clean_task_type not in _VALID_GEMINI_EMBED_TASK_TYPES:
+            raise PipelineError(
+                f"Unsupported Gemini embedding task_type '{task_type}'; expected RETRIEVAL_DOCUMENT or RETRIEVAL_QUERY."
+            )
+        # Google gemini-embedding-001 embed_content supports up to 100 texts per batch request.
+        bsize = max(1, min(100, int(batch_size or os.getenv("RAG_EMBED_BATCH_SIZE", "64"))))
+        target_dim = expected_dimension if expected_dimension is not None else self.dimension
+        if isinstance(target_dim, bool) or not isinstance(target_dim, int) or target_dim <= 0:
+            raise PipelineError("Embedding dimension must be a positive integer.")
 
         all_vectors: list[list[float]] = []
-        observed_dim: int | None = explicit_dim
-        post_kwargs: dict[str, Any] = {}
-        if max_retries is not None:
-            post_kwargs["max_retries"] = max_retries
-        if timeout is not None:
-            post_kwargs["timeout"] = timeout
         for start in range(0, len(texts), bsize):
             batch = texts[start : start + bsize]
-            body = self._post(
-                "embeddings",
-                {"model": self.model, "input": batch},
-                self.embedding_api_key,
-                "EMBEDDING_API_KEY (or LLM_API_KEY) is required to create and query real embeddings.",
-                **post_kwargs,
+
+            def _do_embed(client: Any, types_mod: Any, timeout_ms: int) -> Any:
+                cfg = types_mod.EmbedContentConfig(
+                    task_type=clean_task_type,
+                    output_dimensionality=target_dim,
+                    http_options=types_mod.HttpOptions(timeout=timeout_ms),
+                )
+                return client.models.embed_content(
+                    model=self.model,
+                    contents=batch,
+                    config=cfg,
+                )
+
+            response = self._run_with_retry(
+                operation="embed_content",
+                fn=_do_embed,
+                configuration_error="GEMINI_API_KEY is required to create and query Gemini embeddings.",
+                max_retries=max_retries,
+                timeout=timeout,
+                sleep_fn=sleep_fn,
             )
-            data = body.get("data")
-            if not isinstance(data, list) or len(data) != len(batch):
-                raise PipelineError("The embedding provider returned an invalid vector response.")
-            vectors = [
-                item.get("embedding")
-                for item in sorted(data, key=lambda row: row.get("index", 0) if isinstance(row, dict) else 0)
-                if isinstance(item, dict)
-            ]
-            if len(vectors) != len(batch):
-                raise PipelineError("The embedding provider returned an invalid vector response.")
-            for vec in vectors:
-                if (
-                    not isinstance(vec, list)
-                    or not vec
-                    or not all(
-                        isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
-                        for val in vec
+            raw_embeddings = getattr(response, "embeddings", None)
+            if not isinstance(raw_embeddings, list) or len(raw_embeddings) != len(batch):
+                raise AIProviderRequestError(
+                    "Gemini embedding provider returned an invalid vector response.",
+                    status_code=None,
+                    category="invalid_response",
+                )
+            for item in raw_embeddings:
+                vec = getattr(item, "values", None)
+                if vec is None and isinstance(item, dict):
+                    vec = item.get("values")
+                if not isinstance(vec, list) or not vec:
+                    raise AIProviderRequestError(
+                        "Gemini embedding provider returned an empty vector.",
+                        status_code=None,
+                        category="invalid_response",
                     )
+                if not all(
+                    isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+                    for val in vec
                 ):
-                    raise PipelineError("The embedding provider returned an invalid vector response.")
-                if observed_dim is None:
-                    observed_dim = len(vec)
-                elif len(vec) != observed_dim:
+                    raise AIProviderRequestError(
+                        "Gemini embedding provider returned non-finite vector coordinates.",
+                        status_code=None,
+                        category="invalid_response",
+                    )
+                if len(vec) != target_dim:
                     raise PipelineError(
-                        f"Embedding dimension mismatch: expected {observed_dim}, received {len(vec)}."
+                        f"Embedding dimension mismatch: expected {target_dim}, received {len(vec)}."
                     )
                 all_vectors.append([float(v) for v in vec])
         return all_vectors
@@ -2344,28 +2300,76 @@ class EmbeddingProvider:
         max_tokens: int | None = None,
         max_retries: int | None = None,
         timeout: tuple[float, float] | float | None = None,
+        sleep_fn: Callable[[float], Any] | None = None,
     ) -> str:
-        payload: dict[str, Any] = {"model": self.chat_model, "messages": messages, "temperature": 0.1}
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
+        if not messages:
+            raise PipelineError("At least one message is required for Gemini completion.")
+
+        system_parts: list[str] = []
+        convo_messages: list[tuple[str, str]] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "user").strip().lower()
+            content = str(msg.get("content") or "")
+            if not content.strip():
+                continue
+            if role == "system":
+                system_parts.append(content.strip())
+            else:
+                gemini_role = "model" if role in {"assistant", "model"} else "user"
+                convo_messages.append((gemini_role, content))
+
+        if not convo_messages:
+            raise PipelineError("Gemini completion requires non-empty prompt content.")
+
+        system_instruction = "\n\n".join(system_parts) if system_parts else None
         if max_tokens is not None:
-            payload["max_tokens"] = max(1, int(max_tokens))
-        post_kwargs: dict[str, Any] = {}
-        if max_retries is not None:
-            post_kwargs["max_retries"] = max_retries
-        if timeout is not None:
-            post_kwargs["timeout"] = timeout
-        data = self._post(
-            "chat/completions",
-            payload,
-            self.llm_api_key,
-            "LLM_API_KEY is required for grounded answer generation.",
-            **post_kwargs,
+            resolved_max_tokens = min(8192, max(1, int(max_tokens)))
+        else:
+            try:
+                default_cap = int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "2048"))
+            except ValueError:
+                default_cap = 2048
+            resolved_max_tokens = min(8192, max(1, default_cap))
+
+        def _do_complete(client: Any, types_mod: Any, timeout_ms: int) -> Any:
+            contents = [
+                types_mod.Content(role=role, parts=[types_mod.Part.from_text(text=text)])
+                for role, text in convo_messages
+            ]
+            cfg_kwargs: dict[str, Any] = {
+                "temperature": 0.1,
+                "max_output_tokens": resolved_max_tokens,
+                "http_options": types_mod.HttpOptions(timeout=timeout_ms),
+            }
+            if system_instruction:
+                cfg_kwargs["system_instruction"] = system_instruction
+            if json_mode:
+                cfg_kwargs["response_mime_type"] = "application/json"
+            cfg = types_mod.GenerateContentConfig(**cfg_kwargs)
+            return client.models.generate_content(
+                model=self.chat_model,
+                contents=contents,
+                config=cfg,
+            )
+
+        response = self._run_with_retry(
+            operation="generate_content",
+            fn=_do_complete,
+            configuration_error="GEMINI_API_KEY is required for grounded answer generation.",
+            max_retries=max_retries,
+            timeout=timeout,
+            sleep_fn=sleep_fn,
         )
-        try:
-            return data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise PipelineError("The configured AI provider returned an invalid completion.") from exc
+        raw_text = getattr(response, "text", None)
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise AIProviderRequestError(
+                "Gemini provider returned an empty completion.",
+                status_code=None,
+                category="empty_response",
+            )
+        return raw_text
 
 
 def _validate_chroma_collection_compatibility(
@@ -2436,7 +2440,7 @@ def _chroma_collection(
     *,
     expected_schema_version: str | None = None,
 ):
-    model = (expected_model or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    model = (expected_model or os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
     dimension = _configured_embedding_dimension(model, expected_dimension)
     schema_version = _configured_chroma_schema_version(expected_schema_version)
     expected_metadata = {
@@ -2751,7 +2755,7 @@ def _extract_graph(metadata: dict[str, Any], chunks: list[dict[str, Any]]) -> tu
         })
 
     # LLM-extracted assertions are accepted strictly when verified against chunk text provenance.
-    if (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")) and chunks:
+    if _has_gemini_api_key() and chunks:
         max_chunks = max(1, min(int(os.getenv("RAG_GRAPH_MAX_CHUNKS", "32")), 64))
         batch_size = max(1, min(int(os.getenv("RAG_GRAPH_EXTRACT_BATCH_SIZE", "8")), 18))
         max_workers = max(1, min(int(os.getenv("RAG_GRAPH_MAX_WORKERS", "3")), 4))
@@ -2774,7 +2778,7 @@ def _extract_graph(metadata: dict[str, Any], chunks: list[dict[str, Any]]) -> tu
             })
 
         batches = [excerpts[i : i + batch_size] for i in range(0, len(excerpts), batch_size)]
-        provider = EmbeddingProvider()
+        provider = GeminiProvider()
         batch_results: list[dict[str, Any]] = []
         if len(batches) <= 1 or max_workers <= 1:
             for batch in batches:
@@ -4684,10 +4688,10 @@ def _index_chunks(
         chunker_version=active_chunker,
         provider_metadata=provider_metadata,
     )
-    provider = None if embeddings_override is not None else EmbeddingProvider()
+    provider = None if embeddings_override is not None else GeminiProvider()
     active_model = (
         embedding_model
-        or (provider.model if provider is not None else os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"))
+        or (provider.model if provider is not None else (os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL))
     ).strip()
     active_dim = _configured_embedding_dimension(
         active_model,
@@ -4718,7 +4722,11 @@ def _index_chunks(
             ]
         else:
             assert provider is not None
-            raw_vectors = provider.embed([chunk["text"] for chunk in batch])
+            raw_vectors = provider.embed(
+                [chunk["text"] for chunk in batch],
+                task_type="RETRIEVAL_DOCUMENT",
+                expected_dimension=active_dim,
+            )
             if len(raw_vectors) != len(batch):
                 raise PipelineError("The embedding provider returned an invalid vector batch size.")
             vectors = [_coerce_finite_vector(vec, active_dim) for vec in raw_vectors]
@@ -4782,8 +4790,8 @@ def _execute_canonical_vector_stage(
         chunker_version=active_chunker,
         provider_metadata=provider_metadata,
     )
-    provider_probe = EmbeddingProvider()
-    active_model = (_clean_optional_str(getattr(provider_probe, "model", None)) or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    provider_probe = GeminiProvider()
+    active_model = (_clean_optional_str(getattr(provider_probe, "model", None)) or os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
     probe_dim = getattr(provider_probe, "dimension", None)
     active_dim = _configured_embedding_dimension(
         active_model,
@@ -5448,18 +5456,22 @@ def _query_chunks(
     if not active_pairs:
         return []
     published_gen_by_paper = dict(active_pairs)
-    provider = EmbeddingProvider()
-    active_model = (_clean_optional_str(getattr(provider, "model", None)) or os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")).strip()
+    provider = GeminiProvider()
+    active_model = (_clean_optional_str(getattr(provider, "model", None)) or os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
     probe_dim = getattr(provider, "dimension", None)
     active_dim = _configured_embedding_dimension(
         active_model,
         probe_dim if isinstance(probe_dim, int) and not isinstance(probe_dim, bool) and probe_dim > 0 else None,
     )
-    query_vectors = provider.embed([normalized_question])
+    query_vectors = provider.embed(
+        [normalized_question],
+        task_type="RETRIEVAL_QUERY",
+        expected_dimension=active_dim,
+    )
     if not query_vectors or not query_vectors[0]:
         raise PipelineError("The embedding provider returned an empty query vector.")
     query_vector = query_vectors[0]
-    if os.getenv("EMBEDDING_DIMENSION") and len(query_vector) != active_dim:
+    if len(query_vector) != active_dim:
         raise PipelineError(
             f"Query embedding dimension mismatch: expected {active_dim}, received {len(query_vector)}."
         )
@@ -6026,9 +6038,9 @@ def query_research(owner_id: str, question: str, paper_ids: list[str] | None = N
         "graph_connection_count": len(graph_connections),
         "invalid_citations_rejected": [],
     }
-    if not (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")):
+    if not _has_gemini_api_key():
         return {
-            "answer": "Relevant indexed passages were retrieved, but answer generation is unavailable because no LLM_API_KEY is configured.",
+            "answer": "Relevant indexed passages were retrieved, but answer generation is unavailable because GEMINI_API_KEY is not configured.",
             "answer_type": "retrieval_only",
             "citations": citations,
             "vector_evidence": vector_evidence,
@@ -6060,7 +6072,7 @@ def query_research(owner_id: str, question: str, paper_ids: list[str] | None = N
         f"Verified Knowledge Graph evidence (may be empty):\n{graph_context}"
     )
     try:
-        answer = EmbeddingProvider().complete(
+        answer = GeminiProvider().complete(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -6999,7 +7011,7 @@ def compare_papers(
     }
 
     answer_type = "insufficient_context" if (not citations and not graph_sub.get("triples")) else "retrieval_only"
-    if (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")) and (citations or graph_sub.get("triples")):
+    if _has_gemini_api_key() and (citations or graph_sub.get("triples")):
         excerpts_block = "\n\n".join(
             f"<evidence_passage id=\"S{c['index']}\" paper_id=\"{c['paper_id']}\" title=\"{c['title']}\">\n{c['supporting_passage']}\n</evidence_passage>"
             for c in citations
@@ -7011,7 +7023,7 @@ def compare_papers(
             },
             ensure_ascii=False,
         )
-        raw = EmbeddingProvider().complete(
+        raw = GeminiProvider().complete(
             [
                 {
                     "role": "system",
@@ -7654,12 +7666,12 @@ def generate_literature_review(
 
     has_evidence = bool(citations or graph_sub.get("triples"))
     answer_type = "insufficient_context" if not has_evidence else "retrieval_only"
-    if (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")) and has_evidence:
+    if _has_gemini_api_key() and has_evidence:
         excerpts_block = "\n\n".join(
             f"[S{c['index']}] {c['title']} ({c.get('year') or 'n.d.'}, DOI:{c.get('doi') or 'N/A'}):\n{c['supporting_passage']}"
             for c in citations
         ) or "No indexed vector text chunks available."
-        raw = EmbeddingProvider().complete(
+        raw = GeminiProvider().complete(
             [
                 {
                     "role": "system",
@@ -8320,8 +8332,8 @@ def _probe_remote_chroma_readiness(cfg: AppSettings, timeout_seconds: float) -> 
         raise PipelineError(f"ChromaDB metadata probe failed (HTTP {coll_resp.status_code}).")
     coll_body = _safe_probe_json(coll_resp)
     if "metadata" in coll_body:
-        expected_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
-        expected_dim = _configured_embedding_dimension(expected_model, cfg.embedding_dimension)
+        expected_model = cfg.gemini_embedding_model
+        expected_dim = _configured_embedding_dimension(expected_model, cfg.gemini_embedding_dimension)
         expected_schema = _configured_chroma_schema_version(None)
 
         class _RemoteCollectionMeta:
@@ -8368,8 +8380,8 @@ def _probe_local_chroma_readiness(cfg: AppSettings) -> None:
         if "does not exist" in str(exc).lower() or "not found" in str(exc).lower() or exc.__class__.__name__ == "NotFoundError":
             return
         raise
-    expected_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
-    expected_dim = _configured_embedding_dimension(expected_model, cfg.embedding_dimension)
+    expected_model = cfg.gemini_embedding_model
+    expected_dim = _configured_embedding_dimension(expected_model, cfg.gemini_embedding_dimension)
     expected_schema = _configured_chroma_schema_version(None)
     _validate_chroma_collection_compatibility(
         collection,
@@ -8534,8 +8546,7 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
         "reason": private_uploads_status["reason"] if not private_uploads_status["bucket_available"] else None,
     }
 
-    emb_configured = bool(os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"))
-    llm_configured = bool(os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"))
+    gemini_configured = _has_gemini_api_key()
 
     services: dict[str, Any] = {
         "openalex": {
@@ -8544,14 +8555,16 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
             "description": "Public scholarly metadata search",
         },
         "embeddings": {
-            "configured": emb_configured,
-            "provider": "custom OpenAI-compatible API" if os.getenv("LLM_BASE_URL") else "OpenAI-compatible API",
-            "model": cfg.embedding_model,
+            "configured": gemini_configured,
+            "provider": "Google Gemini API",
+            "model": cfg.gemini_embedding_model,
+            "dimension": cfg.gemini_embedding_dimension,
             "probe": "explicit_smoke_only",
         },
         "llm": {
-            "configured": llm_configured,
-            "model": cfg.llm_model,
+            "configured": gemini_configured,
+            "provider": "Google Gemini API",
+            "model": cfg.gemini_llm_model,
             "probe": "explicit_smoke_only",
         },
         "chromadb": {
@@ -8658,24 +8671,20 @@ def health_status() -> dict[str, Any]:
 
 
 def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) -> dict[str, Any]:
-    """Explicit opt-in smoke test verifying live embedding and LLM provider calls with strict caps."""
+    """Explicit opt-in smoke test verifying live Gemini document/query embeddings and LLM generation."""
     cfg = load_settings()
-    provider = EmbeddingProvider()
-    parsed_base = urlparse(provider.base_url)
-    safe_base_url = f"{parsed_base.scheme}://{parsed_base.hostname}" if parsed_base.scheme and parsed_base.hostname else None
-    if safe_base_url and parsed_base.port:
-        safe_base_url = f"{safe_base_url}:{parsed_base.port}"
-    if safe_base_url and parsed_base.path and parsed_base.path != "/":
-        safe_base_url = f"{safe_base_url}{parsed_base.path.rstrip('/')}"
+    provider = GeminiProvider()
 
     emb_result: dict[str, Any] = {
         "requested": bool(test_embeddings),
-        "configured": bool(provider.embedding_api_key),
-        "key_source": provider.embedding_key_source,
-        "base_url": safe_base_url,
+        "configured": bool(provider.api_key),
+        "provider": "google_gemini",
+        "key_source": provider.key_source,
         "available": False,
         "model": provider.model,
         "dimension": provider.dimension,
+        "document_dimension": None,
+        "query_dimension": None,
         "latency_ms": None,
         "status_code": None,
         "category": "not_requested" if not test_embeddings else "pending",
@@ -8686,29 +8695,44 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
         "reason": None,
     }
     if test_embeddings:
-        if not provider.embedding_api_key:
+        if not provider.api_key:
             emb_result["category"] = "not_configured"
             emb_result["retryable"] = False
-            emb_result["reason"] = "EMBEDDING_API_KEY (or LLM_API_KEY) is not configured."
+            emb_result["reason"] = "GEMINI_API_KEY is not configured."
         else:
             t0 = time.perf_counter()
             try:
-                vecs = provider.embed(
-                    ["ResearchGraph AI smoke check"],
+                doc_vecs = provider.embed(
+                    ["ResearchGraph AI Gemini document embedding smoke check"],
+                    task_type="RETRIEVAL_DOCUMENT",
+                    expected_dimension=provider.dimension,
+                    max_retries=0,
+                    timeout=(4.0, 12.0),
+                )
+                query_vecs = provider.embed(
+                    ["Find research papers about retrieval augmented generation"],
+                    task_type="RETRIEVAL_QUERY",
+                    expected_dimension=provider.dimension,
                     max_retries=0,
                     timeout=(4.0, 12.0),
                 )
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-                emb_result["dimension"] = len(vecs[0]) if vecs and vecs[0] else provider.dimension
-                emb_result["available"] = bool(vecs and vecs[0])
+                doc_dim = len(doc_vecs[0]) if doc_vecs and doc_vecs[0] else 0
+                query_dim = len(query_vecs[0]) if query_vecs and query_vecs[0] else 0
+                emb_result["document_dimension"] = doc_dim or None
+                emb_result["query_dimension"] = query_dim or None
+                emb_result["dimension"] = doc_dim or provider.dimension
+                emb_result["available"] = bool(doc_dim == provider.dimension and query_dim == provider.dimension)
                 if emb_result["available"]:
                     emb_result["status_code"] = 200
                     emb_result["category"] = "ok"
                     emb_result["retryable"] = False
                 else:
-                    emb_result["category"] = "empty_response"
+                    emb_result["category"] = "dimension_mismatch"
                     emb_result["retryable"] = False
-                    emb_result["reason"] = "Embedding provider returned an empty vector."
+                    emb_result["reason"] = (
+                        f"Gemini embedding returned invalid dimensions (doc={doc_dim}, query={query_dim}, expected={provider.dimension})."
+                    )
             except AIProviderRequestError as exc:
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 emb_result["status_code"] = exc.status_code
@@ -8722,14 +8746,14 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 emb_result["category"] = "request_failed"
                 emb_result["retryable"] = False
-                emb_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "Embedding smoke request failed."
+                emb_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "Gemini embedding smoke request failed."
 
     max_tokens = min(32, max(1, int(cfg.smoke_ai_max_tokens)))
     llm_result: dict[str, Any] = {
         "requested": bool(test_llm),
-        "configured": bool(provider.llm_api_key),
-        "key_source": provider.llm_key_source,
-        "base_url": safe_base_url,
+        "configured": bool(provider.api_key),
+        "provider": "google_gemini",
+        "key_source": provider.key_source,
         "available": False,
         "model": provider.chat_model,
         "max_tokens": max_tokens,
@@ -8743,10 +8767,10 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
         "reason": None,
     }
     if test_llm:
-        if not provider.llm_api_key:
+        if not provider.api_key:
             llm_result["category"] = "not_configured"
             llm_result["retryable"] = False
-            llm_result["reason"] = "LLM_API_KEY is not configured."
+            llm_result["reason"] = "GEMINI_API_KEY is not configured."
         else:
             t0 = time.perf_counter()
             try:
@@ -8769,7 +8793,7 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 else:
                     llm_result["category"] = "empty_response"
                     llm_result["retryable"] = False
-                    llm_result["reason"] = "LLM provider returned an empty completion."
+                    llm_result["reason"] = "Gemini LLM provider returned an empty completion."
             except AIProviderRequestError as exc:
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["status_code"] = exc.status_code
@@ -8783,7 +8807,7 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["category"] = "request_failed"
                 llm_result["retryable"] = False
-                llm_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "LLM smoke request failed."
+                llm_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "Gemini LLM smoke request failed."
 
     checks_ok = (not test_embeddings or emb_result["available"]) and (not test_llm or llm_result["available"])
     return {
