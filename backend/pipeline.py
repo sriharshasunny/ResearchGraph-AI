@@ -3058,7 +3058,8 @@ _COMMON_GRAPH_DDL: tuple[str, ...] = (
     "CREATE CONSTRAINT rg_chunk_node_key_unique IF NOT EXISTS FOR (c:Chunk) REQUIRE c.chunk_node_key IS UNIQUE",
     "CREATE CONSTRAINT rg_entity_key_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.entity_key IS UNIQUE",
     "CREATE CONSTRAINT rg_evidence_id_unique IF NOT EXISTS FOR (ev:Evidence) REQUIRE ev.evidence_id IS UNIQUE",
-    "CREATE INDEX rg_paper_owner_uuid_idx IF NOT EXISTS FOR (p:Paper) ON (p.owner_id, p.paper_uuid)",
+    # Paper(owner_id, paper_uuid) is indexed by rg_paper_owner_uuid_unique / rg_paper_owner_uuid_node_key;
+    # a standalone composite index on those properties triggers IndexAlreadyExists in Neo4j.
     "CREATE INDEX rg_chunk_owner_paper_gen_idx IF NOT EXISTS FOR (c:Chunk) ON (c.owner_id, c.paper_uuid, c.generation_id)",
     "CREATE INDEX rg_entity_owner_type_norm_idx IF NOT EXISTS FOR (e:Entity) ON (e.owner_id, e.entity_type, e.normalized_name)",
     "CREATE INDEX rg_evidence_owner_paper_gen_idx IF NOT EXISTS FOR (ev:Evidence) ON (ev.owner_id, ev.paper_uuid, ev.generation_id)",

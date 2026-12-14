@@ -217,6 +217,7 @@ def test_write_canonical_graph_preserves_aliases_page_section_and_parallel_evide
 def _make_schema_session(edition: str, initial_constraints: list[dict] | None = None):
     constraints = [dict(c) for c in (initial_constraints or [])]
     executed: list[str] = []
+    standalone_indexes: list[tuple[str, tuple[str, ...]]] = []
 
     class _SchemaResult:
         def __init__(self, rows=None):
@@ -240,7 +241,18 @@ def _make_schema_session(edition: str, initial_constraints: list[dict] | None = 
                 raise AssertionError(f"Auto-drop must never occur: {q}")
             if q.startswith("DELETE ") or q.startswith("MATCH ") and "DETACH DELETE" in q:
                 raise AssertionError(f"Neo4j data deletion must never occur: {q}")
+            if q.startswith("CREATE INDEX ") and "FOR (" in q:
+                import re as _re
+                match = _re.search(r"FOR\s+\(\w+:(\w+)\)\s+ON\s+\(([^)]+)\)", q)
+                if match:
+                    label = match.group(1)
+                    props = tuple(p.strip().split(".")[-1] for p in match.group(2).split(","))
+                    if (label, props) not in standalone_indexes:
+                        standalone_indexes.append((label, props))
+                return _SchemaResult()
             if q.startswith("CREATE CONSTRAINT rg_paper_owner_uuid_unique"):
+                if ("Paper", ("owner_id", "paper_uuid")) in standalone_indexes:
+                    raise RuntimeError("Neo.ClientError.Schema.IndexAlreadyExists")
                 # Simulate Neo4j failure if conflicting NODE_KEY already exists
                 if any(
                     c.get("labelsOrTypes") == ["Paper"]
@@ -259,6 +271,8 @@ def _make_schema_session(edition: str, initial_constraints: list[dict] | None = 
                     }
                 )
             elif q.startswith("CREATE CONSTRAINT rg_paper_owner_uuid_node_key"):
+                if ("Paper", ("owner_id", "paper_uuid")) in standalone_indexes:
+                    raise RuntimeError("Neo.ClientError.Schema.IndexAlreadyExists")
                 if any(
                     c.get("labelsOrTypes") == ["Paper"]
                     and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
@@ -326,6 +340,18 @@ def test_ensure_neo4j_schema_community_and_idempotency():
     assert executed[0].startswith("CALL dbms.components()")
     assert executed[1].startswith("SHOW CONSTRAINTS")
     assert any("rg_paper_owner_uuid_unique" in q and "IS UNIQUE" in q for q in executed)
+    assert not any("rg_paper_owner_uuid_idx" in q for q in executed)
+    for expected_ddl in (
+        "rg_paper_node_key_unique",
+        "rg_chunk_node_key_unique",
+        "rg_entity_key_unique",
+        "rg_evidence_id_unique",
+        "rg_chunk_owner_paper_gen_idx",
+        "rg_entity_owner_type_norm_idx",
+        "rg_evidence_owner_paper_gen_idx",
+        "rg_evidence_predicate_idx",
+    ):
+        assert any(expected_ddl in q for q in executed)
     assert not any("IS NODE KEY" in q for q in executed)
     assert not any("IS NOT NULL" in q for q in executed)
 
@@ -344,6 +370,14 @@ def test_ensure_neo4j_schema_enterprise_and_auradb_strategies_and_idempotency():
         assert executed[0].startswith("CALL dbms.components()")
         assert any("rg_paper_owner_uuid_node_key" in q and "IS NODE KEY" in q for q in executed)
         assert not any("rg_paper_owner_uuid_unique" in q for q in executed)
+        assert not any("rg_paper_owner_uuid_idx" in q for q in executed)
+        for expected_idx in (
+            "rg_chunk_owner_paper_gen_idx",
+            "rg_entity_owner_type_norm_idx",
+            "rg_evidence_owner_paper_gen_idx",
+            "rg_evidence_predicate_idx",
+        ):
+            assert any(expected_idx in q for q in executed)
         assert any("rg_chunk_generation_id_not_null" in q for q in executed)
         assert any("rg_evidence_generation_id_not_null" in q for q in executed)
 
@@ -436,6 +470,25 @@ def test_ensure_neo4j_schema_rejects_conflicting_or_incompatible_constraints():
     s3, _, _ = _make_schema_session("community", initial_constraints=bad_type)
     with pytest.raises(pipeline.PipelineError, match="Incompatible Neo4j constraint"):
         pipeline._ensure_neo4j_schema(s3)
+
+
+def test_common_graph_ddl_excludes_conflicting_paper_composite_index():
+    assert not any("rg_paper_owner_uuid_idx" in ddl for ddl in pipeline._COMMON_GRAPH_DDL)
+    assert not any(
+        "FOR (p:Paper)" in ddl and "owner_id" in ddl and "paper_uuid" in ddl and ddl.startswith("CREATE INDEX")
+        for ddl in pipeline._COMMON_GRAPH_DDL
+    )
+    for required in (
+        "rg_paper_node_key_unique",
+        "rg_chunk_node_key_unique",
+        "rg_entity_key_unique",
+        "rg_evidence_id_unique",
+        "rg_chunk_owner_paper_gen_idx",
+        "rg_entity_owner_type_norm_idx",
+        "rg_evidence_owner_paper_gen_idx",
+        "rg_evidence_predicate_idx",
+    ):
+        assert any(required in ddl for ddl in pipeline._COMMON_GRAPH_DDL)
 
 
 # ---------------------------------------------------------------------------

@@ -2706,6 +2706,7 @@ def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkey
     )
     assert any("rg_paper_owner_uuid_unique" in q and "IS UNIQUE" in q for q in sim_comm.ddl_executed)
     assert not any("IS NODE KEY" in q for q in sim_comm.ddl_executed)
+    assert not any("rg_paper_owner_uuid_idx" in q for q in sim_comm.ddl_executed)
     # 0-Evidence generation still created Chunk nodes; two-statement cleanup removes obsolete Chunks cleanly!
     assert len(sim_comm.chunks) == 1 and len(sim_comm.evidences) == 0
     pipeline._delete_graph_generation_in_neo4j(sim_comm, USER_A, paper_uuid, "ggen_000001_comm000000000001")
@@ -2719,6 +2720,7 @@ def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkey
     )
     assert not any("rg_paper_owner_uuid_unique" in q for q in sim_ent.ddl_executed)
     assert any("rg_paper_owner_uuid_node_key" in q and "IS NODE KEY" in q for q in sim_ent.ddl_executed)
+    assert not any("rg_paper_owner_uuid_idx" in q for q in sim_ent.ddl_executed)
 
     # 2. Graph pending ownership, pre-delete takeover & delayed Bolt write reconciliation
     sim = _InMemoryNeo4jGraphSimulator(edition="community")
