@@ -131,7 +131,7 @@ def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypa
         assert st is not None and st["vector_ready"] is True and st["graph_ready"] is False
 
         rag_a = pipeline.query_research(USER_A, "What F1 score did BERT achieve on PubMedQA?", [PAPER_A])
-        assert rag_a["answer_type"] in {"retrieval_only", "grounded"}
+        assert rag_a["answer_type"] in {"retrieval_only", "grounded_generation"}
         assert len(rag_a["citations"]) >= 1
         assert rag_a["citations"][0]["paper_id"] == PAPER_A
         assert rag_a["graph_evidence"] == []

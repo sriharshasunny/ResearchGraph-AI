@@ -991,6 +991,7 @@ def test_chroma_remote_native_http_timeout_and_local_filesystem_readiness(monkey
 
 def test_chroma_cloud_and_self_hosted_compatibility_and_auth(monkeypatch, tmp_path):
     _mock_production_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("CHROMA_COLLECTION", "researchgraph_public")
     monkeypatch.setenv("NEO4J_REQUIRED", "false")
     for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
         monkeypatch.delenv(k, raising=False)
