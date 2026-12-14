@@ -1906,7 +1906,32 @@ def compute_vector_fingerprints(
     }
 
 
-def _classify_ai_http_status(status_code: int, endpoint: str) -> tuple[str, str]:
+def _extract_allowlisted_ai_error_code(response: Any) -> str | None:
+    """Read only a known static provider error code without exposing raw response bodies."""
+    try:
+        json_fn = getattr(response, "json", None)
+        if not callable(json_fn):
+            return None
+        body = json_fn()
+        if not isinstance(body, dict):
+            return None
+        err = body.get("error")
+        if not isinstance(err, dict):
+            return None
+        code = str(err.get("code") or err.get("type") or "").strip().lower()
+        if code in {"insufficient_quota", "rate_limit_exceeded", "model_not_found", "invalid_api_key"}:
+            return code
+    except Exception:
+        return None
+    return None
+
+
+def _classify_ai_http_status(
+    status_code: int,
+    endpoint: str,
+    *,
+    allowlisted_code: str | None = None,
+) -> tuple[str, str]:
     clean_endpoint = str(endpoint or "request").strip() or "request"
     if status_code == 401:
         return (
@@ -1929,6 +1954,16 @@ def _classify_ai_http_status(status_code: int, endpoint: str) -> tuple[str, str]
             f"Configured AI provider rejected request configuration (HTTP {status_code}) for '{clean_endpoint}'.",
         )
     if status_code == 429:
+        if allowlisted_code == "insufficient_quota":
+            return (
+                "insufficient_quota",
+                "Configured AI provider billing quota exhausted (HTTP 429: insufficient_quota).",
+            )
+        if allowlisted_code == "rate_limit_exceeded":
+            return (
+                "rate_limit_exceeded",
+                "Configured AI provider rate limit exceeded (HTTP 429: rate_limit_exceeded).",
+            )
         return (
             "quota_or_rate_limit",
             "Configured AI provider quota or rate limit exceeded (HTTP 429).",
@@ -1991,7 +2026,12 @@ class EmbeddingProvider:
                     sleeper(delay)
                     continue
                 if status_code >= 400:
-                    category, message = _classify_ai_http_status(status_code, endpoint)
+                    allowlisted_code = _extract_allowlisted_ai_error_code(response)
+                    category, message = _classify_ai_http_status(
+                        status_code,
+                        endpoint,
+                        allowlisted_code=allowlisted_code,
+                    )
                     raise AIProviderRequestError(message, status_code=status_code, category=category)
                 response.raise_for_status()
                 body = response.json()
@@ -2891,6 +2931,10 @@ def _inspect_neo4j_constraints(session: Any) -> list[dict[str, Any]]:
         raise PipelineError(f"Failed to inspect Neo4j constraints ({exc.__class__.__name__}).") from exc
 
 
+_NEO4J_UNIQUENESS_CONSTRAINT_TYPES = frozenset({"UNIQUENESS", "NODE_UNIQUENESS", "NODE_PROPERTY_UNIQUENESS"})
+_NEO4J_EXISTENCE_CONSTRAINT_TYPES = frozenset({"NODE_PROPERTY_EXISTENCE", "EXISTENCE"})
+
+
 def _analyze_paper_owner_uuid_constraints(constraints: Sequence[dict[str, Any]]) -> dict[str, Any]:
     has_uniqueness = False
     has_node_key = False
@@ -2911,7 +2955,7 @@ def _analyze_paper_owner_uuid_constraints(constraints: Sequence[dict[str, Any]])
             entity_type == "NODE"
             and labels == ("Paper",)
             and prop_set == {"owner_id", "paper_uuid"}
-            and ctype in {"UNIQUENESS", "NODE_UNIQUENESS"}
+            and ctype in _NEO4J_UNIQUENESS_CONSTRAINT_TYPES
         ):
             raise PipelineError(
                 f"Existing Neo4j constraint '{name}' conflicts with expected Paper(owner_id, paper_uuid) UNIQUENESS schema."
@@ -2927,12 +2971,12 @@ def _analyze_paper_owner_uuid_constraints(constraints: Sequence[dict[str, Any]])
             )
 
         if entity_type == "NODE" and labels == ("Paper",):
-            if prop_set in ({"paper_uuid"}, {"owner_id"}) and ctype in {"UNIQUENESS", "NODE_UNIQUENESS", "NODE_KEY"}:
+            if prop_set in ({"paper_uuid"}, {"owner_id"}) and ctype in (_NEO4J_UNIQUENESS_CONSTRAINT_TYPES | {"NODE_KEY"}):
                 raise PipelineError(
                     f"Incompatible Neo4j constraint '{name}' ({ctype}) on Paper({', '.join(props)}) conflicts with (owner_id, paper_uuid) tenant isolation."
                 )
             if prop_set == {"owner_id", "paper_uuid"}:
-                if ctype in {"UNIQUENESS", "NODE_UNIQUENESS"}:
+                if ctype in _NEO4J_UNIQUENESS_CONSTRAINT_TYPES:
                     has_uniqueness = True
                 elif ctype == "NODE_KEY":
                     has_node_key = True
@@ -2940,15 +2984,15 @@ def _analyze_paper_owner_uuid_constraints(constraints: Sequence[dict[str, Any]])
                     raise PipelineError(
                         f"Incompatible Neo4j constraint '{name}' ({ctype}) on Paper(owner_id, paper_uuid)."
                     )
-            elif ctype in {"NODE_PROPERTY_EXISTENCE", "EXISTENCE"}:
+            elif ctype in _NEO4J_EXISTENCE_CONSTRAINT_TYPES:
                 if prop_set == {"owner_id"}:
                     has_owner_not_null = True
                 elif prop_set == {"paper_uuid"}:
                     has_paper_not_null = True
-        elif entity_type == "NODE" and labels == ("Chunk",) and ctype in {"NODE_PROPERTY_EXISTENCE", "EXISTENCE"}:
+        elif entity_type == "NODE" and labels == ("Chunk",) and ctype in _NEO4J_EXISTENCE_CONSTRAINT_TYPES:
             if prop_set == {"generation_id"}:
                 has_chunk_gen_not_null = True
-        elif entity_type == "NODE" and labels == ("Evidence",) and ctype in {"NODE_PROPERTY_EXISTENCE", "EXISTENCE"}:
+        elif entity_type == "NODE" and labels == ("Evidence",) and ctype in _NEO4J_EXISTENCE_CONSTRAINT_TYPES:
             if prop_set == {"generation_id"}:
                 has_evidence_gen_not_null = True
 

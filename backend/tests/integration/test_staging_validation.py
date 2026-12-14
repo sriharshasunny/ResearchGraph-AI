@@ -253,7 +253,7 @@ def test_live_staging_neo4j_connectivity_and_constraints(monkeypatch):
             assert any(
                 c.get("labelsOrTypes") == ["Paper"]
                 and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
-                and str(c.get("type") or "").upper() in {"UNIQUENESS", "NODE_UNIQUENESS", "NODE_KEY"}
+                and str(c.get("type") or "").upper() in (pipeline._NEO4J_UNIQUENESS_CONSTRAINT_TYPES | {"NODE_KEY"})
                 for c in constraints
             )
     finally:

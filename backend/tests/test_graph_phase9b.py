@@ -357,22 +357,27 @@ def test_ensure_neo4j_schema_enterprise_and_auradb_strategies_and_idempotency():
 
 
 def test_ensure_neo4j_schema_handles_existing_equivalent_uniqueness_and_node_key():
-    # Enterprise/AuraDB where an equivalent UNIQUENESS constraint already exists (e.g. legacy or Aura migration)
-    existing_unique = [
-        {
-            "name": "legacy_paper_owner_uuid_unique",
-            "type": "UNIQUENESS",
-            "entityType": "NODE",
-            "labelsOrTypes": ["Paper"],
-            "properties": ["paper_uuid", "owner_id"],
-        }
-    ]
-    ent_session, ent_exec, _ = _make_schema_session("enterprise", initial_constraints=existing_unique)
-    assert pipeline._ensure_neo4j_schema(ent_session) == "enterprise"
-    assert not any("IS NODE KEY" in q for q in ent_exec)
-    assert not any("rg_paper_owner_uuid_unique" in q for q in ent_exec)
-    assert any("rg_paper_owner_id_not_null" in q for q in ent_exec)
-    assert any("rg_paper_paper_uuid_not_null" in q for q in ent_exec)
+    # Enterprise/AuraDB where an equivalent Neo4j 5 NODE_PROPERTY_UNIQUENESS constraint
+    # already exists (including rg_paper_owner_uuid_unique from earlier setup)
+    for ctype_label, cname in (
+        ("UNIQUENESS", "legacy_paper_owner_uuid_unique"),
+        ("NODE_PROPERTY_UNIQUENESS", "rg_paper_owner_uuid_unique"),
+    ):
+        existing_unique = [
+            {
+                "name": cname,
+                "type": ctype_label,
+                "entityType": "NODE",
+                "labelsOrTypes": ["Paper"],
+                "properties": ["paper_uuid", "owner_id"],
+            }
+        ]
+        ent_session, ent_exec, _ = _make_schema_session("enterprise", initial_constraints=existing_unique)
+        assert pipeline._ensure_neo4j_schema(ent_session) == "enterprise"
+        assert not any("IS NODE KEY" in q for q in ent_exec)
+        assert not any("rg_paper_owner_uuid_unique" in q for q in ent_exec)
+        assert any("rg_paper_owner_id_not_null" in q for q in ent_exec)
+        assert any("rg_paper_paper_uuid_not_null" in q for q in ent_exec)
 
     # Enterprise/Community where an equivalent NODE_KEY already exists under custom name
     existing_nk = [
@@ -599,7 +604,7 @@ def test_local_neo4j_schema_and_roundtrip_isolation(monkeypatch, tmp_path):
             assert any(
                 c.get("labelsOrTypes") == ["Paper"]
                 and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
-                and str(c.get("type") or "").upper() in {"UNIQUENESS", "NODE_UNIQUENESS", "NODE_KEY"}
+                and str(c.get("type") or "").upper() in (pipeline._NEO4J_UNIQUENESS_CONSTRAINT_TYPES | {"NODE_KEY"})
                 for c in constraints
             )
     finally:

@@ -1454,3 +1454,42 @@ def test_ai_provider_http_diagnostics_report_status_without_leaking_secrets(
     assert llm_secret not in serialized
     assert "raw error echoing" not in serialized
     assert "Authorization" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("error_code", "expected_category"),
+    [
+        ("insufficient_quota", "insufficient_quota"),
+        ("rate_limit_exceeded", "rate_limit_exceeded"),
+    ],
+)
+def test_ai_provider_429_distinguishes_allowlisted_quota_codes_safely(
+    monkeypatch, error_code: str, expected_category: str
+):
+    secret = "sk-quota-secret-canary-777"
+    monkeypatch.setenv("EMBEDDING_API_KEY", secret)
+    monkeypatch.setenv("LLM_API_KEY", secret)
+
+    def _fake_post(url: str, json=None, headers=None, timeout=None):
+        return SimpleNamespace(
+            status_code=429,
+            headers={},
+            json=lambda: {
+                "error": {
+                    "code": error_code,
+                    "message": f"You exceeded quota for {secret}",
+                }
+            },
+            raise_for_status=lambda: None,
+        )
+
+    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
+        smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=False)
+
+    emb = smoke["embeddings"]
+    assert emb["available"] is False
+    assert emb["status_code"] == 429
+    assert emb["category"] == expected_category
+    assert error_code in str(emb["reason"])
+    assert secret not in str(emb["reason"])
+    assert "You exceeded quota" not in str(emb["reason"])
