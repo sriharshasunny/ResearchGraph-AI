@@ -61,9 +61,9 @@ Or via operator-authorized API when `RG_DIAGNOSTICS_ENABLED=true` and operator U
 curl -X POST https://<staging-api-host>/api/diagnostics/smoke-ai \
   -H "Authorization: Bearer $TEST_SUPABASE_USER_A_JWT"
 ```
-Confirm (`GEMINI_LLM_MODEL=gemini-4-hydrogen`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`, `GEMINI_EMBEDDING_DIMENSION=768`, `max_retries=0`; never send confidential private PDFs through an unpaid Gemini API tier):
+Confirm (`GEMINI_LLM_MODEL=gemini-3.1-flash-lite`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`, `GEMINI_EMBEDDING_DIMENSION=768`, `max_retries=0`; never send confidential private PDFs through an unpaid Gemini API tier):
 - `embeddings.available == true` with valid `document_dimension == 768` and `query_dimension == 768` and bounded latency.
-- `llm.available == true` (`model == "gemini-4-hydrogen"`) with non-empty completion.
+- `llm.available == true` (`model == "gemini-3.1-flash-lite"`) with non-empty completion.
 - `/api/health/ready` reports `services.chromadb.available == true` (in `cloud` or `http` mode, not ephemeral local storage) and `services.neo4j.available == true`.
 
 ## 5. Private PDF Upload, Ingestion, RAG & Graph Smoke Test

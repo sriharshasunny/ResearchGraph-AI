@@ -1518,7 +1518,7 @@ def test_gemini_provider_embed_and_complete_contract(monkeypatch):
             max_tokens=128,
         )
         assert reply == '{"status": "grounded"}'
-        assert captured_gen[0]["model"] == "gemini-4-hydrogen"
+        assert captured_gen[0]["model"] == "gemini-3.1-flash-lite"
         assert captured_gen[0]["config"].system_instruction == "Cite only [S1]."
         assert captured_gen[0]["config"].max_output_tokens == 128
         assert captured_gen[0]["config"].response_mime_type == "application/json"
@@ -1588,7 +1588,7 @@ def test_ai_provider_defaults_and_independent_smoke_reporting(monkeypatch):
 
     provider = pipeline.GeminiProvider()
     assert provider.model == "gemini-embedding-001"
-    assert provider.chat_model == "gemini-4-hydrogen"
+    assert provider.chat_model == "gemini-3.1-flash-lite"
     assert provider.dimension == 768
     assert provider.api_key == gemini_key
     assert provider.key_source == "GEMINI_API_KEY"
@@ -1662,7 +1662,7 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
     monkeypatch.delenv("GEMINI_EMBEDDING_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION", raising=False)
 
-    expected_llm = "gemini-4-hydrogen"
+    expected_llm = "gemini-3.1-flash-lite"
     expected_emb = "gemini-embedding-001"
     expected_dim = 768
 
@@ -1680,6 +1680,12 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
     assert provider.model == expected_emb
     assert provider.dimension == expected_dim
 
+    # Environment variables must still override defaults cleanly
+    monkeypatch.setenv("GEMINI_LLM_MODEL", "gemini-custom-override")
+    assert config.load_settings().gemini_llm_model == "gemini-custom-override"
+    assert pipeline.GeminiProvider().chat_model == "gemini-custom-override"
+    monkeypatch.delenv("GEMINI_LLM_MODEL", raising=False)
+
     root = Path(__file__).resolve().parents[2]
     target_files = [
         root / "backend" / "config.py",
@@ -1695,6 +1701,7 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
     for path in target_files:
         text = path.read_text(encoding="utf-8")
         assert "gemini-3.8-flash" not in text, f"Stale gemini-3.8-flash reference in {path}"
+        assert "gemini-4-hydrogen" not in text, f"Stale gemini-4-hydrogen reference in {path}"
         assert expected_llm in text, f"Expected {expected_llm} in {path}"
 
     ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -1703,9 +1710,9 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
     assert all(m == expected_llm for m in workflow_models), f"Unexpected CI workflow models: {workflow_models}"
 
     render_text = (root / "render.yaml").read_text(encoding="utf-8")
-    assert re.search(r"key:\s*GEMINI_LLM_MODEL\s+value:\s*gemini-4-hydrogen\b", render_text)
+    assert re.search(r"key:\s*GEMINI_LLM_MODEL\s+value:\s*gemini-3\.1-flash-lite\b", render_text)
 
     env_example = (root / ".env.example").read_text(encoding="utf-8")
-    assert "GEMINI_LLM_MODEL=gemini-4-hydrogen" in env_example
+    assert "GEMINI_LLM_MODEL=gemini-3.1-flash-lite" in env_example
     assert "GEMINI_EMBEDDING_MODEL=gemini-embedding-001" in env_example
     assert "GEMINI_EMBEDDING_DIMENSION=768" in env_example
