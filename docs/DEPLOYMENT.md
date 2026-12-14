@@ -25,7 +25,7 @@ See [`.env.example`](../.env.example) for the complete placeholder template. **N
   - `SUPABASE_URL` *(required HTTPS)*, `SUPABASE_PUBLISHABLE_KEY` *(required)*, `SUPABASE_PRIVATE_BUCKET` *(default `research-papers`)*
   - `CORS_ORIGINS` *(required exact comma-separated HTTPS origins, e.g. `https://your-app.vercel.app`; wildcard `*` fails startup)*
 - **AI Provider (Google Gemini via `google-genai`):**
-  - `GEMINI_API_KEY` *(required for Gemini LLM & embeddings)*, `GEMINI_LLM_MODEL` *(default `gemini-3.8-flash`)*, `GEMINI_EMBEDDING_MODEL` *(default `gemini-embedding-001`)*, `GEMINI_EMBEDDING_DIMENSION` *(default `768`)*
+  - `GEMINI_API_KEY` *(required for Gemini LLM & embeddings)*, `GEMINI_LLM_MODEL` *(default `gemini-4-hydrogen`)*, `GEMINI_EMBEDDING_MODEL` *(default `gemini-embedding-001`)*, `GEMINI_EMBEDDING_DIMENSION` *(default `768`)*
   - **Privacy & Tier Restriction (Important):** Under Google's Gemini API free-tier terms, prompts and uploaded text submitted on an unpaid tier may be reviewed/used for product improvement by Google. Note that a consumer Google AI Pro subscription does not grant free unlimited API quota or paid API data-privacy protections. Enable billing (paid Gemini API tier) or use local inference before indexing confidential private user-uploaded PDFs.
 - **Vector & Graph Stores:**
   - ChromaDB: `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE` (Chroma Cloud) or `CHROMA_HOST`/`CHROMA_PORT`/`CHROMA_SSL`, plus `CHROMA_COLLECTION`

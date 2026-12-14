@@ -13,7 +13,7 @@ This directory is the FastAPI backend. Render runs it as a separate web service 
 
 1. Push this repository to GitHub.
 2. In Render, choose **New + → Blueprint** and connect this repository. Render reads `render.yaml` (`rootDir: backend`, `buildCommand: pip install -r requirements.txt`, `startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT`, `healthCheckPath: /api/health`).
-3. Populate the prompted `sync: false` secrets in Render: `SUPABASE_PUBLISHABLE_KEY`, `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`, `GEMINI_API_KEY`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`.
+3. Populate the prompted `sync: false` secrets in Render: `SUPABASE_PUBLISHABLE_KEY`, `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE`, `GEMINI_API_KEY`, `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` (default Gemini configuration: `GEMINI_LLM_MODEL=gemini-4-hydrogen`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`, `GEMINI_EMBEDDING_DIMENSION=768`; do not send confidential user-uploaded PDFs through the unpaid Gemini API free tier).
 4. Confirm `CORS_ORIGINS` matches your exact deployed Vercel frontend origin(s) (never `*`).
 5. After deploy, check `https://<your-render-service>.onrender.com/api/health`.
 6. In the Vercel frontend project settings, configure:

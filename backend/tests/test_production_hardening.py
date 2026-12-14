@@ -1518,7 +1518,7 @@ def test_gemini_provider_embed_and_complete_contract(monkeypatch):
             max_tokens=128,
         )
         assert reply == '{"status": "grounded"}'
-        assert captured_gen[0]["model"] == "gemini-3.8-flash"
+        assert captured_gen[0]["model"] == "gemini-4-hydrogen"
         assert captured_gen[0]["config"].system_instruction == "Cite only [S1]."
         assert captured_gen[0]["config"].max_output_tokens == 128
         assert captured_gen[0]["config"].response_mime_type == "application/json"
@@ -1588,7 +1588,7 @@ def test_ai_provider_defaults_and_independent_smoke_reporting(monkeypatch):
 
     provider = pipeline.GeminiProvider()
     assert provider.model == "gemini-embedding-001"
-    assert provider.chat_model == "gemini-3.8-flash"
+    assert provider.chat_model == "gemini-4-hydrogen"
     assert provider.dimension == 768
     assert provider.api_key == gemini_key
     assert provider.key_source == "GEMINI_API_KEY"
@@ -1653,3 +1653,59 @@ def test_zero_active_openai_references_remain_in_runtime_and_config():
         text = path.read_text(encoding="utf-8")
         for token in forbidden_tokens:
             assert token not in text, f"Unexpected leftover OpenAI token '{token}' in {path}"
+
+
+def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monkeypatch):
+    import re
+
+    monkeypatch.delenv("GEMINI_LLM_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION", raising=False)
+
+    expected_llm = "gemini-4-hydrogen"
+    expected_emb = "gemini-embedding-001"
+    expected_dim = 768
+
+    assert pipeline.DEFAULT_GEMINI_LLM_MODEL == expected_llm
+    assert pipeline.DEFAULT_GEMINI_EMBEDDING_MODEL == expected_emb
+    assert pipeline.DEFAULT_GEMINI_EMBEDDING_DIMENSION == expected_dim
+
+    settings = config.load_settings()
+    assert settings.gemini_llm_model == expected_llm
+    assert settings.gemini_embedding_model == expected_emb
+    assert settings.gemini_embedding_dimension == expected_dim
+
+    provider = pipeline.GeminiProvider()
+    assert provider.chat_model == expected_llm
+    assert provider.model == expected_emb
+    assert provider.dimension == expected_dim
+
+    root = Path(__file__).resolve().parents[2]
+    target_files = [
+        root / "backend" / "config.py",
+        root / "backend" / "pipeline.py",
+        root / ".env.example",
+        root / "render.yaml",
+        root / ".github" / "workflows" / "ci.yml",
+        root / "README.md",
+        root / "backend" / "README.md",
+        root / "docs" / "DEPLOYMENT.md",
+        root / "docs" / "STAGING_OPERATIONS_RUNBOOK.md",
+    ]
+    for path in target_files:
+        text = path.read_text(encoding="utf-8")
+        assert "gemini-3.8-flash" not in text, f"Stale gemini-3.8-flash reference in {path}"
+        assert expected_llm in text, f"Expected {expected_llm} in {path}"
+
+    ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    workflow_models = re.findall(r"GEMINI_LLM_MODEL:\s*([^\s#]+)", ci_text)
+    assert len(workflow_models) == 3
+    assert all(m == expected_llm for m in workflow_models), f"Unexpected CI workflow models: {workflow_models}"
+
+    render_text = (root / "render.yaml").read_text(encoding="utf-8")
+    assert re.search(r"key:\s*GEMINI_LLM_MODEL\s+value:\s*gemini-4-hydrogen\b", render_text)
+
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "GEMINI_LLM_MODEL=gemini-4-hydrogen" in env_example
+    assert "GEMINI_EMBEDDING_MODEL=gemini-embedding-001" in env_example
+    assert "GEMINI_EMBEDDING_DIMENSION=768" in env_example

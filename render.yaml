@@ -29,7 +29,7 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_LLM_MODEL
-        value: gemini-3.8-flash
+        value: gemini-4-hydrogen
       - key: GEMINI_EMBEDDING_MODEL
         value: gemini-embedding-001
       - key: GEMINI_EMBEDDING_DIMENSION

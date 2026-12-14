@@ -316,3 +316,7 @@ def test_live_staging_external_ai_provider_smoke():
         f"key_source={llm.get('key_source')}, "
         f"rate_limit_metadata={llm.get('rate_limit_metadata')}, reason={llm.get('reason')})."
     )
+    expected_llm_model = os.getenv("GEMINI_LLM_MODEL", "").strip() or pipeline.DEFAULT_GEMINI_LLM_MODEL
+    assert emb.get("document_dimension") == 768
+    assert emb.get("query_dimension") == 768
+    assert llm.get("model") == expected_llm_model

@@ -149,7 +149,7 @@ def load_settings() -> AppSettings:
         supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
         supabase_private_bucket=os.getenv("SUPABASE_PRIVATE_BUCKET", "research-papers").strip() or "research-papers",
         cors_origins=cors_origins,
-        gemini_llm_model=os.getenv("GEMINI_LLM_MODEL", "").strip() or "gemini-3.8-flash",
+        gemini_llm_model=os.getenv("GEMINI_LLM_MODEL", "").strip() or "gemini-4-hydrogen",
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or "gemini-embedding-001",
         gemini_embedding_dimension=emb_dim,
         has_gemini_key=bool(os.getenv("GEMINI_API_KEY", "").strip()),
