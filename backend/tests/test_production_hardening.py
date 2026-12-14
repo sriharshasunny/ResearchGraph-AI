@@ -745,6 +745,10 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     ):
         assert secret_name in ci_yml
     assert "python -m backend.staging_auth" in ci_yml
+    assert "run_ai_provider_diagnostics" in ci_yml
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.run_ai_provider_diagnostics == true" in ci_yml
+    assert '          OPENAI_API_KEY: ""' in ci_yml
+    assert 'backend/tests/integration/test_staging_validation.py -k "test_live_staging_external_ai_provider_smoke"' in ci_yml
 
     env_example = (root / ".env.example").read_text(encoding="utf-8")
     assert "uhwsbovuzmwvbgrynfiy" not in env_example

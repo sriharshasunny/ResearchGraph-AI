@@ -302,12 +302,14 @@ def test_live_staging_external_ai_provider_smoke():
     llm = smoke["llm"]
     assert emb["available"] and llm["available"], (
         f"AI smoke check failed: embeddings(status={emb.get('status_code')}, "
-        f"category={emb.get('category')}, error_code={emb.get('error_code')}, "
-        f"error_type={emb.get('error_type')}, retryable={emb.get('retryable')}, "
-        f"key_source={emb.get('key_source')}, rate_limit_metadata={emb.get('rate_limit_metadata')}, "
+        f"model={emb.get('model')}, category={emb.get('category')}, "
+        f"error_code={emb.get('error_code')}, error_type={emb.get('error_type')}, "
+        f"retryable={emb.get('retryable')}, key_source={emb.get('key_source')}, "
+        f"base_url={emb.get('base_url')}, rate_limit_metadata={emb.get('rate_limit_metadata')}, "
         f"reason={emb.get('reason')}); "
-        f"llm(status={llm.get('status_code')}, category={llm.get('category')}, "
-        f"error_code={llm.get('error_code')}, error_type={llm.get('error_type')}, "
-        f"retryable={llm.get('retryable')}, key_source={llm.get('key_source')}, "
+        f"llm(status={llm.get('status_code')}, model={llm.get('model')}, "
+        f"category={llm.get('category')}, error_code={llm.get('error_code')}, "
+        f"error_type={llm.get('error_type')}, retryable={llm.get('retryable')}, "
+        f"key_source={llm.get('key_source')}, base_url={llm.get('base_url')}, "
         f"rate_limit_metadata={llm.get('rate_limit_metadata')}, reason={llm.get('reason')})."
     )
