@@ -1395,3 +1395,62 @@ def test_supabase_postgrest_readiness_recognizes_42p01_undefined_table(monkeypat
     assert pg["network_failure"] is False
     assert pg["available"] is False
     assert pg["state"] == "postgrest_error"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_category"),
+    [
+        (401, "auth_error"),
+        (403, "permission_error"),
+        (404, "endpoint_or_model_not_found"),
+        (422, "invalid_config_or_request"),
+        (429, "quota_or_rate_limit"),
+        (503, "provider_unavailable"),
+    ],
+)
+def test_ai_provider_http_diagnostics_report_status_without_leaking_secrets(
+    monkeypatch, status_code: int, expected_category: str
+):
+    import json
+    emb_secret = "sk-embed-supersecret-canary-999"
+    llm_secret = "sk-llm-supersecret-canary-888"
+    raw_body_canary = f"upstream raw error echoing {emb_secret} and internal trace"
+    monkeypatch.setenv("EMBEDDING_API_KEY", emb_secret)
+    monkeypatch.setenv("LLM_API_KEY", llm_secret)
+
+    def _fake_post(url: str, json=None, headers=None, timeout=None):
+        if url.endswith("/embeddings"):
+            return SimpleNamespace(
+                status_code=status_code,
+                headers={"Authorization": f"Bearer {emb_secret}"},
+                text=raw_body_canary,
+                json=lambda: {"error": {"message": raw_body_canary}},
+                raise_for_status=lambda: None,
+            )
+        return SimpleNamespace(
+            status_code=200,
+            headers={},
+            json=lambda: {"choices": [{"message": {"content": "ok"}}]},
+            raise_for_status=lambda: None,
+        )
+
+    with patch("backend.pipeline.requests.post", side_effect=_fake_post):
+        smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
+
+    assert smoke["ok"] is False
+    emb = smoke["embeddings"]
+    llm = smoke["llm"]
+    # Both embeddings and LLM run and report independently
+    assert emb["available"] is False
+    assert emb["status_code"] == status_code
+    assert emb["category"] == expected_category
+    assert str(status_code) in str(emb["reason"])
+    assert llm["available"] is True
+    assert llm["status_code"] == 200
+    assert llm["category"] == "ok"
+
+    serialized = json.dumps(smoke)
+    assert emb_secret not in serialized
+    assert llm_secret not in serialized
+    assert "raw error echoing" not in serialized
+    assert "Authorization" not in serialized

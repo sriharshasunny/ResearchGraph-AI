@@ -109,6 +109,21 @@ class LeaseLostError(PipelineError):
     pass
 
 
+class AIProviderRequestError(PipelineError):
+    """Structured non-secret AI provider failure preserving HTTP status and category."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        category: str = "request_failed",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.category = category
+
+
 INGESTION_LEASE_SECONDS = 180.0
 INGESTION_HEARTBEAT_SECONDS = 30.0
 LEGACY_ACTIVE_GRACE_SECONDS = 300.0
@@ -1891,16 +1906,54 @@ def compute_vector_fingerprints(
     }
 
 
+def _classify_ai_http_status(status_code: int, endpoint: str) -> tuple[str, str]:
+    clean_endpoint = str(endpoint or "request").strip() or "request"
+    if status_code == 401:
+        return (
+            "auth_error",
+            "Configured AI provider authentication failed (HTTP 401): verify API key configuration.",
+        )
+    if status_code == 403:
+        return (
+            "permission_error",
+            "Configured AI provider permission denied (HTTP 403): verify account and model permissions.",
+        )
+    if status_code == 404:
+        return (
+            "endpoint_or_model_not_found",
+            f"Configured AI provider endpoint or model not found (HTTP 404) for '{clean_endpoint}'.",
+        )
+    if status_code in (400, 422):
+        return (
+            "invalid_config_or_request",
+            f"Configured AI provider rejected request configuration (HTTP {status_code}) for '{clean_endpoint}'.",
+        )
+    if status_code == 429:
+        return (
+            "quota_or_rate_limit",
+            "Configured AI provider quota or rate limit exceeded (HTTP 429).",
+        )
+    if 500 <= status_code < 600:
+        return (
+            "provider_unavailable",
+            f"Configured AI provider service unavailable (HTTP {status_code}).",
+        )
+    return (
+        f"http_{status_code}",
+        f"Configured AI provider request failed (HTTP {status_code}).",
+    )
+
+
 class EmbeddingProvider:
     _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
     def __init__(self):
         self.embedding_api_key = os.getenv("EMBEDDING_API_KEY", "") or os.getenv("LLM_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
         self.llm_api_key = os.getenv("LLM_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
-        self.base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        self.model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+        self.base_url = (os.getenv("LLM_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
+        self.model = os.getenv("EMBEDDING_MODEL", "").strip() or "text-embedding-3-small"
         self.dimension = _configured_embedding_dimension(self.model)
-        self.chat_model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        self.chat_model = os.getenv("LLM_MODEL", "").strip() or "gpt-4o-mini"
 
     def _post(
         self,
@@ -1914,7 +1967,7 @@ class EmbeddingProvider:
         sleep_fn: Callable[[float], Any] | None = None,
     ) -> dict[str, Any]:
         if not api_key:
-            raise PipelineError(configuration_error)
+            raise AIProviderRequestError(configuration_error, status_code=None, category="not_configured")
         retries = max(0, int(os.getenv("RAG_AI_MAX_RETRIES", "2") if max_retries is None else max_retries))
         req_timeout = (8, 90) if timeout is None else timeout
         sleeper = sleep_fn or time.sleep
@@ -1927,7 +1980,8 @@ class EmbeddingProvider:
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                     timeout=req_timeout,
                 )
-                if response.status_code in self._RETRYABLE_STATUS_CODES and attempt < retries:
+                status_code = int(getattr(response, "status_code", 200) or 200)
+                if status_code in self._RETRYABLE_STATUS_CODES and attempt < retries:
                     retry_after_raw = response.headers.get("Retry-After") if hasattr(response, "headers") else None
                     try:
                         retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
@@ -1936,22 +1990,57 @@ class EmbeddingProvider:
                     delay = retry_after if retry_after is not None else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
                     sleeper(delay)
                     continue
+                if status_code >= 400:
+                    category, message = _classify_ai_http_status(status_code, endpoint)
+                    raise AIProviderRequestError(message, status_code=status_code, category=category)
                 response.raise_for_status()
                 body = response.json()
                 if not isinstance(body, dict):
-                    raise PipelineError("Configured AI provider returned a non-object JSON response.")
+                    raise AIProviderRequestError(
+                        "Configured AI provider returned a non-object JSON response.",
+                        status_code=status_code,
+                        category="invalid_response",
+                    )
                 return body
+            except AIProviderRequestError:
+                raise
+            except requests.HTTPError as exc:
+                err_status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(err_status, int) and not isinstance(err_status, bool):
+                    category, message = _classify_ai_http_status(err_status, endpoint)
+                    raise AIProviderRequestError(message, status_code=err_status, category=category) from exc
+                raise AIProviderRequestError(
+                    "Configured AI provider request failed (HTTPError).",
+                    status_code=None,
+                    category="http_error",
+                ) from exc
             except (requests.Timeout, requests.ConnectionError) as exc:
                 last_exc = exc
                 if attempt < retries:
                     sleeper(min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15)))
                     continue
-                raise PipelineError(f"Configured AI provider request failed ({exc.__class__.__name__}).") from exc
+                raise AIProviderRequestError(
+                    f"Configured AI provider connection/timeout error ({exc.__class__.__name__}).",
+                    status_code=None,
+                    category="connection_or_timeout",
+                ) from exc
             except requests.RequestException as exc:
-                raise PipelineError(f"Configured AI provider request failed ({exc.__class__.__name__}).") from exc
+                raise AIProviderRequestError(
+                    f"Configured AI provider request failed ({exc.__class__.__name__}).",
+                    status_code=None,
+                    category="request_failed",
+                ) from exc
             except ValueError as exc:
-                raise PipelineError("Configured AI provider returned malformed JSON.") from exc
-        raise PipelineError(f"Configured AI provider request failed ({last_exc.__class__.__name__ if last_exc else 'RetryExhausted'}).")
+                raise AIProviderRequestError(
+                    "Configured AI provider returned malformed JSON.",
+                    status_code=None,
+                    category="malformed_json",
+                ) from exc
+        raise AIProviderRequestError(
+            f"Configured AI provider request failed ({last_exc.__class__.__name__ if last_exc else 'RetryExhausted'}).",
+            status_code=None,
+            category="retry_exhausted",
+        )
 
     def embed(
         self,
@@ -2729,8 +2818,7 @@ def compute_graph_content_fingerprint(
     ).hexdigest()
 
 
-_COMMUNITY_COMPATIBLE_GRAPH_DDL: tuple[str, ...] = (
-    "CREATE CONSTRAINT rg_paper_owner_uuid_unique IF NOT EXISTS FOR (p:Paper) REQUIRE (p.owner_id, p.paper_uuid) IS UNIQUE",
+_COMMON_GRAPH_DDL: tuple[str, ...] = (
     "CREATE CONSTRAINT rg_paper_node_key_unique IF NOT EXISTS FOR (p:Paper) REQUIRE p.paper_node_key IS UNIQUE",
     "CREATE CONSTRAINT rg_chunk_node_key_unique IF NOT EXISTS FOR (c:Chunk) REQUIRE c.chunk_node_key IS UNIQUE",
     "CREATE CONSTRAINT rg_entity_key_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.entity_key IS UNIQUE",
@@ -2742,18 +2830,49 @@ _COMMUNITY_COMPATIBLE_GRAPH_DDL: tuple[str, ...] = (
     "CREATE INDEX rg_evidence_predicate_idx IF NOT EXISTS FOR (ev:Evidence) ON (ev.owner_id, ev.predicate)",
 )
 
+_COMMUNITY_PAPER_CONSTRAINT_DDL = (
+    "CREATE CONSTRAINT rg_paper_owner_uuid_unique IF NOT EXISTS FOR (p:Paper) REQUIRE (p.owner_id, p.paper_uuid) IS UNIQUE"
+)
+_ENTERPRISE_PAPER_CONSTRAINT_DDL = (
+    "CREATE CONSTRAINT rg_paper_owner_uuid_node_key IF NOT EXISTS FOR (p:Paper) REQUIRE (p.owner_id, p.paper_uuid) IS NODE KEY"
+)
+_PAPER_NOT_NULL_DDL: tuple[str, ...] = (
+    "CREATE CONSTRAINT rg_paper_owner_id_not_null IF NOT EXISTS FOR (p:Paper) REQUIRE p.owner_id IS NOT NULL",
+    "CREATE CONSTRAINT rg_paper_paper_uuid_not_null IF NOT EXISTS FOR (p:Paper) REQUIRE p.paper_uuid IS NOT NULL",
+)
+
+_COMMUNITY_COMPATIBLE_GRAPH_DDL: tuple[str, ...] = _COMMON_GRAPH_DDL + (_COMMUNITY_PAPER_CONSTRAINT_DDL,)
+
 _ENTERPRISE_ONLY_GRAPH_DDL: tuple[str, ...] = (
-    "CREATE CONSTRAINT rg_paper_owner_uuid_node_key IF NOT EXISTS FOR (p:Paper) REQUIRE (p.owner_id, p.paper_uuid) IS NODE KEY",
     "CREATE CONSTRAINT rg_chunk_generation_id_not_null IF NOT EXISTS FOR (c:Chunk) REQUIRE c.generation_id IS NOT NULL",
     "CREATE CONSTRAINT rg_evidence_generation_id_not_null IF NOT EXISTS FOR (ev:Evidence) REQUIRE ev.generation_id IS NOT NULL",
 )
 
 
+def _extract_neo4j_rows(res: Any) -> list[dict[str, Any]]:
+    if hasattr(res, "data") and callable(res.data):
+        raw_rows = res.data()
+    elif hasattr(res, "__iter__"):
+        raw_rows = list(res)
+    else:
+        if hasattr(res, "consume"):
+            res.consume()
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if isinstance(row, dict):
+            out.append(dict(row))
+        elif hasattr(row, "data") and callable(row.data):
+            data = row.data()
+            if isinstance(data, dict):
+                out.append(data)
+    return out
+
+
 def _detect_neo4j_edition(session: Any) -> str:
     try:
-        rows = list(session.run("CALL dbms.components() YIELD edition RETURN edition"))
-        for row in rows:
-            data = row.data() if hasattr(row, "data") else (dict(row) if isinstance(row, dict) else {})
+        rows = _extract_neo4j_rows(session.run("CALL dbms.components() YIELD edition RETURN edition"))
+        for data in rows:
             edition = str(data.get("edition") or "").strip().lower()
             if edition:
                 return edition
@@ -2762,17 +2881,120 @@ def _detect_neo4j_edition(session: Any) -> str:
     return "community"
 
 
-def _ensure_neo4j_schema(session: Any) -> str:
-    for ddl in _COMMUNITY_COMPATIBLE_GRAPH_DDL:
+def _inspect_neo4j_constraints(session: Any) -> list[dict[str, Any]]:
+    try:
+        res = session.run(
+            "SHOW CONSTRAINTS YIELD name, type, entityType, labelsOrTypes, properties"
+        )
+        return _extract_neo4j_rows(res)
+    except Exception as exc:
+        raise PipelineError(f"Failed to inspect Neo4j constraints ({exc.__class__.__name__}).") from exc
+
+
+def _analyze_paper_owner_uuid_constraints(constraints: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    has_uniqueness = False
+    has_node_key = False
+    has_owner_not_null = False
+    has_paper_not_null = False
+    has_chunk_gen_not_null = False
+    has_evidence_gen_not_null = False
+
+    for row in constraints:
+        name = str(row.get("name") or "").strip()
+        ctype = str(row.get("type") or "").strip().upper()
+        entity_type = str(row.get("entityType") or "NODE").strip().upper()
+        labels = tuple(str(x) for x in (row.get("labelsOrTypes") or ()) if x)
+        props = tuple(str(x) for x in (row.get("properties") or ()) if x)
+        prop_set = set(props)
+
+        if name == "rg_paper_owner_uuid_unique" and not (
+            entity_type == "NODE"
+            and labels == ("Paper",)
+            and prop_set == {"owner_id", "paper_uuid"}
+            and ctype in {"UNIQUENESS", "NODE_UNIQUENESS"}
+        ):
+            raise PipelineError(
+                f"Existing Neo4j constraint '{name}' conflicts with expected Paper(owner_id, paper_uuid) UNIQUENESS schema."
+            )
+        if name == "rg_paper_owner_uuid_node_key" and not (
+            entity_type == "NODE"
+            and labels == ("Paper",)
+            and prop_set == {"owner_id", "paper_uuid"}
+            and ctype == "NODE_KEY"
+        ):
+            raise PipelineError(
+                f"Existing Neo4j constraint '{name}' conflicts with expected Paper(owner_id, paper_uuid) NODE_KEY schema."
+            )
+
+        if entity_type == "NODE" and labels == ("Paper",):
+            if prop_set in ({"paper_uuid"}, {"owner_id"}) and ctype in {"UNIQUENESS", "NODE_UNIQUENESS", "NODE_KEY"}:
+                raise PipelineError(
+                    f"Incompatible Neo4j constraint '{name}' ({ctype}) on Paper({', '.join(props)}) conflicts with (owner_id, paper_uuid) tenant isolation."
+                )
+            if prop_set == {"owner_id", "paper_uuid"}:
+                if ctype in {"UNIQUENESS", "NODE_UNIQUENESS"}:
+                    has_uniqueness = True
+                elif ctype == "NODE_KEY":
+                    has_node_key = True
+                else:
+                    raise PipelineError(
+                        f"Incompatible Neo4j constraint '{name}' ({ctype}) on Paper(owner_id, paper_uuid)."
+                    )
+            elif ctype in {"NODE_PROPERTY_EXISTENCE", "EXISTENCE"}:
+                if prop_set == {"owner_id"}:
+                    has_owner_not_null = True
+                elif prop_set == {"paper_uuid"}:
+                    has_paper_not_null = True
+        elif entity_type == "NODE" and labels == ("Chunk",) and ctype in {"NODE_PROPERTY_EXISTENCE", "EXISTENCE"}:
+            if prop_set == {"generation_id"}:
+                has_chunk_gen_not_null = True
+        elif entity_type == "NODE" and labels == ("Evidence",) and ctype in {"NODE_PROPERTY_EXISTENCE", "EXISTENCE"}:
+            if prop_set == {"generation_id"}:
+                has_evidence_gen_not_null = True
+
+    return {
+        "has_uniqueness": has_uniqueness,
+        "has_node_key": has_node_key,
+        "has_owner_not_null": has_owner_not_null,
+        "has_paper_not_null": has_paper_not_null,
+        "has_chunk_gen_not_null": has_chunk_gen_not_null,
+        "has_evidence_gen_not_null": has_evidence_gen_not_null,
+    }
+
+
+def _run_neo4j_ddl(session: Any, ddl: str) -> None:
+    try:
         res = session.run(ddl)
         if hasattr(res, "consume"):
             res.consume()
+    except Exception as exc:
+        raise PipelineError(f"Neo4j schema initialization failed ({exc.__class__.__name__}): {exc}") from exc
+
+
+def _ensure_neo4j_schema(session: Any) -> str:
     edition = _detect_neo4j_edition(session)
+    constraints = _inspect_neo4j_constraints(session)
+    state = _analyze_paper_owner_uuid_constraints(constraints)
+
+    for ddl in _COMMON_GRAPH_DDL:
+        _run_neo4j_ddl(session, ddl)
+
     if edition in {"enterprise", "auradb"}:
-        for ddl in _ENTERPRISE_ONLY_GRAPH_DDL:
-            res = session.run(ddl)
-            if hasattr(res, "consume"):
-                res.consume()
+        if not (state["has_node_key"] or state["has_uniqueness"]):
+            _run_neo4j_ddl(session, _ENTERPRISE_PAPER_CONSTRAINT_DDL)
+        elif state["has_uniqueness"] and not state["has_node_key"]:
+            if not state["has_owner_not_null"]:
+                _run_neo4j_ddl(session, _PAPER_NOT_NULL_DDL[0])
+            if not state["has_paper_not_null"]:
+                _run_neo4j_ddl(session, _PAPER_NOT_NULL_DDL[1])
+        if not state["has_chunk_gen_not_null"]:
+            _run_neo4j_ddl(session, _ENTERPRISE_ONLY_GRAPH_DDL[0])
+        if not state["has_evidence_gen_not_null"]:
+            _run_neo4j_ddl(session, _ENTERPRISE_ONLY_GRAPH_DDL[1])
+    else:
+        if not (state["has_uniqueness"] or state["has_node_key"]):
+            _run_neo4j_ddl(session, _COMMUNITY_PAPER_CONSTRAINT_DDL)
+
     return edition
 
 
@@ -8211,10 +8433,13 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
         "model": provider.model,
         "dimension": provider.dimension,
         "latency_ms": None,
+        "status_code": None,
+        "category": "not_requested" if not test_embeddings else "pending",
         "reason": None,
     }
     if test_embeddings:
         if not provider.embedding_api_key:
+            emb_result["category"] = "not_configured"
             emb_result["reason"] = "EMBEDDING_API_KEY (or LLM_API_KEY) is not configured."
         else:
             t0 = time.perf_counter()
@@ -8227,10 +8452,20 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 emb_result["dimension"] = len(vecs[0]) if vecs and vecs[0] else provider.dimension
                 emb_result["available"] = bool(vecs and vecs[0])
-                if not emb_result["available"]:
+                if emb_result["available"]:
+                    emb_result["status_code"] = 200
+                    emb_result["category"] = "ok"
+                else:
+                    emb_result["category"] = "empty_response"
                     emb_result["reason"] = "Embedding provider returned an empty vector."
+            except AIProviderRequestError as exc:
+                emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                emb_result["status_code"] = exc.status_code
+                emb_result["category"] = exc.category
+                emb_result["reason"] = str(exc)
             except Exception as exc:
                 emb_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                emb_result["category"] = "request_failed"
                 emb_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "Embedding smoke request failed."
 
     max_tokens = min(32, max(1, int(cfg.smoke_ai_max_tokens)))
@@ -8241,10 +8476,13 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
         "model": provider.chat_model,
         "max_tokens": max_tokens,
         "latency_ms": None,
+        "status_code": None,
+        "category": "not_requested" if not test_llm else "pending",
         "reason": None,
     }
     if test_llm:
         if not provider.llm_api_key:
+            llm_result["category"] = "not_configured"
             llm_result["reason"] = "LLM_API_KEY is not configured."
         else:
             t0 = time.perf_counter()
@@ -8261,10 +8499,20 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                 )
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["available"] = bool(str(reply or "").strip())
-                if not llm_result["available"]:
+                if llm_result["available"]:
+                    llm_result["status_code"] = 200
+                    llm_result["category"] = "ok"
+                else:
+                    llm_result["category"] = "empty_response"
                     llm_result["reason"] = "LLM provider returned an empty completion."
+            except AIProviderRequestError as exc:
+                llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                llm_result["status_code"] = exc.status_code
+                llm_result["category"] = exc.category
+                llm_result["reason"] = str(exc)
             except Exception as exc:
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                llm_result["category"] = "request_failed"
                 llm_result["reason"] = str(exc) if isinstance(exc, PipelineError) else "LLM smoke request failed."
 
     checks_ok = (not test_embeddings or emb_result["available"]) and (not test_llm or llm_result["available"])

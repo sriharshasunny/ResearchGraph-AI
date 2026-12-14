@@ -2682,8 +2682,8 @@ def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkey
         generation_id="ggen_000001_ent0000000000001", generation_seq=1,
         source_vector_generation_id="vgen_000001_vec01", driver=sim_ent,
     )
-    assert any("rg_paper_owner_uuid_unique" in q for q in sim_ent.ddl_executed)
-    assert any("IS NODE KEY" in q for q in sim_ent.ddl_executed)
+    assert not any("rg_paper_owner_uuid_unique" in q for q in sim_ent.ddl_executed)
+    assert any("rg_paper_owner_uuid_node_key" in q and "IS NODE KEY" in q for q in sim_ent.ddl_executed)
 
     # 2. Graph pending ownership, pre-delete takeover & delayed Bolt write reconciliation
     sim = _InMemoryNeo4jGraphSimulator(edition="community")

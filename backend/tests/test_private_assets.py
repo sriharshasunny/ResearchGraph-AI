@@ -11,8 +11,15 @@ import uuid
 from fastapi.testclient import TestClient
 import pytest
 
-from backend import auth, main, paper_identity, pipeline, private_assets
+from backend import auth, main, observability, paper_identity, pipeline, private_assets
 from backend.identifiers import normalize_doi
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter_between_tests():
+    observability.RATE_LIMITER.reset()
+    yield
+    observability.RATE_LIMITER.reset()
 
 
 USER_A = "00000000-0000-4000-8000-000000000001"
@@ -99,6 +106,8 @@ class _FakePrivateBackend:
         self.storage_delete_history: list[str] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        observability.RATE_LIMITER.reset()
+        monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
         monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(self.tmp_path))
         monkeypatch.setenv("SUPABASE_URL", "https://demo-project.supabase.co")
         monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
@@ -802,6 +811,51 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     health_res = client.get("/api/health")
     assert health_res.status_code == 200
     assert health_res.json()["private_uploads"] is True
+
+
+def test_private_upload_rate_limit_enforces_429_and_isolates_users(monkeypatch, tmp_path):
+    backend = _FakePrivateBackend(tmp_path)
+    backend.install(monkeypatch)
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("RATE_LIMIT_UPLOAD_PER_WINDOW", "2")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    monkeypatch.setattr(main, "ingest_paper", lambda *args, **kwargs: None)
+
+    valid_pdf = _make_valid_pdf_bytes()
+    headers_a = {"Authorization": "Bearer token-a"}
+    headers_b = {"Authorization": "Bearer token-b"}
+
+    r1 = client.post(
+        f"/api/workspaces/{WS_A}/papers/upload",
+        headers=headers_a,
+        data={"title": "Upload 1"},
+        files={"file": ("u1.pdf", valid_pdf, "application/pdf")},
+    )
+    r2 = client.post(
+        f"/api/workspaces/{WS_A}/papers/upload",
+        headers=headers_a,
+        data={"title": "Upload 2"},
+        files={"file": ("u2.pdf", valid_pdf, "application/pdf")},
+    )
+    r3 = client.post(
+        f"/api/workspaces/{WS_A}/papers/upload",
+        headers=headers_a,
+        data={"title": "Upload 3"},
+        files={"file": ("u3.pdf", valid_pdf, "application/pdf")},
+    )
+    assert r1.status_code == 202
+    assert r2.status_code == 202
+    assert r3.status_code == 429
+    assert int(r3.headers.get("Retry-After", "0")) >= 1
+
+    # User B retains an independent upload quota
+    rb = client.post(
+        f"/api/workspaces/{WS_B}/papers/upload",
+        headers=headers_b,
+        data={"title": "User B Upload"},
+        files={"file": ("ub.pdf", valid_pdf, "application/pdf")},
+    )
+    assert rb.status_code == 202
 
 
 _STRICT_LIVE_MODE = (

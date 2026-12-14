@@ -152,7 +152,7 @@ def load_settings() -> AppSettings:
         supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
         supabase_private_bucket=os.getenv("SUPABASE_PRIVATE_BUCKET", "research-papers").strip() or "research-papers",
         cors_origins=cors_origins,
-        llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
+        llm_base_url=(os.getenv("LLM_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/"),
         llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
         embedding_model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip() or "text-embedding-3-small",
         embedding_dimension=emb_dim,

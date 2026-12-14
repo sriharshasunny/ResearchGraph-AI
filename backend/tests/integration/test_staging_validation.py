@@ -248,6 +248,14 @@ def test_live_staging_neo4j_connectivity_and_constraints(monkeypatch):
         with driver.session() as session:
             edition = pipeline._ensure_neo4j_schema(session)
             assert edition in {"community", "enterprise", "auradb"}
+            assert pipeline._ensure_neo4j_schema(session) == edition
+            constraints = pipeline._inspect_neo4j_constraints(session)
+            assert any(
+                c.get("labelsOrTypes") == ["Paper"]
+                and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
+                and str(c.get("type") or "").upper() in {"UNIQUENESS", "NODE_UNIQUENESS", "NODE_KEY"}
+                for c in constraints
+            )
     finally:
         driver.close()
 
@@ -290,5 +298,10 @@ def test_live_staging_external_ai_provider_smoke():
         pytest.fail("Live external EMBEDDING_API_KEY / LLM_API_KEY missing in strict live mode.")
 
     smoke = pipeline.run_ai_smoke_test(test_embeddings=True, test_llm=True)
-    assert smoke["embeddings"]["available"], smoke["embeddings"].get("reason") or "Embedding smoke test failed."
-    assert smoke["llm"]["available"], smoke["llm"].get("reason") or "LLM smoke test failed."
+    emb = smoke["embeddings"]
+    llm = smoke["llm"]
+    assert emb["available"] and llm["available"], (
+        f"AI smoke check failed: embeddings(status={emb.get('status_code')}, "
+        f"category={emb.get('category')}, reason={emb.get('reason')}); "
+        f"llm(status={llm.get('status_code')}, category={llm.get('category')}, reason={llm.get('reason')})."
+    )

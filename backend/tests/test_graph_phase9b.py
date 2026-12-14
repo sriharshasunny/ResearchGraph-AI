@@ -214,6 +214,225 @@ def test_write_canonical_graph_preserves_aliases_page_section_and_parallel_evide
     assert all(p["extraction_method"] == "llm_evidence_validated" for p in ev_params)
 
 
+def _make_schema_session(edition: str, initial_constraints: list[dict] | None = None):
+    constraints = [dict(c) for c in (initial_constraints or [])]
+    executed: list[str] = []
+
+    class _SchemaResult:
+        def __init__(self, rows=None):
+            self._rows = list(rows or [])
+
+        def data(self):
+            return list(self._rows)
+
+        def consume(self):
+            return None
+
+    class _SchemaSession:
+        def run(self, query, **_params):
+            q = str(query).strip()
+            executed.append(q)
+            if q.startswith("CALL dbms.components()"):
+                return _SchemaResult([{"edition": edition}])
+            if q.startswith("SHOW CONSTRAINTS"):
+                return _SchemaResult(constraints)
+            if q.startswith("DROP "):
+                raise AssertionError(f"Auto-drop must never occur: {q}")
+            if q.startswith("DELETE ") or q.startswith("MATCH ") and "DETACH DELETE" in q:
+                raise AssertionError(f"Neo4j data deletion must never occur: {q}")
+            if q.startswith("CREATE CONSTRAINT rg_paper_owner_uuid_unique"):
+                # Simulate Neo4j failure if conflicting NODE_KEY already exists
+                if any(
+                    c.get("labelsOrTypes") == ["Paper"]
+                    and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
+                    and c.get("type") == "NODE_KEY"
+                    for c in constraints
+                ):
+                    raise RuntimeError("Neo.ClientError.Schema.ConstraintAlreadyExists")
+                constraints.append(
+                    {
+                        "name": "rg_paper_owner_uuid_unique",
+                        "type": "UNIQUENESS",
+                        "entityType": "NODE",
+                        "labelsOrTypes": ["Paper"],
+                        "properties": ["owner_id", "paper_uuid"],
+                    }
+                )
+            elif q.startswith("CREATE CONSTRAINT rg_paper_owner_uuid_node_key"):
+                if any(
+                    c.get("labelsOrTypes") == ["Paper"]
+                    and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
+                    and c.get("type") == "UNIQUENESS"
+                    for c in constraints
+                ):
+                    raise RuntimeError("Neo.ClientError.Schema.ConstraintAlreadyExists")
+                constraints.append(
+                    {
+                        "name": "rg_paper_owner_uuid_node_key",
+                        "type": "NODE_KEY",
+                        "entityType": "NODE",
+                        "labelsOrTypes": ["Paper"],
+                        "properties": ["owner_id", "paper_uuid"],
+                    }
+                )
+            elif q.startswith("CREATE CONSTRAINT rg_paper_owner_id_not_null"):
+                constraints.append(
+                    {
+                        "name": "rg_paper_owner_id_not_null",
+                        "type": "NODE_PROPERTY_EXISTENCE",
+                        "entityType": "NODE",
+                        "labelsOrTypes": ["Paper"],
+                        "properties": ["owner_id"],
+                    }
+                )
+            elif q.startswith("CREATE CONSTRAINT rg_paper_paper_uuid_not_null"):
+                constraints.append(
+                    {
+                        "name": "rg_paper_paper_uuid_not_null",
+                        "type": "NODE_PROPERTY_EXISTENCE",
+                        "entityType": "NODE",
+                        "labelsOrTypes": ["Paper"],
+                        "properties": ["paper_uuid"],
+                    }
+                )
+            elif q.startswith("CREATE CONSTRAINT rg_chunk_generation_id_not_null"):
+                constraints.append(
+                    {
+                        "name": "rg_chunk_generation_id_not_null",
+                        "type": "NODE_PROPERTY_EXISTENCE",
+                        "entityType": "NODE",
+                        "labelsOrTypes": ["Chunk"],
+                        "properties": ["generation_id"],
+                    }
+                )
+            elif q.startswith("CREATE CONSTRAINT rg_evidence_generation_id_not_null"):
+                constraints.append(
+                    {
+                        "name": "rg_evidence_generation_id_not_null",
+                        "type": "NODE_PROPERTY_EXISTENCE",
+                        "entityType": "NODE",
+                        "labelsOrTypes": ["Evidence"],
+                        "properties": ["generation_id"],
+                    }
+                )
+            return _SchemaResult()
+
+    return _SchemaSession(), executed, constraints
+
+
+def test_ensure_neo4j_schema_community_and_idempotency():
+    session, executed, constraints = _make_schema_session("community")
+    assert pipeline._ensure_neo4j_schema(session) == "community"
+    assert executed[0].startswith("CALL dbms.components()")
+    assert executed[1].startswith("SHOW CONSTRAINTS")
+    assert any("rg_paper_owner_uuid_unique" in q and "IS UNIQUE" in q for q in executed)
+    assert not any("IS NODE KEY" in q for q in executed)
+    assert not any("IS NOT NULL" in q for q in executed)
+
+    # Repeated call skips creating duplicate Paper(owner_id, paper_uuid) constraint
+    prev_len = len(executed)
+    assert pipeline._ensure_neo4j_schema(session) == "community"
+    second_run = executed[prev_len:]
+    assert not any("rg_paper_owner_uuid_unique" in q for q in second_run)
+    assert any(c.get("type") == "UNIQUENESS" and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"} for c in constraints)
+
+
+def test_ensure_neo4j_schema_enterprise_and_auradb_strategies_and_idempotency():
+    for ed in ("enterprise", "auradb"):
+        session, executed, constraints = _make_schema_session(ed)
+        assert pipeline._ensure_neo4j_schema(session) == ed
+        assert executed[0].startswith("CALL dbms.components()")
+        assert any("rg_paper_owner_uuid_node_key" in q and "IS NODE KEY" in q for q in executed)
+        assert not any("rg_paper_owner_uuid_unique" in q for q in executed)
+        assert any("rg_chunk_generation_id_not_null" in q for q in executed)
+        assert any("rg_evidence_generation_id_not_null" in q for q in executed)
+
+        # Second call sees existing NODE_KEY & existence constraints and does not duplicate them
+        prev_len = len(executed)
+        assert pipeline._ensure_neo4j_schema(session) == ed
+        second_run = executed[prev_len:]
+        assert not any("rg_paper_owner_uuid_node_key" in q for q in second_run)
+        assert not any("rg_paper_owner_uuid_unique" in q for q in second_run)
+        assert any(c.get("type") == "NODE_KEY" and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"} for c in constraints)
+
+
+def test_ensure_neo4j_schema_handles_existing_equivalent_uniqueness_and_node_key():
+    # Enterprise/AuraDB where an equivalent UNIQUENESS constraint already exists (e.g. legacy or Aura migration)
+    existing_unique = [
+        {
+            "name": "legacy_paper_owner_uuid_unique",
+            "type": "UNIQUENESS",
+            "entityType": "NODE",
+            "labelsOrTypes": ["Paper"],
+            "properties": ["paper_uuid", "owner_id"],
+        }
+    ]
+    ent_session, ent_exec, _ = _make_schema_session("enterprise", initial_constraints=existing_unique)
+    assert pipeline._ensure_neo4j_schema(ent_session) == "enterprise"
+    assert not any("IS NODE KEY" in q for q in ent_exec)
+    assert not any("rg_paper_owner_uuid_unique" in q for q in ent_exec)
+    assert any("rg_paper_owner_id_not_null" in q for q in ent_exec)
+    assert any("rg_paper_paper_uuid_not_null" in q for q in ent_exec)
+
+    # Enterprise/Community where an equivalent NODE_KEY already exists under custom name
+    existing_nk = [
+        {
+            "name": "custom_paper_nk",
+            "type": "NODE_KEY",
+            "entityType": "NODE",
+            "labelsOrTypes": ["Paper"],
+            "properties": ["owner_id", "paper_uuid"],
+        }
+    ]
+    nk_session, nk_exec, _ = _make_schema_session("enterprise", initial_constraints=existing_nk)
+    assert pipeline._ensure_neo4j_schema(nk_session) == "enterprise"
+    assert not any("IS NODE KEY" in q or "rg_paper_owner_uuid_unique" in q for q in nk_exec)
+
+
+def test_ensure_neo4j_schema_rejects_conflicting_or_incompatible_constraints():
+    # Single-property paper_uuid uniqueness breaks multi-owner tenant isolation
+    bad_single_prop = [
+        {
+            "name": "bad_paper_uuid_only",
+            "type": "UNIQUENESS",
+            "entityType": "NODE",
+            "labelsOrTypes": ["Paper"],
+            "properties": ["paper_uuid"],
+        }
+    ]
+    s1, _, _ = _make_schema_session("enterprise", initial_constraints=bad_single_prop)
+    with pytest.raises(pipeline.PipelineError, match="tenant isolation"):
+        pipeline._ensure_neo4j_schema(s1)
+
+    # Managed constraint name bound to wrong properties
+    bad_managed_name = [
+        {
+            "name": "rg_paper_owner_uuid_node_key",
+            "type": "NODE_KEY",
+            "entityType": "NODE",
+            "labelsOrTypes": ["Paper"],
+            "properties": ["paper_uuid"],
+        }
+    ]
+    s2, _, _ = _make_schema_session("enterprise", initial_constraints=bad_managed_name)
+    with pytest.raises(pipeline.PipelineError, match="conflicts with expected"):
+        pipeline._ensure_neo4j_schema(s2)
+
+    # Non-unique unexpected constraint type on (owner_id, paper_uuid)
+    bad_type = [
+        {
+            "name": "weird_paper_constraint",
+            "type": "UNKNOWN_TYPE",
+            "entityType": "NODE",
+            "labelsOrTypes": ["Paper"],
+            "properties": ["owner_id", "paper_uuid"],
+        }
+    ]
+    s3, _, _ = _make_schema_session("community", initial_constraints=bad_type)
+    with pytest.raises(pipeline.PipelineError, match="Incompatible Neo4j constraint"):
+        pipeline._ensure_neo4j_schema(s3)
+
+
 # ---------------------------------------------------------------------------
 # 26-34. Retrieval, Cross-Paper Discovery, Multi-Hop & Isolation
 # ---------------------------------------------------------------------------
@@ -373,5 +592,15 @@ def test_local_neo4j_schema_and_roundtrip_isolation(monkeypatch, tmp_path):
         with driver.session() as session:
             edition = pipeline._ensure_neo4j_schema(session)
             assert edition in {"community", "enterprise", "auradb"}
+            # Repeat to prove idempotency without dropping constraints
+            edition_again = pipeline._ensure_neo4j_schema(session)
+            assert edition_again == edition
+            constraints = pipeline._inspect_neo4j_constraints(session)
+            assert any(
+                c.get("labelsOrTypes") == ["Paper"]
+                and set(c.get("properties") or ()) == {"owner_id", "paper_uuid"}
+                and str(c.get("type") or "").upper() in {"UNIQUENESS", "NODE_UNIQUENESS", "NODE_KEY"}
+                for c in constraints
+            )
     finally:
         driver.close()
