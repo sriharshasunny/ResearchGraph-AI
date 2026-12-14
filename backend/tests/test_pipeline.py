@@ -417,6 +417,7 @@ def test_chroma_cloud_client_uses_server_environment(monkeypatch):
     monkeypatch.setenv("CHROMA_API_KEY", "test-cloud-key")
     monkeypatch.setenv("CHROMA_TENANT", "test-tenant")
     monkeypatch.setenv("CHROMA_DATABASE", "test-database")
+    monkeypatch.setenv("CHROMA_COLLECTION", "researchgraph_public")
     monkeypatch.delenv("CHROMA_HOST", raising=False)
     monkeypatch.delenv("GEMINI_EMBEDDING_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION", raising=False)
