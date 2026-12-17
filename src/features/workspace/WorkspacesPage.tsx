@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -32,6 +33,8 @@ import {
   MessageSquare,
   Network,
   NotebookPen,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pin,
   Plus,
   RefreshCw,
@@ -46,6 +49,8 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, type ReadingStatus } from '../../context/AppContext';
+import { useFeedback } from '../../context/feedbackStore';
+import type { WorkspaceItem } from '../../types';
 import {
   askResearchQuestion,
   buildPrivateUploadFormData,
@@ -67,6 +72,8 @@ import type { ChatMessage, Paper, ProjectTaskItem, WorkspaceColor, WorkspaceFold
 type AddModalTab = 'upload' | 'identifier' | 'search' | 'library';
 type ExamineTab = 'overview' | 'notes' | 'chunks' | 'graph';
 type RightPanelTab = 'chat' | 'tasks' | 'notes';
+type WorkspaceMobilePanel = 'chat' | 'workspace';
+type ChatEvidence = NonNullable<ChatMessage['citations']>[number];
 type StatusFilter = 'all' | ReadingStatus | 'indexed';
 type PaperViewMode = 'cards' | 'board' | 'table';
 type MatrixSortField = 'title' | 'year' | 'folder' | 'stage' | 'index';
@@ -129,6 +136,71 @@ function cleanTitleFromFileName(name: string): string {
   );
 }
 
+function renderWorkspaceMarkdown(content: string, onEvidenceReference?: (reference: string) => void): React.ReactNode[] {
+  const inline = (value: string, keyPrefix: string): React.ReactNode[] => {
+    const tokenPattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[(?:A|S|M|G)\d+\])/g;
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenPattern.exec(value))) {
+      if (match.index > cursor) nodes.push(value.slice(cursor, match.index));
+      const token = match[0];
+      if (/^\[(?:A|S|M|G)\d+\]$/.test(token) && onEvidenceReference) {
+        nodes.push(<button key={`${keyPrefix}-${match.index}`} type="button" onClick={() => onEvidenceReference(token.slice(1, -1))} className="mx-0.5 inline rounded bg-blue-50 px-1 font-semibold text-blue-700 underline decoration-blue-300 underline-offset-2 hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/70" aria-label={`Open evidence ${token}`}>{token}</button>);
+        cursor = match.index + token.length;
+        continue;
+      }
+      const inner = token.startsWith('**') ? token.slice(2, -2) : token.slice(1, -1);
+      nodes.push(token.startsWith('**')
+        ? <strong key={`${keyPrefix}-${match.index}`}>{inner}</strong>
+        : token.startsWith('`')
+          ? <code key={`${keyPrefix}-${match.index}`} className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[0.9em] dark:bg-slate-700">{inner}</code>
+          : <em key={`${keyPrefix}-${match.index}`}>{inner}</em>);
+      cursor = match.index + token.length;
+    }
+    if (cursor < value.length) nodes.push(value.slice(cursor));
+    return nodes;
+  };
+
+  const lines = content.split('\n');
+  const blocks: React.ReactNode[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) { index += 1; continue; }
+    if (line.startsWith('```')) {
+      const code: string[] = [];
+      index += 1;
+      while (index < lines.length && !lines[index].startsWith('```')) code.push(lines[index++]);
+      index += 1;
+      blocks.push(<pre key={`code-${index}`} className="max-w-full overflow-x-auto rounded-lg bg-slate-100 p-3 font-mono text-xs dark:bg-slate-950"><code>{code.join('\n')}</code></pre>);
+      continue;
+    }
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      blocks.push(<h3 key={`heading-${index}`} className="font-bold">{inline(heading[2], `heading-${index}`)}</h3>);
+      index += 1;
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) {
+      const ordered = /^\s*\d+[.)]\s+/.test(line);
+      const items: React.ReactNode[] = [];
+      while (index < lines.length && (/^\s*[-*+]\s+/.test(lines[index]) || /^\s*\d+[.)]\s+/.test(lines[index]))) {
+        items.push(<li key={`item-${index}`}>{inline(lines[index].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''), `item-${index}`)}</li>);
+        index += 1;
+      }
+      blocks.push(ordered ? <ol key={`list-${index}`} className="list-decimal space-y-1 pl-5">{items}</ol> : <ul key={`list-${index}`} className="list-disc space-y-1 pl-5">{items}</ul>);
+      continue;
+    }
+    const paragraph: string[] = [];
+    while (index < lines.length && lines[index].trim() && !lines[index].startsWith('```') && !/^(#{1,4})\s+/.test(lines[index]) && !/^\s*[-*+]\s+/.test(lines[index]) && !/^\s*\d+[.)]\s+/.test(lines[index])) {
+      paragraph.push(lines[index++]);
+    }
+    blocks.push(<p key={`paragraph-${index}`}>{inline(paragraph.join(' '), `paragraph-${index}`)}</p>);
+  }
+  return blocks;
+}
+
 export const WorkspacesPage: React.FC = () => {
   const {
     workspaces,
@@ -177,10 +249,13 @@ export const WorkspacesPage: React.FC = () => {
     setSelectedPaperId,
     setActivePage,
   } = useApp();
+  const { confirm, notify } = useFeedback();
 
   // Left Project Rail state
   const [projectSearch, setProjectSearch] = useState('');
   const [isNewWorkspaceOpen, setIsNewWorkspaceOpen] = useState(false);
+  const [isWorkspacePickerOpen, setIsWorkspacePickerOpen] = useState(false);
+  const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [newWorkspaceDesc, setNewWorkspaceDesc] = useState('');
   const [newWorkspaceColor, setNewWorkspaceColor] = useState<WorkspaceColor>('blue');
@@ -249,6 +324,7 @@ export const WorkspacesPage: React.FC = () => {
   const [ingestingPaperId, setIngestingPaperId] = useState<string | null>(null);
   const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
   const pollCountRef = useRef(0);
+  const ingestionNoticeKeys = useRef(new Set<string>());
 
   // Inline / Top-Split Paper Examiner state
   const [examinedPaperId, setExaminedPaperId] = useState<string | null>(null);
@@ -270,15 +346,22 @@ export const WorkspacesPage: React.FC = () => {
 
   // Right panel: Persistent Chatbot + Milestones + Workspace Notes
   const [rightTab, setRightTab] = useState<RightPanelTab>('chat');
+  const [mobilePanel, setMobilePanel] = useState<WorkspaceMobilePanel>('workspace');
   const [activeChatSessionByWorkspace, setActiveChatSessionByWorkspace] = useState<Record<string, string>>({});
   const [chatMessagesBySession, setChatMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
   const [chatHistoryLoading, setChatHistoryLoading] = useState(false);
   const [chatHistoryError, setChatHistoryError] = useState<string | null>(null);
+  const [isChatHistoryOpen, setIsChatHistoryOpen] = useState(true);
   const [chatPrompt, setChatPrompt] = useState('');
+  const [chatSessionSearch, setChatSessionSearch] = useState('');
   const [chatScopeMode, setChatScopeMode] = useState<'workspace' | 'folder' | 'selected'>('workspace');
   const [chatLoading, setChatLoading] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedCitationsMsgId, setExpandedCitationsMsgId] = useState<string | null>(null);
+  const [evidenceViewerCitation, setEvidenceViewerCitation] = useState<ChatEvidence | null>(null);
+  const evidenceDialogRef = useRef<HTMLElement>(null);
+  const evidenceCloseButtonRef = useRef<HTMLButtonElement>(null);
+  const reduceEvidenceMotion = useReducedMotion();
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingSessionTitle, setEditingSessionTitle] = useState('');
 
@@ -321,6 +404,10 @@ export const WorkspacesPage: React.FC = () => {
     () => chatSessionsByWorkspace[activeWorkspaceId] || [],
     [activeWorkspaceId, chatSessionsByWorkspace],
   );
+  const filteredWorkspaceSessions = useMemo(() => {
+    const query = chatSessionSearch.trim().toLowerCase();
+    return workspaceSessions.filter(session => !query || session.title.toLowerCase().includes(query));
+  }, [chatSessionSearch, workspaceSessions]);
   const activeSessionId = useMemo(() => {
     const chosen = activeChatSessionByWorkspace[activeWorkspaceId];
     if (chosen && workspaceSessions.some(s => s.id === chosen)) return chosen;
@@ -331,6 +418,9 @@ export const WorkspacesPage: React.FC = () => {
     () => (activeSessionId ? chatMessagesBySession[activeSessionId] || [] : []),
     [activeSessionId, chatMessagesBySession],
   );
+  const evidencePaper = evidenceViewerCitation
+    ? activeWorkspacePapers.find(paper => paper.id === (evidenceViewerCitation.paperId || evidenceViewerCitation.id))
+    : undefined;
 
   const activeNotesValue = useMemo(
     () => notesDraftByWs[activeWorkspaceId] ?? activeWorkspace.notes ?? '',
@@ -371,6 +461,28 @@ export const WorkspacesPage: React.FC = () => {
     return () => controller.abort();
   }, [activeSessionId, activeWorkspace.isBackendSynced, activeWorkspaceId, loadChatMessagesForSession]);
 
+  useEffect(() => {
+    if (!evidenceViewerCitation) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setEvidenceViewerCitation(null);
+      if (event.key === 'Tab') {
+        const focusable = evidenceDialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
+        if (!focusable?.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    evidenceCloseButtonRef.current?.focus();
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      previousFocus?.focus();
+    };
+  }, [evidenceViewerCitation]);
+
   const sortedProjects = useMemo(() => {
     const q = projectSearch.trim().toLowerCase();
     return [...workspaces]
@@ -390,6 +502,9 @@ export const WorkspacesPage: React.FC = () => {
       setRenamingFolderId(null);
       setEditingMilestoneId(null);
       setChatHistoryError(null);
+      setIsNewWorkspaceOpen(false);
+      setIsWorkspacePickerOpen(false);
+      setIsFolderPickerOpen(false);
       setActiveWorkspaceId(workspaceId);
       const nextWs = workspaces.find(w => w.id === workspaceId);
       const nextPrefView = (nextWs?.preferences?.viewMode as PaperViewMode) || 'cards';
@@ -397,6 +512,16 @@ export const WorkspacesPage: React.FC = () => {
     },
     [setActiveWorkspaceId, workspaces],
   );
+
+  const handleDeleteWorkspace = useCallback((workspace: WorkspaceItem) => {
+    void confirm({
+      title: 'Delete this workspace?',
+      description: `“${workspace.name}” and its organization will be removed from your workspace list.`,
+      confirmLabel: 'Delete workspace',
+      variant: 'destructive',
+      onConfirm: () => deleteLocalWorkspace(workspace.id),
+    });
+  }, [confirm, deleteLocalWorkspace]);
 
   const handleChangeViewMode = (mode: PaperViewMode) => {
     setLocalViewMode(mode);
@@ -443,6 +568,19 @@ export const WorkspacesPage: React.FC = () => {
           try {
             const next = await getPaperIngestionStatus(status.canonical_paper_id || localId);
             setIngestionByPaper(prev => ({ ...prev, [localId]: next }));
+            if (['ready', 'abstract_only', 'failed'].includes(next.status)) {
+              const noticeKey = `${next.canonical_paper_id || localId}:${next.status}`;
+              if (!ingestionNoticeKeys.current.has(noticeKey)) {
+                ingestionNoticeKeys.current.add(noticeKey);
+                if (next.status === 'ready') {
+                  notify({ type: 'success', title: 'Paper indexing complete', description: 'The paper is ready for workspace research.' });
+                } else if (next.status === 'abstract_only') {
+                  notify({ type: 'warning', title: 'Paper partially indexed', description: 'Full text was unavailable; abstract metadata remains searchable.' });
+                } else {
+                  notify({ type: 'error', title: 'Paper indexing failed', description: next.error || 'The paper could not be indexed.' });
+                }
+              }
+            }
             if (uploadedPaperIdForStatus && (localId === uploadedPaperIdForStatus || next.canonical_paper_id === uploadedPaperIdForStatus)) {
               if (next.status === 'ready') {
                 setUploadPhase('indexed');
@@ -463,7 +601,7 @@ export const WorkspacesPage: React.FC = () => {
       );
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [ingestionByPaper, refreshRemoteWorkspaces, uploadedPaperIdForStatus]);
+  }, [ingestionByPaper, notify, refreshRemoteWorkspaces, uploadedPaperIdForStatus]);
 
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -586,6 +724,7 @@ export const WorkspacesPage: React.FC = () => {
       setNewWorkspaceColor('blue');
       setActiveFolderFilter('__all__');
       setIsNewWorkspaceOpen(false);
+      setIsWorkspacePickerOpen(false);
     } catch (error) {
       setCreateWorkspaceError(error instanceof Error ? error.message : 'Failed to create workspace in cloud.');
     } finally {
@@ -907,6 +1046,12 @@ export const WorkspacesPage: React.FC = () => {
         onProgress: pct => setUploadProgressPct(pct),
         signal: controller.signal,
       });
+      notify({ type: 'success', title: 'PDF uploaded', description: `“${res.paper?.title || cleanedTitle}” was uploaded to private storage.` });
+      if (res.processing_status === 'indexed' || res.ingestion?.status === 'ready') {
+        notify({ type: 'success', title: 'Paper indexing complete', description: 'The paper is ready for workspace research.' });
+      } else if (res.processing_status === 'failed' || res.ingestion?.status === 'failed') {
+        notify({ type: 'error', title: 'Paper indexing failed', description: res.ingestion?.error || 'The uploaded PDF could not be indexed.' });
+      }
 
       const canonicalId = res.paper_id;
       const resolvedPaper: Paper = {
@@ -950,7 +1095,7 @@ export const WorkspacesPage: React.FC = () => {
       );
 
       // Attach while preserving active workspace & active folder context
-      await addPaperToWorkspaceState(resolvedPaper, activeWorkspace.id, targetUploadFolderId || null);
+      await addPaperToWorkspaceState(resolvedPaper, activeWorkspace.id, targetUploadFolderId || null, { notifySuccess: false });
       setExaminedPaperId(canonicalId);
       setIsExaminerOpen(true);
       setExamineTab('overview');
@@ -1207,13 +1352,16 @@ export const WorkspacesPage: React.FC = () => {
 
   const handleNewChatSession = async () => {
     try {
+      stopWorkspaceChat();
       const created = await createChatSessionInWorkspace(activeWorkspaceId, {
-        title: `Session ${workspaceSessions.length + 1}`,
+        title: 'New chat',
         scopeMode: chatScopeMode,
         scopedPaperIds: selectedIds,
       });
       setActiveChatSessionByWorkspace(prev => ({ ...prev, [activeWorkspaceId]: created.id }));
       setChatMessagesBySession(prev => ({ ...prev, [created.id]: [] }));
+      setChatHistoryError(null);
+      setExpandedCitationsMsgId(null);
     } catch (error) {
       setChatHistoryError(error instanceof Error ? error.message : 'Failed to create chat session.');
     }
@@ -1222,6 +1370,14 @@ export const WorkspacesPage: React.FC = () => {
   const handleSendChat = useCallback(async (overridePrompt?: string, explicitPaperIds?: string[]) => {
     const question = (overridePrompt ?? chatPrompt).trim();
     if (!question || chatLoading) return;
+    if (activeWorkspace.isBackendSynced && workspaceSyncLoading) {
+      setChatHistoryError('Workspace papers are still syncing. Wait for the workspace refresh to finish, then try again.');
+      return;
+    }
+    if (activeWorkspace.isBackendSynced && workspaceSyncError) {
+      setChatHistoryError('Workspace membership could not be verified. Refresh the workspace before asking a grounded question.');
+      return;
+    }
 
     const targetPaperIds =
       explicitPaperIds ??
@@ -1247,6 +1403,13 @@ export const WorkspacesPage: React.FC = () => {
       }
     }
 
+    const currentSession = workspaceSessions.find(session => session.id === sessionId);
+    if ((chatMessagesBySession[sessionId] || []).length === 0 && currentSession && /^(new chat|session\s+\d+)$/i.test(currentSession.title.trim())) {
+      const cleanQuestion = question.replace(/\s+/g, ' ').trim();
+      const title = cleanQuestion.length > 56 ? `${cleanQuestion.slice(0, 53)}…` : cleanQuestion;
+      void updateChatSessionInWorkspace(activeWorkspaceId, sessionId, { title }).catch(() => undefined);
+    }
+
     const userMsg: ChatMessage = {
       id: `ws-user-${Date.now()}`,
       sender: 'user',
@@ -1268,9 +1431,15 @@ export const WorkspacesPage: React.FC = () => {
       setChatHistoryError(error instanceof Error ? error.message : 'Failed to save message to cloud.');
     }
 
-    const backendPaperIds = targetPaperIds.filter(id => !id.startsWith('upload-'));
+    const backendPaperIds = targetPaperIds.filter(id => UUID_REGEX.test(id));
+    const requestScopeMode = chatScopeMode === 'selected'
+      ? 'selected'
+      : chatScopeMode === 'folder' && activeFolderFilter !== '__all__'
+        ? 'folder'
+        : 'workspace';
+    const requestFolderId = activeFolderFilter === '__unfiled__' ? '__unfiled__' : activeFolderFilter;
     const backendWorkspaceId =
-      activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id)
+      requestScopeMode !== 'selected' && activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id)
         ? activeWorkspace.id
         : undefined;
 
@@ -1279,7 +1448,7 @@ export const WorkspacesPage: React.FC = () => {
 
     try {
       let assistantMsg: ChatMessage;
-      if (backendPaperIds.length === 0 && !backendWorkspaceId) {
+      if (backendPaperIds.length === 0 && (!backendWorkspaceId || requestScopeMode === 'selected')) {
         const localTitles = activeWorkspacePapers
           .filter(p => targetPaperIds.includes(p.id))
           .map(p => `• ${p.title}`)
@@ -1300,6 +1469,8 @@ export const WorkspacesPage: React.FC = () => {
           backendPaperIds,
           controller.signal,
           backendWorkspaceId,
+          requestScopeMode,
+          requestScopeMode === 'folder' ? requestFolderId : undefined,
         );
         assistantMsg = {
           id: `ws-ai-${Date.now()}`,
@@ -1320,9 +1491,12 @@ export const WorkspacesPage: React.FC = () => {
                 invalidCitationsRejected: response.rag_metadata.invalid_citations_rejected,
               }
             : undefined,
-          citations: response.citations.map(c => ({
+          citations: [
+            ...response.citations.map(c => ({
             id: c.paper_id,
             paperId: c.paper_id,
+            sourceId: c.source_id || `${c.source_type === 'abstract' ? 'A' : c.source_type === 'metadata' ? 'M' : c.source_type === 'graph' ? 'G' : 'S'}${c.index}`,
+            sourceType: c.source_type || 'full_text',
             chunkId: c.chunk_id,
             index: c.index,
             title: c.title,
@@ -1334,7 +1508,21 @@ export const WorkspacesPage: React.FC = () => {
             supportingPassage: c.supporting_passage,
             accessType: c.access_type,
             score: c.score,
-          })),
+            })),
+            ...(response.graph_evidence || []).map((evidence, index) => ({
+              id: evidence.paper_id || `graph-${index + 1}`,
+              paperId: evidence.paper_id,
+              sourceId: evidence.source_id || `G${index + 1}`,
+              sourceType: 'graph',
+              chunkId: evidence.chunk_id || `graph-${evidence.paper_id || 'source'}-${index + 1}`,
+              index: response.citations.length + index + 1,
+              title: evidence.paper_title || 'Knowledge Graph relationship',
+              page: evidence.page,
+              section: evidence.section || `${evidence.relation || 'Related to'} · ${evidence.entity || evidence.entity_type || 'Entity'}`,
+              supportingPassage: evidence.evidence || `${evidence.paper_title || 'Paper'} ${evidence.relation || 'relates to'} ${evidence.entity || 'a graph entity'}`,
+              accessType: 'graph',
+            })),
+          ],
           relatedConcepts: Array.from(
             new Set(
               (response.graph_evidence || [])
@@ -1376,14 +1564,57 @@ export const WorkspacesPage: React.FC = () => {
     activeWorkspace.isBackendSynced,
     activeWorkspaceId,
     activeWorkspacePapers,
+    activeFolderFilter,
     chatLoading,
     chatPrompt,
     chatScopeMode,
+    chatMessagesBySession,
+    workspaceSessions,
+    workspaceSyncError,
+    workspaceSyncLoading,
     createChatSessionInWorkspace,
     folderFilteredPapers,
     persistChatMessageInSession,
     selectedIds,
+    updateChatSessionInWorkspace,
   ]);
+
+  const handleSelectChatSession = (sessionId: string) => {
+    if (!sessionId || sessionId === activeSessionId) return;
+    stopWorkspaceChat();
+    chatHistoryAbortRef.current?.abort();
+    setActiveChatSessionByWorkspace(prev => ({ ...prev, [activeWorkspaceId]: sessionId }));
+    setChatHistoryError(null);
+    setExpandedCitationsMsgId(null);
+    setEditingSessionId(null);
+  };
+
+  const handleDeleteChatSession = async (sessionId: string) => {
+    const session = workspaceSessions.find(item => item.id === sessionId);
+    if (!session) return;
+    await confirm({
+      title: 'Delete this workspace chat?',
+      description: `“${session.title}” and its conversation will be permanently removed from this workspace.`,
+      confirmLabel: 'Delete chat',
+      variant: 'destructive',
+      onConfirm: async () => {
+        await deleteChatSessionInWorkspace(activeWorkspaceId, sessionId);
+        if (sessionId === activeSessionId) {
+          stopWorkspaceChat();
+          chatHistoryAbortRef.current?.abort();
+          const fallback = workspaceSessions.find(item => item.id !== sessionId)?.id || '';
+          setActiveChatSessionByWorkspace(prev => ({ ...prev, [activeWorkspaceId]: fallback }));
+          setEditingSessionId(null);
+          setExpandedCitationsMsgId(null);
+        }
+        setChatMessagesBySession(prev => {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+      },
+    });
+  };
 
   const stopWorkspaceChat = () => {
     chatControllerRef.current?.abort();
@@ -1418,26 +1649,30 @@ export const WorkspacesPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-full bg-transparent px-4 py-5 sm:px-6 lg:px-8 transition-colors duration-200">
-      <div className="mx-auto max-w-[1680px] grid gap-4 xl:grid-cols-[276px_minmax(0,1fr)_396px] items-start">
+    <div className="h-[calc(100dvh-64px)] min-h-0 overflow-hidden bg-transparent px-3 py-3 sm:px-4 lg:px-5 transition-colors duration-200">
+      <div className="workspace-desktop-grid mx-auto flex h-full min-h-0 max-w-[1920px] flex-col gap-2 xl:grid xl:gap-3">
+        <div className="grid shrink-0 grid-cols-2 gap-1 rounded-xl border border-slate-200/80 bg-white/80 p-1 dark:border-slate-700/80 dark:bg-slate-900/75 xl:hidden" role="tablist" aria-label="Workspace panels">
+          <button type="button" role="tab" aria-selected={mobilePanel === 'chat'} onClick={() => setMobilePanel('chat')} className={`rounded-lg px-3 py-2 text-sm font-semibold ${mobilePanel === 'chat' ? 'bg-blue-600 text-white' : 'text-slate-600 dark:text-slate-300'}`}><Bot className="mr-1.5 inline h-4 w-4" />Chat</button>
+          <button type="button" role="tab" aria-selected={mobilePanel === 'workspace'} onClick={() => setMobilePanel('workspace')} className={`rounded-lg px-3 py-2 text-sm font-semibold ${mobilePanel === 'workspace' ? 'bg-blue-600 text-white' : 'text-slate-600 dark:text-slate-300'}`}><FolderKanban className="mr-1.5 inline h-4 w-4" />Workspace</button>
+        </div>
 
         {/* ════════════════════════════════════════════════════════════════ */}
         {/* 1. LEFT RAIL: ORGANIZED PROJECTS & FOLDERS                       */}
         {/* ════════════════════════════════════════════════════════════════ */}
         <aside
           aria-label="Projects and folders"
-          className="rg-glass-elevated rounded-2xl p-3.5 space-y-4 xl:sticky xl:top-[84px]"
+          className={`rg-glass-elevated relative min-w-0 rounded-2xl p-2 sm:p-2.5 space-y-1.5 xl:col-start-1 xl:row-start-1 ${isWorkspacePickerOpen || isFolderPickerOpen || isNewWorkspaceOpen ? 'z-40' : ''} ${mobilePanel === 'workspace' ? 'flex min-h-0 flex-col' : 'hidden'} xl:flex`}
         >
           <div>
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-1">
+              <div className="flex min-w-0 items-center gap-1.5">
                 <FolderKanban className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                <h1 className="text-sm font-bold text-slate-900 dark:text-white">Workspaces</h1>
-                <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                <h1 className="truncate text-[12px] font-bold text-slate-900 dark:text-white">Workspaces</h1>
+                <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                   {workspaces.length}
                 </span>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -1446,16 +1681,19 @@ export const WorkspacesPage: React.FC = () => {
                   }}
                   disabled={workspaceSyncLoading || workspaceBundleLoading}
                   title="Sync workspaces with cloud"
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-blue-600 disabled:opacity-50"
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-blue-600 disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${(workspaceSyncLoading || workspaceBundleLoading) ? 'animate-spin' : ''}`} />
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setCreateWorkspaceError(null); setIsNewWorkspaceOpen(v => !v); }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-blue-700"
+                  aria-expanded={isNewWorkspaceOpen}
+                  aria-controls="new-workspace-form"
+                  onClick={() => { setCreateWorkspaceError(null); setIsWorkspacePickerOpen(false); setIsFolderPickerOpen(false); setIsNewWorkspaceOpen(v => !v); }}
+                  className="inline-flex h-7 items-center justify-center gap-1 rounded-lg bg-blue-600 px-2 text-[10px] font-bold text-white shadow-sm transition hover:bg-blue-700"
                 >
-                  <Plus className="h-3 w-3" /> New
+                  {isNewWorkspaceOpen ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+                  {isNewWorkspaceOpen ? 'Close' : 'New'}
                 </button>
               </div>
             </div>
@@ -1475,8 +1713,9 @@ export const WorkspacesPage: React.FC = () => {
 
             {isNewWorkspaceOpen && (
               <form
+                id="new-workspace-form"
                 onSubmit={e => void handleCreateWorkspace(e)}
-                className="mt-2.5 space-y-2 rounded-xl border border-blue-200 dark:border-blue-800/60 bg-blue-50/40 dark:bg-blue-950/20 p-2.5"
+                className="absolute left-2 right-2 top-10 z-30 min-w-0 space-y-2.5 rounded-xl border border-blue-200/80 bg-white p-2.5 shadow-xl shadow-slate-900/10 dark:border-blue-800/60 dark:bg-slate-900"
               >
                 <input
                   type="text"
@@ -1493,32 +1732,33 @@ export const WorkspacesPage: React.FC = () => {
                   placeholder="Research focus (optional)"
                   className="h-8 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-blue-500"
                 />
-                <div className="flex items-center justify-between pt-0.5">
-                  <div className="flex items-center gap-1.5">
+                <div className="flex min-w-0 flex-col gap-2 pt-0.5">
+                  <div className="flex items-center justify-between gap-1 rounded-lg bg-white/70 px-2 py-1.5 dark:bg-slate-900/60" role="group" aria-label="Workspace color">
                     {(Object.keys(COLOR_STYLES) as WorkspaceColor[]).map(c => (
                       <button
                         key={c}
                         type="button"
                         onClick={() => setNewWorkspaceColor(c)}
                         aria-label={`Color ${c}`}
-                        className={`h-4 w-4 rounded-full ${COLOR_STYLES[c].dot} ${
-                          newWorkspaceColor === c ? 'ring-2 ring-offset-2 ring-blue-500 dark:ring-offset-slate-900' : 'opacity-70 hover:opacity-100'
+                        className={`h-4 w-4 shrink-0 rounded-full transition-transform ${COLOR_STYLES[c].dot} ${
+                          newWorkspaceColor === c ? 'scale-110 ring-2 ring-offset-2 ring-blue-500 dark:ring-offset-slate-900' : 'opacity-70 hover:scale-110 hover:opacity-100'
                         }`}
                       />
                     ))}
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setIsNewWorkspaceOpen(false)}
-                      className="rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                      onClick={() => { setIsNewWorkspaceOpen(false); setCreateWorkspaceError(null); }}
+                      disabled={creatingWorkspace}
+                      className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={creatingWorkspace || !newWorkspaceName.trim()}
-                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+                      className="inline-flex h-8 items-center justify-center gap-1 rounded-lg bg-blue-600 px-2.5 text-[11px] font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {creatingWorkspace && <LoaderCircle className="h-3 w-3 animate-spin" />}
                       Create
@@ -1531,69 +1771,74 @@ export const WorkspacesPage: React.FC = () => {
               </form>
             )}
 
-            <div className="mt-2.5 space-y-1 max-h-[250px] overflow-y-auto pr-0.5 scrollbar-thin">
-              {sortedProjects.map(ws => {
-                const isSelected = ws.id === activeWorkspace.id;
-                const dotColor = COLOR_STYLES[ws.color || 'blue'].dot;
-                return (
-                  <div
-                    key={ws.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isSelected}
-                    data-workspace-id={ws.id}
-                    className={`group flex items-center gap-2 rounded-xl border px-2.5 py-2 transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 ${
-                      isSelected
-                        ? 'border-blue-300 dark:border-blue-700/70 bg-blue-50/80 dark:bg-blue-950/50 text-blue-950 dark:text-white shadow-2xs'
-                        : 'border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
-                    }`}
-                    onClick={() => handleSwitchWorkspace(ws.id)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleSwitchWorkspace(ws.id);
-                      }
-                    }}
-                  >
-                    <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${dotColor}`} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
-                        {ws.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500 fill-current" />}
-                        <span className="truncate text-xs font-semibold">{ws.name}</span>
+            <div className="relative mt-2.5">
+              <button
+                type="button"
+                aria-expanded={isWorkspacePickerOpen}
+                aria-controls="workspace-switcher-list"
+                onClick={() => { setIsNewWorkspaceOpen(false); setIsFolderPickerOpen(false); setIsWorkspacePickerOpen(open => !open); }}
+                className="flex w-full min-w-0 items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-2.5 py-1.5 text-left transition hover:border-blue-300 hover:bg-blue-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 dark:border-blue-800/60 dark:bg-blue-950/35 dark:hover:bg-blue-950/60"
+              >
+                <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${COLOR_STYLES[activeWorkspace.color || 'blue'].dot}`} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-semibold text-slate-900 dark:text-white">{activeWorkspace.name}</span>
+                  <span className="block truncate text-[10px] text-slate-500 dark:text-slate-400">
+                    {activeWorkspacePapers.length} {activeWorkspacePapers.length === 1 ? 'paper' : 'papers'} · {activeWorkspace.isBackendSynced ? 'Cloud Synced' : 'Local'}
+                  </span>
+                </span>
+                <ChevronDown className={`h-4 w-4 shrink-0 text-slate-500 transition-transform ${isWorkspacePickerOpen ? 'rotate-180' : ''}`} />
+              </button>
+              {isWorkspacePickerOpen && (
+                <div id="workspace-switcher-list" role="group" aria-label="Choose a workspace" className="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                  {sortedProjects.map(ws => {
+                    const isSelected = ws.id === activeWorkspace.id;
+                    return (
+                      <div key={ws.id} className={`flex min-w-0 items-center gap-1 rounded-lg ${isSelected ? 'bg-blue-50 dark:bg-blue-950/50' : 'hover:bg-slate-50 dark:hover:bg-slate-800'}`}>
+                        <button
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => handleSwitchWorkspace(ws.id)}
+                          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+                        >
+                          <span className={`h-2 w-2 shrink-0 rounded-full ${COLOR_STYLES[ws.color || 'blue'].dot}`} />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1 truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                              {ws.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}{ws.name}
+                            </span>
+                            <span className="block truncate text-[10px] text-slate-500 dark:text-slate-400">
+                              {ws.paperIds.length} {ws.paperIds.length === 1 ? 'paper' : 'papers'} · {ws.isBackendSynced ? 'Cloud Synced' : 'Local'}
+                            </span>
+                          </span>
+                          {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-blue-600" />}
+                        </button>
+                        {workspaces.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteWorkspace(ws)}
+                            title="Delete workspace"
+                            aria-label={`Delete workspace ${ws.name}`}
+                            className="mr-1 rounded-md p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
-                      <span className="block truncate text-[10px] text-slate-400 dark:text-slate-500">
-                        {ws.paperIds.length} {ws.paperIds.length === 1 ? 'paper' : 'papers'} · {ws.isBackendSynced ? 'Cloud Synced' : 'Local'}
-                      </span>
-                    </div>
-                    {workspaces.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={e => {
-                          e.stopPropagation();
-                          void deleteLocalWorkspace(ws.id);
-                        }}
-                        title="Delete workspace"
-                        aria-label={`Delete workspace ${ws.name}`}
-                        className="hidden rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 group-hover:block dark:hover:bg-rose-950/40"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
           {/* Active Workspace Folders (CRUD) */}
-          <div className="border-t border-slate-100 dark:border-slate-800 pt-3">
+          <div className="min-w-0 border-t border-slate-100 pt-2 dark:border-slate-800 xl:border-t-0 xl:pt-0">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                 Folders
               </span>
               <button
                 type="button"
-                onClick={() => setIsAddingFolder(v => !v)}
+                onClick={() => { setIsFolderPickerOpen(false); setIsAddingFolder(v => !v); }}
                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
               >
                 <FolderPlus className="h-3 w-3" /> Add
@@ -1620,105 +1865,52 @@ export const WorkspacesPage: React.FC = () => {
               </form>
             )}
 
-            <div className="mt-2 space-y-1">
+            <div className="relative mt-1.5">
               <button
                 type="button"
-                onClick={() => setActiveFolderFilter('__all__')}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                  activeFolderFilter === '__all__'
-                    ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
+                aria-expanded={isFolderPickerOpen}
+                aria-controls="workspace-folder-list"
+                onClick={() => { setIsWorkspacePickerOpen(false); setIsFolderPickerOpen(open => !open); }}
+                className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5 text-left text-[11px] transition hover:border-blue-300 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 dark:border-slate-700 dark:bg-slate-900/70 dark:hover:bg-slate-900"
               >
-                <span className="inline-flex items-center gap-2">
-                  <Layers className="h-3.5 w-3.5" /> All Papers
+                <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <span className="min-w-0 flex-1 truncate font-semibold text-slate-700 dark:text-slate-200">
+                  {activeFolderFilter === '__all__' ? 'All Papers' : activeFolderFilter === '__unfiled__' ? 'Unfiled' : folderNameById.get(activeFolderFilter) || 'Folder'}
                 </span>
-                <span className="text-[10px] font-bold">{activeWorkspacePapers.length}</span>
+                <span className="shrink-0 text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                  {activeFolderFilter === '__all__' ? activeWorkspacePapers.length : activeFolderFilter === '__unfiled__' ? folderCounts.unfiled : folderCounts.counts[activeFolderFilter] || 0}
+                </span>
+                <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-slate-500 transition-transform ${isFolderPickerOpen ? 'rotate-180' : ''}`} />
               </button>
-
-              {folderItems.map(folder => (
-                <div
-                  key={folder.id}
-                  className={`group flex items-center justify-between rounded-lg px-2 py-1 text-xs transition ${
-                    activeFolderFilter === folder.id
-                      ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                  }`}
-                >
-                  {renamingFolderId === folder.id ? (
-                    <form
-                      onSubmit={e => {
-                        e.preventDefault();
-                        void handleConfirmRenameFolder(folder.id);
-                      }}
-                      className="flex flex-1 items-center gap-1"
-                    >
-                      <input
-                        type="text"
-                        value={renameFolderText}
-                        onChange={e => setRenameFolderText(e.target.value)}
-                        autoFocus
-                        className="h-6 min-w-0 flex-1 rounded border border-blue-400 bg-white dark:bg-slate-900 px-1.5 text-[11px] text-slate-900 dark:text-white outline-none"
-                      />
-                      <button type="submit" className="text-emerald-600 hover:text-emerald-700" aria-label="Save folder name">
-                        <Check className="h-3.5 w-3.5" />
-                      </button>
-                      <button type="button" onClick={() => setRenamingFolderId(null)} className="text-slate-400" aria-label="Cancel rename">
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </form>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setActiveFolderFilter(folder.id)}
-                        className="inline-flex flex-1 items-center gap-2 min-w-0 text-left py-0.5"
-                      >
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                        <span className="truncate">{folder.name}</span>
-                      </button>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <div className="hidden group-hover:flex items-center gap-0.5">
-                          <button
-                            type="button"
-                            onClick={() => { setRenamingFolderId(folder.id); setRenameFolderText(folder.name); }}
-                            title="Rename folder"
-                            aria-label={`Rename folder ${folder.name}`}
-                            className="p-0.5 text-slate-400 hover:text-blue-600"
-                          >
-                            <Edit3 className="h-3 w-3" />
+              {isFolderPickerOpen && (
+                <div id="workspace-folder-list" role="group" aria-label="Choose a folder" className="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                  <button type="button" aria-pressed={activeFolderFilter === '__all__'} onClick={() => { setActiveFolderFilter('__all__'); setIsFolderPickerOpen(false); }} className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs ${activeFolderFilter === '__all__' ? 'bg-blue-50 font-semibold text-blue-700 dark:bg-blue-950/50 dark:text-blue-300' : 'text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800'}`}>
+                    <span className="inline-flex min-w-0 items-center gap-2"><Layers className="h-3.5 w-3.5 shrink-0" /><span className="truncate">All Papers</span></span><span className="text-[10px] font-bold">{activeWorkspacePapers.length}</span>
+                  </button>
+                  {folderItems.map(folder => (
+                    <div key={folder.id} className={`flex items-center gap-1 rounded-lg ${activeFolderFilter === folder.id ? 'bg-blue-50 dark:bg-blue-950/50' : 'hover:bg-slate-50 dark:hover:bg-slate-800'}`}>
+                      {renamingFolderId === folder.id ? (
+                        <form onSubmit={e => { e.preventDefault(); void handleConfirmRenameFolder(folder.id); }} className="flex min-w-0 flex-1 items-center gap-1 p-1">
+                          <input type="text" value={renameFolderText} onChange={e => setRenameFolderText(e.target.value)} autoFocus className="h-7 min-w-0 flex-1 rounded border border-blue-400 bg-white px-1.5 text-[11px] text-slate-900 outline-none dark:bg-slate-900 dark:text-white" />
+                          <button type="submit" className="text-emerald-600" aria-label="Save folder name"><Check className="h-3.5 w-3.5" /></button>
+                          <button type="button" onClick={() => setRenamingFolderId(null)} className="text-slate-400" aria-label="Cancel rename"><X className="h-3.5 w-3.5" /></button>
+                        </form>
+                      ) : (
+                        <>
+                          <button type="button" aria-pressed={activeFolderFilter === folder.id} onClick={() => { setActiveFolderFilter(folder.id); setIsFolderPickerOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 dark:text-slate-200">
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" /><span className="min-w-0 flex-1 truncate">{folder.name}</span><span className="text-[10px] font-bold">{folderCounts.counts[folder.id] || 0}</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleSafeDeleteFolder(folder)}
-                            title="Delete folder (moves papers to Unfiled)"
-                            aria-label={`Delete folder ${folder.name}`}
-                            className="p-0.5 text-slate-400 hover:text-rose-600"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                        <span className="text-[10px] font-bold pl-1">{folderCounts.counts[folder.id] || 0}</span>
-                      </div>
-                    </>
-                  )}
+                          <button type="button" onClick={() => { setRenamingFolderId(folder.id); setRenameFolderText(folder.name); }} title="Rename folder" aria-label={`Rename folder ${folder.name}`} className="rounded p-1 text-slate-400 hover:text-blue-600"><Edit3 className="h-3 w-3" /></button>
+                          <button type="button" onClick={() => void handleSafeDeleteFolder(folder)} title="Delete folder (moves papers to Unfiled)" aria-label={`Delete folder ${folder.name}`} className="mr-1 rounded p-1 text-slate-400 hover:text-rose-600"><Trash2 className="h-3 w-3" /></button>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                  <button type="button" aria-pressed={activeFolderFilter === '__unfiled__'} onClick={() => { setActiveFolderFilter('__unfiled__'); setIsFolderPickerOpen(false); }} className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs ${activeFolderFilter === '__unfiled__' ? 'bg-blue-50 font-semibold text-blue-700 dark:bg-blue-950/50 dark:text-blue-300' : 'text-slate-600 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800'}`}>
+                    <span className="inline-flex items-center gap-2"><FileText className="h-3.5 w-3.5" />Unfiled</span><span className="text-[10px] font-bold">{folderCounts.unfiled}</span>
+                  </button>
                 </div>
-              ))}
-
-              <button
-                type="button"
-                onClick={() => setActiveFolderFilter('__unfiled__')}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                  activeFolderFilter === '__unfiled__'
-                    ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
-                    : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <FileText className="h-3.5 w-3.5" /> Unfiled
-                </span>
-                <span className="text-[10px] font-bold">{folderCounts.unfiled}</span>
-              </button>
+              )}
             </div>
           </div>
 
@@ -1753,13 +1945,13 @@ export const WorkspacesPage: React.FC = () => {
         {/* ════════════════════════════════════════════════════════════════ */}
         {/* 2. CENTER: STRUCTURED PROJECT WORKBENCH                          */}
         {/* ════════════════════════════════════════════════════════════════ */}
-        <div className="min-w-0 space-y-4">
+        <div className={`min-w-0 ${mobilePanel === 'workspace' ? 'flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5' : 'hidden'} xl:contents`}>
 
           {/* Project Summary & Command Header */}
-          <section className={`rg-glass-elevated rounded-2xl border-l-4 ${activeColor.border} p-4 sm:p-5`}>
+          <section className={`rg-glass-elevated min-w-0 rounded-2xl border-l-4 ${activeColor.border} p-2.5 sm:p-3 xl:col-start-2 xl:row-start-1`}>
             {isEditingProject ? (
               <form onSubmit={e => void handleSaveEditProject(e)} className="space-y-3">
-                <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid gap-2 sm:grid-cols-2">
                   <input
                     type="text"
                     required
@@ -1808,155 +2000,54 @@ export const WorkspacesPage: React.FC = () => {
                 </div>
               </form>
             ) : (
-              <div className="space-y-3">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
-                        {activeWorkspace.name}
-                      </h2>
-                      <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${activeColor.badge}`}>
-                        {activeFolderFilter === '__all__'
-                          ? 'All Papers'
-                          : activeFolderFilter === '__unfiled__'
-                            ? 'Unfiled'
-                            : folderNameById.get(activeFolderFilter) || 'Folder'}
-                      </span>
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        activeWorkspace.isBackendSynced
-                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                      }`}>
-                        {activeWorkspace.isBackendSynced ? 'Cloud Synced' : 'Browser Workspace'}
-                      </span>
-                      {workspaceBundleLoading && (
-                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-blue-600 dark:text-blue-400">
-                          <LoaderCircle className="h-3 w-3 animate-spin" /> Loading workspace...
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      {activeWorkspace.description || 'Structured research workspace for organizing papers, folders, milestones, notes, and grounded Q&A.'}
-                    </p>
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                    <h2 className="truncate text-base font-extrabold tracking-tight text-slate-900 dark:text-white">{activeWorkspace.name}</h2>
+                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${activeColor.badge}`}>
+                      {activeFolderFilter === '__all__' ? 'All Papers' : activeFolderFilter === '__unfiled__' ? 'Unfiled' : folderNameById.get(activeFolderFilter) || 'Folder'}
+                    </span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${activeWorkspace.isBackendSynced ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
+                      {activeWorkspace.isBackendSynced ? 'Cloud Synced' : 'Browser Workspace'}
+                    </span>
                   </div>
-
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void updateWorkspaceMeta(activeWorkspace.id, { pinned: !activeWorkspace.pinned }).catch(() => undefined)}
-                      title={activeWorkspace.pinned ? 'Unpin workspace' : 'Pin workspace'}
-                      className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition ${
-                        activeWorkspace.pinned
-                          ? 'border-amber-300 bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-amber-500'
-                      }`}
-                    >
-                      <Pin className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleStartEditProject}
-                      title="Edit workspace details"
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:border-blue-300 hover:text-blue-600"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportMarkdown}
-                      title="Export workspace dossier (.md)"
-                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-300"
-                    >
-                      <Download className="h-3.5 w-3.5" /> .md
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportBibtex}
-                      disabled={activeWorkspacePapers.length === 0}
-                      title="Export workspace BibTeX (.bib)"
-                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-300 disabled:opacity-45"
-                    >
-                      .bib
-                    </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button type="button" onClick={() => void updateWorkspaceMeta(activeWorkspace.id, { pinned: !activeWorkspace.pinned }).catch(() => undefined)} title={activeWorkspace.pinned ? 'Unpin workspace' : 'Pin workspace'} className={`inline-flex h-7 w-7 items-center justify-center rounded-lg border transition ${activeWorkspace.pinned ? 'border-amber-300 bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:text-amber-400' : 'border-slate-200 text-slate-400 hover:text-amber-500 dark:border-slate-700'}`}><Pin className="h-3 w-3" /></button>
+                    <button type="button" onClick={handleStartEditProject} title="Edit workspace details" className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-blue-300 hover:text-blue-600 dark:border-slate-700 dark:text-slate-300"><Edit3 className="h-3 w-3" /></button>
+                    <button type="button" onClick={handleExportMarkdown} title="Export workspace dossier (.md)" className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 px-2 text-[10px] font-semibold text-slate-700 hover:border-blue-300 dark:border-slate-700 dark:text-slate-200"><Download className="h-3 w-3" />.md</button>
+                    <button type="button" onClick={handleExportBibtex} disabled={activeWorkspacePapers.length === 0} title="Export workspace BibTeX (.bib)" className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 px-2 text-[10px] font-semibold text-slate-700 hover:border-blue-300 disabled:opacity-45 dark:border-slate-700 dark:text-slate-200">.bib</button>
                   </div>
                 </div>
-
-                {/* Project Metrics + Progress Bar */}
-                <div className="grid gap-3 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 sm:grid-cols-[1fr_210px] sm:items-center">
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-white dark:bg-slate-800 px-2.5 py-1 text-slate-700 dark:text-slate-200 shadow-2xs">
-                      <FileText className="h-3 w-3 text-blue-600 dark:text-blue-400" />
-                      {workspaceStats.total} papers
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 dark:bg-blue-950/60 px-2.5 py-1 text-blue-700 dark:text-blue-300">
-                      <Database className="h-3 w-3" />
-                      {workspaceStats.vectorCount}/{workspaceStats.total} vector
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1 text-emerald-700 dark:text-emerald-300">
-                      <Network className="h-3 w-3" />
-                      {workspaceStats.graphCount}/{workspaceStats.total} graph
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 dark:bg-violet-950/60 px-2.5 py-1 text-violet-700 dark:text-violet-300">
-                      <BookOpen className="h-3 w-3" />
-                      {workspaceStats.readingCount} reading
-                    </span>
+                <div className="flex min-w-0 items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  <p className="min-w-0 flex-1 truncate" title={activeWorkspace.description || undefined}>
+                    {activeWorkspace.description || 'Structured research workspace for organizing papers, folders, milestones, notes, and grounded Q&A.'}
+                  </p>
+                  {workspaceBundleLoading && <span className="inline-flex shrink-0 items-center gap-1 text-blue-600 dark:text-blue-400"><LoaderCircle className="h-3 w-3 animate-spin" />Loading</span>}
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl border border-slate-100 bg-slate-50/70 px-2 py-1.5 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-white px-2 py-0.5 text-slate-700 shadow-2xs dark:bg-slate-800 dark:text-slate-200"><FileText className="h-3 w-3 text-blue-600 dark:text-blue-400" />{workspaceStats.total} papers</span>
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-blue-50 px-2 py-0.5 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300"><Database className="h-3 w-3" />{workspaceStats.vectorCount}/{workspaceStats.total} vector</span>
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"><Network className="h-3 w-3" />{workspaceStats.graphCount}/{workspaceStats.total} graph</span>
                   </div>
-
-                  <div>
-                    <div className="mb-1 flex items-center justify-between text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
-                      <span>Reading Progress</span>
-                      <span>{workspaceStats.completedCount}/{workspaceStats.total} ({workspaceStats.progressPct}%)</span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-blue-600 to-emerald-500 transition-all duration-300"
-                        style={{ width: `${workspaceStats.progressPct}%` }}
-                      />
-                    </div>
+                  <div className="flex min-w-[118px] flex-1 flex-col gap-0.5 sm:max-w-[170px]">
+                    <div className="flex items-center justify-between text-[9px] font-semibold text-slate-500 dark:text-slate-400"><span>Reading {workspaceStats.readingCount}</span><span>{workspaceStats.completedCount}/{workspaceStats.total} ({workspaceStats.progressPct}%)</span></div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><div className="h-full rounded-full bg-gradient-to-r from-blue-600 to-emerald-500 transition-all duration-300" style={{ width: `${workspaceStats.progressPct}%` }} /></div>
                   </div>
                 </div>
-
-                {/* Action Row */}
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
                   <button
                     type="button"
                     onClick={() => {
-                      setTargetUploadFolderId(
-                        activeFolderFilter !== '__all__' && activeFolderFilter !== '__unfiled__' ? activeFolderFilter : '',
-                      );
+                      setTargetUploadFolderId(activeFolderFilter !== '__all__' && activeFolderFilter !== '__unfiled__' ? activeFolderFilter : '');
                       setAddTab('upload');
                       setIsAddModalOpen(true);
                     }}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-bold text-white shadow-xs transition hover:bg-blue-700"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    Upload / Add Papers
-                  </button>
-                  <button
-                    type="button"
-                    disabled={activeWorkspacePapers.length < 2 && selectedIds.length < 2}
-                    onClick={handleComparePapersFromWorkspace}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/40 px-3 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <GitCompare className="h-3.5 w-3.5" />
-                    Compare {selectedIds.length >= 2 ? `(${selectedIds.length})` : ''}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActivePage('graph')}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 px-3 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
-                  >
-                    <Network className="h-3.5 w-3.5" />
-                    Project Graph
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActivePage('literature')}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-purple-200 dark:border-purple-800/60 bg-purple-50 dark:bg-purple-950/40 px-3 text-xs font-semibold text-purple-800 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/50"
-                  >
-                    <BookOpen className="h-3.5 w-3.5" />
-                    Lit Review
-                  </button>
+                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-blue-600 px-2.5 text-[10px] font-bold text-white shadow-xs transition hover:bg-blue-700"
+                  ><Upload className="h-3 w-3" />Upload / Add Papers</button>
+                  <button type="button" disabled={activeWorkspacePapers.length < 2 && selectedIds.length < 2} onClick={handleComparePapersFromWorkspace} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50"><GitCompare className="h-3 w-3" />Compare {selectedIds.length >= 2 ? `(${selectedIds.length})` : ''}</button>
+                  <button type="button" onClick={() => setActivePage('graph')} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50"><Network className="h-3 w-3" />Project Graph</button>
+                  <button type="button" onClick={() => setActivePage('literature')} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-purple-200 bg-purple-50 px-2 text-[10px] font-semibold text-purple-800 hover:bg-purple-100 dark:border-purple-800/60 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50"><BookOpen className="h-3 w-3" />Lit Review</button>
                 </div>
               </div>
             )}
@@ -1972,6 +2063,7 @@ export const WorkspacesPage: React.FC = () => {
           </section>
 
           {/* SPLIT-TOP DEEP PAPER EXAMINER */}
+          <div className="min-w-0 flex min-h-0 flex-1 flex-col gap-3 xl:col-span-2 xl:col-start-1 xl:row-start-2">
           {examinedPaper && (
             <section
               aria-label="Paper examiner"
@@ -2346,7 +2438,7 @@ export const WorkspacesPage: React.FC = () => {
           )}
 
           {/* PAPERS ORGANIZATION CONTAINER (CARDS / BOARD / MATRIX) */}
-          <section className="rg-glass-elevated rounded-2xl overflow-hidden">
+          <section className="rg-glass-elevated flex min-h-0 flex-1 flex-col overflow-hidden xl:col-span-2">
             <div className="flex flex-col gap-3 border-b border-slate-100 dark:border-slate-800 p-4 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-wrap items-center gap-1">
                 {([
@@ -2451,6 +2543,7 @@ export const WorkspacesPage: React.FC = () => {
               </div>
             )}
 
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             {filteredWorkspacePapers.length === 0 ? (
               <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
                 <span className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
@@ -2507,7 +2600,7 @@ export const WorkspacesPage: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => openExaminer(paper, 'overview')}
-                                className="text-left text-xs font-bold leading-snug text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 line-clamp-2"
+                                className="min-w-0 break-words text-left text-xs font-bold leading-snug text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400"
                               >
                                 {paper.title}
                               </button>
@@ -2602,12 +2695,14 @@ export const WorkspacesPage: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => openExaminer(paper, 'overview')}
-                              className="text-left font-bold text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 line-clamp-1"
+                              className="max-w-full break-words text-left font-bold text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400"
                             >
                               {paper.title}
                             </button>
                             <span className="block truncate text-[10.5px] text-slate-500 dark:text-slate-400">
-                              {paper.authors.slice(0, 2).join(', ')}{paper.venue ? ` · ${paper.venue}` : ''}
+                              {paper.authors.join(', ')}{paper.venue ? ` · ${paper.venue}` : ''}
+                              {paper.doi ? ` · DOI ${paper.doi}` : ''}
+                              {paper.localFileName ? ` · ${paper.localFileName}` : ''}
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">{paper.year || '—'}</td>
@@ -2653,7 +2748,7 @@ export const WorkspacesPage: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={() => void removePaperFromWorkspaceState(paper.id)}
+                              onClick={() => void removePaperFromWorkspaceState(paper.id).catch(() => undefined)}
                               className="text-slate-400 hover:text-rose-600"
                               title="Remove from workspace"
                             >
@@ -2685,13 +2780,13 @@ export const WorkspacesPage: React.FC = () => {
                   return (
                     <article
                       key={paper.id}
-                      className={`p-4 transition ${
+                      className={`p-3 transition ${
                         isExamined
                           ? 'bg-blue-50/40 dark:bg-blue-950/20'
                           : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
                       }`}
                     >
-                      <div className="flex items-start gap-3">
+                      <div className="flex items-start gap-2">
                         <input
                           type="checkbox"
                           checked={isSelected}
@@ -2700,11 +2795,11 @@ export const WorkspacesPage: React.FC = () => {
                           className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex flex-wrap items-start gap-2">
                             <button
                               type="button"
                               onClick={() => openExaminer(paper, 'overview')}
-                              className="text-left text-[13.5px] font-bold leading-snug text-slate-900 dark:text-white hover:text-blue-700 dark:hover:text-blue-400"
+                              className="min-w-0 flex-1 break-words text-left text-[13.5px] font-bold leading-snug text-slate-900 dark:text-white hover:text-blue-700 dark:hover:text-blue-400"
                             >
                               {paper.title}
                             </button>
@@ -2734,9 +2829,10 @@ export const WorkspacesPage: React.FC = () => {
                           </div>
 
                           <p className="mt-1 text-[11.5px] text-slate-500 dark:text-slate-400">
-                            {paper.authors.length ? paper.authors.slice(0, 3).join(', ') + (paper.authors.length > 3 ? ' et al.' : '') : 'Authors unavailable'}
+                            {paper.authors.length ? paper.authors.join(', ') : 'Authors unavailable'}
                             {paper.year ? ` · ${paper.year}` : ''}
                             {paper.venue ? ` · ${paper.venue}` : ''}
+                            {paper.doi ? ` · DOI ${paper.doi}` : ''}
                           </p>
 
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -2761,7 +2857,7 @@ export const WorkspacesPage: React.FC = () => {
                               </span>
                             )}
                             {(paper.accessType === 'private_upload' || paper.localUpload) && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 dark:bg-violet-950/60 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                              <span className="inline-flex max-w-full items-center gap-1 break-all rounded-full bg-violet-50 dark:bg-violet-950/60 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
                                 <FileUp className="h-3 w-3" /> Private Upload{paper.localFileName ? `: ${paper.localFileName}` : ''}
                               </span>
                             )}
@@ -2782,11 +2878,11 @@ export const WorkspacesPage: React.FC = () => {
                             )}
                           </div>
 
-                          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => openExaminer(paper, 'overview')}
-                              className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition ${
+                              className={`inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[10.5px] font-semibold transition ${
                                 isExamined
                                   ? 'bg-blue-600 text-white'
                                   : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-300'
@@ -2803,7 +2899,7 @@ export const WorkspacesPage: React.FC = () => {
                                 setSelectedIds([paper.id]);
                                 void handleSendChat(`Summarize the core contributions, methods, and key findings of "${paper.title}".`, [paper.id]);
                               }}
-                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-violet-200 dark:border-violet-800/60 bg-violet-50 dark:bg-violet-950/40 px-2.5 text-[11px] font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/50"
+                              className="inline-flex h-6 items-center gap-1 rounded-lg border border-violet-200 dark:border-violet-800/60 bg-violet-50 dark:bg-violet-950/40 px-2 text-[10.5px] font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/50"
                             >
                               <MessageSquare className="h-3 w-3" />
                               Ask AI
@@ -2817,7 +2913,7 @@ export const WorkspacesPage: React.FC = () => {
                                     ? handleRetryPrivateIngestion(paper)
                                     : handleStartIngestionForPaper(paper))
                                 }
-                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/40 px-2.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 disabled:opacity-60"
+                                className="inline-flex h-6 items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/40 px-2 text-[10.5px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 disabled:opacity-60"
                               >
                                 <Database className="h-3 w-3" />
                                 {ingestingPaperId === paper.id
@@ -2832,16 +2928,16 @@ export const WorkspacesPage: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => { setSelectedPaperId(paper.id); setActivePage('details'); }}
-                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                              className="inline-flex h-6 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2 text-[10.5px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                             >
                               Full Details <ArrowUpRight className="h-3 w-3" />
                             </button>
                             <button
                               type="button"
-                              onClick={() => void removePaperFromWorkspaceState(paper.id)}
+                              onClick={() => void removePaperFromWorkspaceState(paper.id).catch(() => undefined)}
                               title="Remove paper from this workspace"
                               aria-label={`Remove ${paper.title} from workspace`}
-                              className="ml-auto inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 dark:hover:text-rose-400"
+                              className="ml-auto inline-flex h-6 items-center gap-1 rounded-lg px-2 text-[10.5px] text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 dark:hover:text-rose-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -2853,15 +2949,28 @@ export const WorkspacesPage: React.FC = () => {
                 })}
               </div>
             )}
+            </div>
           </section>
+          </div>
         </div>
 
         {/* ════════════════════════════════════════════════════════════════ */}
         {/* 3. RIGHT COLUMN: PERSISTENT CHATBOT, MILESTONES & NOTES          */}
         {/* ════════════════════════════════════════════════════════════════ */}
-        <aside className="rg-glass-elevated flex flex-col rounded-2xl overflow-hidden xl:sticky xl:top-[84px] xl:h-[calc(100vh-116px)] min-h-[560px]">
-          <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 px-3 py-2.5 shrink-0">
-            <div className="flex items-center gap-1">
+        <aside className={`rg-glass-elevated flex min-h-0 flex-col overflow-hidden rounded-2xl xl:col-start-3 xl:row-span-2 xl:row-start-1 ${mobilePanel === 'chat' ? 'flex-1' : 'hidden'} xl:flex`}>
+          <div className="shrink-0 border-b border-slate-100 px-4 py-3 dark:border-slate-800">
+            <div className="mb-2 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">Research Assistant</h2>
+                <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">{activeWorkspace.name}</p>
+              </div>
+              {rightTab === 'chat' && (
+                <button type="button" onClick={() => setActivePage('chat')} className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400">
+                  Full page <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={() => setRightTab('chat')}
@@ -2899,15 +3008,6 @@ export const WorkspacesPage: React.FC = () => {
                 Notes
               </button>
             </div>
-            {rightTab === 'chat' && (
-              <button
-                type="button"
-                onClick={() => setActivePage('chat')}
-                className="inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
-              >
-                Full <ArrowUpRight className="h-3 w-3" />
-              </button>
-            )}
           </div>
 
           {rightTab === 'tasks' ? (
@@ -3130,18 +3230,107 @@ export const WorkspacesPage: React.FC = () => {
               )}
             </div>
           ) : (
-            <>
+            <div className="flex min-h-0 flex-1">
+              {isChatHistoryOpen && <aside aria-label="Workspace chat history" className="flex w-[190px] shrink-0 flex-col border-r border-slate-100 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-900/25 sm:w-[210px]">
+                <div className="shrink-0 border-b border-slate-100 p-3 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">Chats</h3>
+                      <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">{workspaceSessions.length} in this workspace</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleNewChatSession()}
+                      title="Start a new chat in this workspace"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-sm transition hover:bg-blue-700"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span className="sr-only">New chat</span>
+                    </button>
+                  </div>
+                  <label className="mt-3 flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 text-slate-400 dark:border-slate-700 dark:bg-slate-900">
+                    <Search className="h-3.5 w-3.5 shrink-0" />
+                    <input
+                      value={chatSessionSearch}
+                      onChange={event => setChatSessionSearch(event.target.value)}
+                      placeholder="Find a chat"
+                      aria-label="Search workspace chats"
+                      className="min-w-0 flex-1 bg-transparent text-[11px] text-slate-700 outline-none placeholder:text-slate-400 dark:text-slate-200"
+                    />
+                  </label>
+                </div>
+                <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2 scrollbar-thin">
+                  {filteredWorkspaceSessions.length === 0 ? (
+                    <div className="px-2 py-5 text-center text-[10.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      {workspaceSessions.length ? 'No chats match your search.' : 'Your workspace chats will appear here.'}
+                    </div>
+                  ) : filteredWorkspaceSessions.map(session => (
+                    <div key={session.id} className={`group relative rounded-lg transition ${session.id === activeSessionId ? 'bg-blue-100/80 ring-1 ring-blue-200 dark:bg-blue-950/50 dark:ring-blue-900' : 'hover:bg-white dark:hover:bg-slate-800/70'}`}>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectChatSession(session.id)}
+                        aria-current={session.id === activeSessionId ? 'page' : undefined}
+                        className="block w-full min-w-0 px-2.5 py-2 pr-14 text-left"
+                      >
+                        <span className={`block truncate text-[11px] font-semibold ${session.id === activeSessionId ? 'text-blue-800 dark:text-blue-200' : 'text-slate-700 dark:text-slate-200'}`}>
+                          {session.pinned ? '★ ' : ''}{session.title || 'New chat'}
+                        </span>
+                        <span className="mt-0.5 block truncate text-[9.5px] text-slate-400">
+                          {(() => {
+                            const date = session.updatedAt || session.createdAt;
+                            return date && Number.isFinite(Date.parse(date))
+                              ? new Date(date).toLocaleDateString([], { month: 'short', day: 'numeric' })
+                              : 'Workspace chat';
+                          })()}
+                        </span>
+                      </button>
+                      <div className="absolute right-1 top-1.5 flex items-center gap-0.5 opacity-60 transition group-hover:opacity-100 group-focus-within:opacity-100">
+                        <button
+                          type="button"
+                          aria-label={`Rename ${session.title}`}
+                          title="Rename chat"
+                          onClick={() => { handleSelectChatSession(session.id); setEditingSessionId(session.id); setEditingSessionTitle(session.title); }}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-white hover:text-blue-600 dark:hover:bg-slate-700"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete ${session.title}`}
+                          title="Delete chat"
+                          onClick={() => void handleDeleteChatSession(session.id)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-white hover:text-rose-600 dark:hover:bg-slate-700"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </aside>}
+              <div className="flex min-w-0 flex-1 flex-col">
               {/* Persistent Chat Session Selector Bar */}
               <div className="border-b border-slate-100 dark:border-slate-800 px-3 py-2 space-y-2 shrink-0 bg-slate-50/50 dark:bg-slate-900/30">
                 <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label={isChatHistoryOpen ? 'Close chat history' : 'Open chat history'}
+                    aria-expanded={isChatHistoryOpen}
+                    title={isChatHistoryOpen ? 'Close chat history' : 'Open chat history'}
+                    onClick={() => setIsChatHistoryOpen(open => !open)}
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:border-blue-300 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-blue-400"
+                  >
+                    {isChatHistoryOpen ? <PanelLeftClose className="h-3.5 w-3.5" /> : <PanelLeftOpen className="h-3.5 w-3.5" />}
+                  </button>
                   {editingSessionId && editingSessionId === activeSessionId ? (
                     <form
                       onSubmit={e => {
                         e.preventDefault();
                         if (editingSessionTitle.trim()) {
-                          void updateChatSessionInWorkspace(activeWorkspaceId, activeSessionId, { title: editingSessionTitle.trim() });
+                          void updateChatSessionInWorkspace(activeWorkspaceId, activeSessionId, { title: editingSessionTitle.trim() })
+                            .then(() => setEditingSessionId(null))
+                            .catch(error => setChatHistoryError(error instanceof Error ? error.message : 'Could not rename this chat.'));
                         }
-                        setEditingSessionId(null);
                       }}
                       className="flex flex-1 items-center gap-1"
                     >
@@ -3157,22 +3346,12 @@ export const WorkspacesPage: React.FC = () => {
                     </form>
                   ) : (
                     <>
-                      <select
-                        aria-label="Workspace chat session"
-                        value={activeSessionId}
-                        onChange={e => setActiveChatSessionByWorkspace(prev => ({ ...prev, [activeWorkspaceId]: e.target.value }))}
-                        className="h-7 flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-[11px] font-semibold text-slate-800 dark:text-slate-100 outline-none"
-                      >
-                        {workspaceSessions.length === 0 ? (
-                          <option value="">New Chat Session</option>
-                        ) : (
-                          workspaceSessions.map(s => (
-                            <option key={s.id} value={s.id}>
-                              {s.pinned ? '★ ' : ''}{s.title}
-                            </option>
-                          ))
-                        )}
-                      </select>
+                      <div className="flex h-7 min-w-0 flex-1 items-center rounded-lg border border-slate-200 bg-white px-2 dark:border-slate-700 dark:bg-slate-900">
+                        <MessageSquare className="mr-1.5 h-3 w-3 shrink-0 text-blue-500" />
+                        <span className="truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                          {workspaceSessions.find(session => session.id === activeSessionId)?.title || 'New chat'}
+                        </span>
+                      </div>
                       {activeSessionId && (
                         <>
                           <button
@@ -3191,7 +3370,7 @@ export const WorkspacesPage: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            onClick={() => void deleteChatSessionInWorkspace(activeWorkspaceId, activeSessionId)}
+                            onClick={() => void handleDeleteChatSession(activeSessionId)}
                             title="Delete session"
                             className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-500"
                           >
@@ -3202,7 +3381,7 @@ export const WorkspacesPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => void handleNewChatSession()}
-                        title="Start new persistent chat session"
+                        title="Start new chat"
                         className="inline-flex h-7 items-center gap-1 rounded-lg bg-blue-600 px-2 text-[10.5px] font-bold text-white hover:bg-blue-700"
                       >
                         <Plus className="h-3 w-3" /> New
@@ -3257,7 +3436,7 @@ export const WorkspacesPage: React.FC = () => {
               )}
 
               {/* Chat Message List */}
-              <div className="flex-1 space-y-3 overflow-y-auto p-3.5 scrollbar-thin">
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
                 {chatHistoryLoading ? (
                   <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
                     <LoaderCircle className="h-4 w-4 animate-spin text-blue-600" /> Loading chat history...
@@ -3289,13 +3468,13 @@ export const WorkspacesPage: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  activeChatMessages.map(msg => {
+                  activeChatMessages.map((msg, msgIndex) => {
                     const isUser = msg.sender === 'user';
                     const isExpanded = expandedCitationsMsgId === msg.id;
                     return (
                       <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                         <div
-                          className={`max-w-[94%] rounded-2xl px-3 py-2.5 text-xs leading-relaxed ${
+                          className={`max-w-[96%] min-w-0 break-words rounded-2xl px-3 py-2.5 text-xs leading-6 ${
                             isUser
                               ? 'bg-blue-600 text-white'
                               : 'border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/70 text-slate-800 dark:text-slate-100'
@@ -3316,6 +3495,8 @@ export const WorkspacesPage: React.FC = () => {
                               >
                                 {msg.answerType === 'retrieval_only'
                                   ? 'Retrieval Only'
+                                  : msg.answerType === 'workspace_metadata'
+                                    ? 'Workspace Metadata'
                                   : msg.answerType === 'insufficient_context'
                                     ? 'Insufficient Evidence'
                                     : msg.answerType === 'error'
@@ -3329,7 +3510,11 @@ export const WorkspacesPage: React.FC = () => {
                               )}
                             </div>
                           )}
-                          <p className="whitespace-pre-wrap">{msg.content}</p>
+                          <div className="workspace-markdown max-w-full space-y-2 break-words">{renderWorkspaceMarkdown(msg.content, reference => {
+                            const citation = msg.citations?.find(item => item.sourceId === reference);
+                            if (citation) setEvidenceViewerCitation(citation);
+                            else setExpandedCitationsMsgId(msg.id);
+                          })}</div>
 
                           {!isUser && msg.relatedConcepts && msg.relatedConcepts.length > 0 && (
                             <div className="mt-2 flex flex-wrap gap-1 pt-1.5 border-t border-slate-200/70 dark:border-slate-700/70">
@@ -3351,7 +3536,7 @@ export const WorkspacesPage: React.FC = () => {
                                 onClick={() => setExpandedCitationsMsgId(isExpanded ? null : msg.id)}
                                 className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-blue-600 dark:text-blue-400"
                               >
-                                {msg.citations.length} grounded citations
+                                Evidence &amp; Sources ({msg.citations.length})
                                 {isExpanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                               </button>
                               {isExpanded && (
@@ -3359,15 +3544,21 @@ export const WorkspacesPage: React.FC = () => {
                                   {msg.citations.map(cit => {
                                     const targetPaper = activeWorkspacePapers.find(p => p.id === (cit.paperId || cit.id));
                                     return (
-                                      <div key={`${cit.id}-${cit.index}`} className="rounded-lg bg-white dark:bg-slate-800 p-2 text-[10.5px]">
+                                      <div key={`${cit.sourceId || cit.index}-${cit.id}`} className="rounded-lg bg-white dark:bg-slate-800 p-2 text-[10.5px]">
                                         <div className="flex flex-wrap items-center justify-between gap-1">
                                           <p className="font-semibold text-slate-800 dark:text-slate-200">
-                                            [S{cit.index}] {cit.title}
+                                            [{cit.sourceId || `S${cit.index}`}] {cit.title}
                                             {cit.page != null ? ` (p.${cit.page})` : cit.section ? ` · ${cit.section}` : ''}
                                           </p>
                                           {cit.accessType && (
                                             <span className="rounded bg-slate-100 dark:bg-slate-700 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-600 dark:text-slate-300">
-                                              {cit.accessType === 'private_upload'
+                                              {cit.sourceType === 'abstract'
+                                                ? 'Original Abstract'
+                                                : cit.sourceType === 'metadata'
+                                                  ? 'Verified Metadata'
+                                                  : cit.sourceType === 'graph'
+                                                    ? 'Knowledge Graph'
+                                                    : cit.accessType === 'private_upload'
                                                 ? 'Private PDF'
                                                 : cit.accessType === 'abstract_only'
                                                   ? 'Abstract'
@@ -3375,10 +3566,17 @@ export const WorkspacesPage: React.FC = () => {
                                             </span>
                                           )}
                                         </div>
-                                        <p className="mt-0.5 text-slate-500 dark:text-slate-400 line-clamp-3">
+                                        <p className="mt-0.5 whitespace-pre-wrap break-words text-slate-500 dark:text-slate-400">
                                           {cit.supportingPassage}
                                         </p>
                                         <div className="mt-1.5 flex flex-wrap items-center gap-2.5 text-[10px]">
+                                          <button
+                                            type="button"
+                                            onClick={() => setEvidenceViewerCitation(cit)}
+                                            className="font-semibold text-violet-700 dark:text-violet-300 hover:underline"
+                                          >
+                                            Open exact evidence
+                                          </button>
                                           {targetPaper && (
                                             <button
                                               type="button"
@@ -3422,6 +3620,16 @@ export const WorkspacesPage: React.FC = () => {
                         </div>
                         {!isUser && (
                           <div className="mt-1 flex items-center gap-2 px-1">
+                            {activeChatMessages.slice(0, msgIndex).reverse().find(item => item.sender === 'user') && (
+                              <button
+                                type="button"
+                                disabled={chatLoading}
+                                onClick={() => void handleSendChat(activeChatMessages.slice(0, msgIndex).reverse().find(item => item.sender === 'user')?.content)}
+                                className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-blue-600 disabled:opacity-50 dark:hover:text-blue-400"
+                              >
+                                <RefreshCw className="h-3 w-3" /> Regenerate
+                              </button>
+                            )}
                             {(msg.answerType === 'error' || msg.answerType === 'retrieval_only') && msg.retryQuestion && (
                               <button
                                 type="button"
@@ -3465,15 +3673,15 @@ export const WorkspacesPage: React.FC = () => {
                   e.preventDefault();
                   void handleSendChat();
                 }}
-                className="border-t border-slate-100 dark:border-slate-800 p-3 shrink-0"
+                className="shrink-0 border-t border-slate-100 p-4 dark:border-slate-800 sm:p-5"
               >
-                <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-1.5 focus-within:border-blue-500">
+                <div className="flex min-h-12 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2 focus-within:border-blue-500 dark:border-slate-700 dark:bg-slate-900">
                   <input
                     type="text"
                     value={chatPrompt}
                     onChange={e => setChatPrompt(e.target.value)}
                     placeholder={`Ask about ${activeWorkspace.name}...`}
-                    className="min-w-0 flex-1 bg-transparent px-2 text-xs text-slate-900 dark:text-white outline-none placeholder:text-slate-400"
+                    className="min-w-0 flex-1 bg-transparent px-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
                   />
                   {chatLoading ? (
                     <button
@@ -3496,7 +3704,8 @@ export const WorkspacesPage: React.FC = () => {
                   )}
                 </div>
               </form>
-            </>
+              </div>
+            </div>
           )}
         </aside>
       </div>
@@ -3833,6 +4042,66 @@ export const WorkspacesPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <AnimatePresence>
+        {evidenceViewerCitation && (
+          <>
+            <motion.button
+              type="button"
+              aria-label="Close evidence viewer"
+              onClick={() => setEvidenceViewerCitation(null)}
+              initial={{ opacity: reduceEvidenceMotion ? 1 : 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: reduceEvidenceMotion ? 1 : 0 }}
+              className="fixed inset-0 z-[100] cursor-default bg-slate-950/35 backdrop-blur-[2px] dark:bg-slate-950/65"
+            />
+            <motion.aside
+              ref={evidenceDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="evidence-viewer-title"
+              initial={reduceEvidenceMotion ? false : { x: 40, opacity: 0.7 }}
+              animate={{ x: 0, opacity: 1 }}
+              exit={reduceEvidenceMotion ? { opacity: 1 } : { x: 40, opacity: 0.7 }}
+              transition={reduceEvidenceMotion ? { duration: 0 } : { type: 'spring', stiffness: 360, damping: 34 }}
+              className="fixed inset-y-0 right-0 z-[101] flex w-full max-w-2xl flex-col border-l border-white/70 bg-white/90 shadow-2xl backdrop-blur-2xl dark:border-white/10 dark:bg-slate-950/90"
+            >
+              <header className="flex items-start justify-between gap-4 border-b border-slate-200/70 p-5 dark:border-slate-800">
+                <div className="min-w-0">
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                    <span className="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-violet-700 dark:border-violet-400/20 dark:bg-violet-500/10 dark:text-violet-300">
+                      {evidenceViewerCitation.sourceType === 'abstract' ? 'Original abstract' : evidenceViewerCitation.sourceType === 'metadata' ? 'Verified metadata' : evidenceViewerCitation.sourceType === 'graph' ? 'Knowledge graph' : 'Full-text passage'}
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-500">[{evidenceViewerCitation.sourceId || `S${evidenceViewerCitation.index}`}]</span>
+                  </div>
+                  <h2 id="evidence-viewer-title" className="truncate text-base font-bold text-slate-900 dark:text-white">{evidenceViewerCitation.title}</h2>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {evidenceViewerCitation.page != null ? `Page ${evidenceViewerCitation.page}` : ''}
+                    {evidenceViewerCitation.section ? `${evidenceViewerCitation.page != null ? ' · ' : ''}${evidenceViewerCitation.section}` : ''}
+                  </p>
+                </div>
+                <button
+                  ref={evidenceCloseButtonRef}
+                  type="button"
+                  onClick={() => setEvidenceViewerCitation(null)}
+                  aria-label="Close evidence viewer"
+                  className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-slate-200 bg-white/70 text-slate-600 transition hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 motion-reduce:transition-none"
+                ><X className="h-4 w-4" /></button>
+              </header>
+              <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-7">
+                <p className="mb-3 text-[11px] font-bold uppercase tracking-[0.12em] text-slate-500">Exact source text</p>
+                <pre className="whitespace-pre-wrap break-words rounded-2xl border border-amber-200/70 bg-amber-50/70 p-4 text-sm leading-7 text-slate-800 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)] dark:border-amber-300/10 dark:bg-amber-400/5 dark:text-slate-100">{evidenceViewerCitation.supportingPassage || 'The referenced source passage is unavailable.'}</pre>
+                <p className="mt-3 text-[11px] leading-5 text-slate-500 dark:text-slate-400">This is the exact evidence text returned for this answer. Abstract evidence is not full-text evidence.</p>
+              </div>
+              <footer className="flex flex-wrap items-center gap-2 border-t border-slate-200/70 p-4 dark:border-slate-800">
+                {evidencePaper && <button type="button" onClick={() => { setSelectedPaperId(evidencePaper.id); setActivePage('details'); setEvidenceViewerCitation(null); }} className="rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800">Open paper details</button>}
+                {evidencePaper && (evidencePaper.accessType === 'private_upload' || evidencePaper.assetId) && <button type="button" onClick={() => void handlePreviewPrivatePdf(evidencePaper)} className="rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700">Open authorized PDF preview</button>}
+                {(evidenceViewerCitation.doiUrl || evidenceViewerCitation.url) && <a href={evidenceViewerCitation.doiUrl || evidenceViewerCitation.url} target="_blank" rel="noreferrer" className="rounded-xl px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-500/10">Open publication source</a>}
+              </footer>
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

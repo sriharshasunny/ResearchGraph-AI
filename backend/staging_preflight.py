@@ -241,6 +241,7 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         "APP_ENV": _is_set("APP_ENV") or _is_set("ENVIRONMENT"),
         "SUPABASE_URL": _is_set("SUPABASE_URL"),
         "SUPABASE_PUBLISHABLE_KEY": _is_set("SUPABASE_PUBLISHABLE_KEY"),
+        "SUPABASE_DB_URL": _is_set("SUPABASE_DB_URL"),
         "CORS_ORIGINS": _is_set("CORS_ORIGINS"),
         "CHROMA_API_KEY": _is_set("CHROMA_API_KEY"),
         "CHROMA_TENANT": _is_set("CHROMA_TENANT"),

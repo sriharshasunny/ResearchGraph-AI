@@ -250,9 +250,14 @@ _GENERIC_AUTHOR_LABELS = frozenset({
     "editorial board",
     "researchgraph ai",
     "researchgraph ai authors",
+    "unknown author",
+    "publisher",
+    "pdf producer",
+    "producer",
+    "creator",
 })
 _NON_PERSON_AUTHOR_RE = re.compile(
-    r"(?:\bauthors?\b|\bteam\b|\bgroup\b|\bconsortium\b|\bcommittee\b|\beditorial\b|"
+    r"(?:\bauthors?\b|\bpublisher\b|\bproducer\b|\bcreator\b|\bteam\b|\bgroup\b|\bconsortium\b|\bcommittee\b|\beditorial\b|"
     r"\buniversity\b|\bcollege\b|\binstitute\b|\bdepartment\b|\bfaculty\b|\blaboratory\b|"
     r"\bschool\s+of\b|\bcenter\s+for\b|\bcentre\s+for\b|https?://|www\.|@|\d)",
     re.I,
@@ -289,6 +294,19 @@ def is_plausible_individual_author_name(
     if len(tokens) < min_tokens or len(tokens) > 6:
         return False
     return all(_PERSON_TOKEN_RE.match(tok) for tok in tokens)
+
+
+def is_generic_author_placeholder(candidate: str) -> bool:
+    """Return True for known generic/tool/publisher author placeholders while permitting synthetic structured names like 'Author 1'."""
+    cleaned = " ".join(str(candidate or "").replace("\u00a0", " ").split()).strip(" ,;:-•*")
+    if not cleaned:
+        return True
+    lowered = cleaned.casefold()
+    if lowered in _GENERIC_AUTHOR_LABELS or lowered.endswith(" authors"):
+        return True
+    if any(tok in lowered for tok in ("unknown author", "pdf producer", "publisher", "https://", "http://", "@")):
+        return True
+    return False
 
 
 def filter_verified_author_names(

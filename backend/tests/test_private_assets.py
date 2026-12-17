@@ -1042,3 +1042,55 @@ def test_live_supabase_private_storage_and_rls_isolation(monkeypatch):
         raise AssertionError(
             f"Live staging private Storage cleanup failed for {obj_path}: {cleanup_error}"
         ) from cleanup_error
+
+
+def test_generic_pdf_author_labels_are_rejected_while_valid_authors_survive():
+    from backend import research_routing
+
+    rejected = [
+        "ResearchGraph AI Authors",
+        "Unknown Author",
+        "Anonymous",
+        "Publisher",
+        "PDF Producer",
+        "Microsoft Word",
+    ]
+    assert private_assets.filter_verified_author_names(rejected) == []
+    assert private_assets.filter_verified_author_names(rejected, allow_single_token=True) == []
+
+    mixed = ["ResearchGraph AI Authors", "Dr. Elena Vance", "Publisher", "Marcus Chen"]
+    assert private_assets.filter_verified_author_names(mixed) == ["Dr. Elena Vance", "Marcus Chen"]
+
+    pages = [
+        {
+            "page": 1,
+            "text": (
+                "Conditional Framework for Inclusive Pedagogy\n"
+                "Dr. Elena Vance, Prof. Marcus Chen\n"
+                "Abstract\n"
+                "This conceptual article develops a conditional framework examining inclusive pedagogy across diverse classrooms.\n"
+                "1. Introduction\n"
+                "Educational equity remains central."
+            ),
+        }
+    ]
+    extracted_authors = private_assets.extract_authors_from_pdf_text(
+        pages,
+        title_hint="Conditional Framework for Inclusive Pedagogy",
+    )
+    assert extracted_authors == ["Dr. Elena Vance", "Prof. Marcus Chen"]
+    abstract_text, prov = private_assets.extract_abstract_from_pdf_pages(pages)
+    assert abstract_text is not None and "conditional framework" in abstract_text.casefold()
+    assert prov == {"page": 1, "section": "Abstract", "source": "pdf_text"}
+
+    routed = research_routing.answer_metadata_question(
+        "Who are the authors of these papers?",
+        [
+            {"paper_id": "p1", "title": "Paper One", "authors": [{"name": "ResearchGraph AI Authors"}]},
+            {"paper_id": "p2", "title": "Paper Two", "authors": [{"name": "Elena Vance"}, {"name": "PDF Producer"}]},
+        ],
+    )
+    assert "ResearchGraph AI Authors" not in routed
+    assert "PDF Producer" not in routed
+    assert "Paper One — Not reported" in routed
+    assert "Paper Two — Elena Vance" in routed

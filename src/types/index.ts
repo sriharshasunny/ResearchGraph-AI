@@ -20,6 +20,7 @@ export interface Paper {
   vectorReady?: boolean;
   graphReady?: boolean;
   ingestionStatus?: string;
+  graphDiagnostics?: Record<string, unknown>;
   accessType?: 'open_access_pdf' | 'private_upload' | 'abstract_only' | 'metadata_only' | 'unknown';
   processingStatus?: 'uploaded' | 'processing' | 'indexed' | 'failed';
   assetId?: string;
@@ -90,6 +91,8 @@ export interface ChatMessage {
   citations?: {
     id: string;
     index: number;
+    sourceId?: string;
+    sourceType?: 'abstract' | 'full_text' | 'metadata' | 'graph' | string;
     title: string;
     paperId?: string;
     chunkId?: string;
@@ -102,7 +105,7 @@ export interface ChatMessage {
     accessType?: string;
     score?: number | null;
   }[];
-  answerType?: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'error';
+  answerType?: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'general_knowledge' | 'workspace_metadata' | 'error';
   graphPartial?: boolean;
   graphEvidence?: Array<{ paper_id?: string; paper_title?: string; relation?: string; entity?: string; entity_type?: string; evidence?: string; chunk_id?: string; page?: number | null; section?: string | null; confidence?: number | null }>;
   ragMetadata?: {

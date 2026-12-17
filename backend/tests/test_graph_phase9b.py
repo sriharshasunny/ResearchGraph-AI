@@ -60,11 +60,11 @@ def test_extract_graph_batched_entities_relationships_metrics_findings_and_rejec
         json.dumps({
             "entities": [
                 {"type": "Method", "name": "SparseAttention"},
-                {"type": "Finding", "name": "38% memory latency reduction"},
+                {"type": "Finding", "name": "reduces memory latency by 38%"},
             ],
             "relationships": [
                 {"source_type": "Paper", "source_name": "Efficient Graph Transformers", "target_type": "Method", "target_name": "SparseAttention", "type": "USES_METHOD", "evidence": "SparseAttention reduces memory latency by 38%", "chunk_id": "c-2", "confidence": 0.95},
-                {"source_type": "Paper", "source_name": "Efficient Graph Transformers", "target_type": "Finding", "target_name": "38% memory latency reduction", "type": "REPORTS_FINDING", "evidence": "reduces memory latency by 38% across clinical abstracts", "chunk_id": "c-2", "confidence": "not-a-number"},
+                {"source_type": "Paper", "source_name": "Efficient Graph Transformers", "target_type": "Finding", "target_name": "reduces memory latency by 38%", "type": "REPORTS_FINDING", "evidence": "reduces memory latency by 38% across clinical abstracts", "chunk_id": "c-2", "confidence": "not-a-number"},
                 {"source_type": "Paper", "source_name": "Efficient Graph Transformers", "target_type": "Method", "target_name": "DuplicateEdge", "type": "USES_METHOD", "evidence": "too", "chunk_id": "c-2", "confidence": 0.5},  # evidence too short (<6 chars)
             ],
         }),
@@ -662,3 +662,324 @@ def test_local_neo4j_schema_and_roundtrip_isolation(monkeypatch, tmp_path):
             )
     finally:
         driver.close()
+
+
+def test_extract_graph_with_diagnostics_theoretical_paper_and_hyphen_matching(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    chunks = [
+        {
+            "id": "p-ped#c0",
+            "text": "Inclusive peda-\ngogy fosters academic and social self-concept through teacher attunement and formative dialogic feedback.",
+            "metadata": {"chunk_id": "p-ped#c0", "page": 2, "section": "Theoretical Framework"},
+        }
+    ]
+
+    class _ConceptualProvider:
+        def complete(self, messages, json_mode=True, max_tokens=4096):
+            return json.dumps({
+                "entities": [
+                    {"type": "Concept", "name": "Inclusive Pedagogy", "aliases": []},
+                    {"type": "Concept", "name": "Academic Self-Concept", "aliases": []},
+                    {"type": "Algorithm", "name": "Fabricated Gradient Descent", "aliases": []},
+                ],
+                "relationships": [
+                    {
+                        "source_type": "Paper",
+                        "source_name": "Inclusive Pedagogy Study",
+                        "target_type": "Concept",
+                        "target_name": "Inclusive Pedagogy",
+                        "type": "RELATED_TO",
+                        "evidence": "Inclusive pedagogy fosters academic and social self-concept",
+                        "chunk_id": "p-ped#c0",
+                        "page": 2,
+                        "section": "Theoretical Framework",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "source_type": "Paper",
+                        "source_name": "Inclusive Pedagogy Study",
+                        "target_type": "Algorithm",
+                        "target_name": "Fabricated Gradient Descent",
+                        "type": "USES_ALGORITHM",
+                        "evidence": "Uses Fabricated Gradient Descent for training",
+                        "chunk_id": "p-ped#c0",
+                    },
+                ],
+            })
+
+    monkeypatch.setattr(pipeline, "GeminiProvider", lambda: _ConceptualProvider())
+    metadata = {"id": "p-ped", "title": "Inclusive Pedagogy Study", "authors": ["ResearchGraph AI Authors", "Elena Vance"]}
+    entities, relations, diag = pipeline.extract_graph_with_diagnostics(metadata, chunks)
+
+    entity_types = {e["type"] for e in entities}
+    assert "Concept" in entity_types
+    assert "Algorithm" not in entity_types
+    author_names = [e["name"] for e in entities if e["type"] == "Author"]
+    assert author_names == ["Elena Vance"]
+    assert any(r["type"] == "RELATED_TO" and r["page"] == 2 and r["chunk_id"] == "p-ped#c0" for r in relations)
+    assert diag["chunks_processed"] == 1
+    assert diag["validated_entities"] >= 1
+    assert diag["accepted_relationships"] == 1
+    assert diag["rejected_relationships"] == 1
+    assert diag["rejection_reasons"].get("evidence_not_matched_in_chunk") == 1
+    assert diag["extraction_coverage"] == "semantic_complete"
+
+
+def test_rebuild_graph_from_published_chunks_preserves_old_on_failure_and_isolates_owner(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    owner_a = "00000000-0000-4000-8000-000000000011"
+    owner_b = "00000000-0000-4000-8000-000000000022"
+    paper_id = "11111111-1111-4111-8111-111111111111"
+
+    published_chunks = [
+        {
+            "chunk_id": f"{paper_id}#vgen1#0",
+            "text": "GraphRAG combines ChromaDB dense retrieval with Neo4j graph traversal on SciFact.",
+            "metadata": {
+                "owner_id": owner_a,
+                "paper_uuid": paper_id,
+                "paper_id": paper_id,
+                "generation_id": "vgen-1",
+                "chunk_id": f"{paper_id}#vgen1#0",
+                "chunk_index": 0,
+                "page": 3,
+                "section": "Methodology",
+                "title": "ResearchGraph AI",
+            },
+        }
+    ]
+    pipeline._save_status(
+        owner_a,
+        paper_id,
+        status="ready",
+        stage="complete",
+        vector_ready=True,
+        vector_generation_id="vgen-1",
+        graph_ready=True,
+        graph_generation_id="ggen-old",
+        graph_generation_seq=1,
+        source_vector_generation_id="vgen-1",
+        paper={"id": paper_id, "title": "ResearchGraph AI", "authors": ["Sriharsha Boindla"]},
+    )
+
+    class _FakeCol:
+        def get(self, where=None, limit=100, include=None):
+            return {
+                "ids": [published_chunks[0]["chunk_id"]],
+                "documents": [published_chunks[0]["text"]],
+                "metadatas": [published_chunks[0]["metadata"]],
+            }
+
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda *a, **kw: _FakeCol())
+
+    class _GoodProvider:
+        def complete(self, messages, json_mode=True, max_tokens=4096):
+            return json.dumps({
+                "entities": [
+                    {"type": "Method", "name": "GraphRAG", "aliases": []},
+                    {"type": "Dataset", "name": "SciFact", "aliases": []},
+                ],
+                "relationships": [
+                    {
+                        "source_type": "Paper",
+                        "source_name": "ResearchGraph AI",
+                        "target_type": "Method",
+                        "target_name": "GraphRAG",
+                        "type": "USES_METHOD",
+                        "evidence": "GraphRAG combines ChromaDB dense retrieval",
+                        "chunk_id": f"{paper_id}#vgen1#0",
+                        "page": 3,
+                        "section": "Methodology",
+                    },
+                ],
+            })
+
+    monkeypatch.setattr(pipeline, "GeminiProvider", lambda: _GoodProvider())
+    captured_writes = []
+
+    def _ok_write(owner, meta, entities, relations, **kwargs):
+        captured_writes.append((owner, entities, relations))
+        pipeline._save_status(owner, paper_id, graph_generation_id="ggen-new", graph_generation_seq=2)
+
+    monkeypatch.setattr(pipeline, "_write_graph", _ok_write)
+    res = pipeline.rebuild_graph_from_published_chunks(owner_a, paper_id)
+    assert res["status"] == "ready"
+    assert res["vector_generation_id"] == "vgen-1"
+    assert res["graph_diagnostics"]["semantic_entity_count"] >= 1
+    assert captured_writes and any(r["type"] == "USES_METHOD" and r["page"] == 3 and r["chunk_id"] == f"{paper_id}#vgen1#0" for r in captured_writes[0][2])
+
+    # Failure during rebuild must preserve old graph_ready=True and vector_ready=True
+    def _failing_write(*args, **kwargs):
+        raise pipeline.PipelineError("Neo4j transaction failed")
+
+    monkeypatch.setattr(pipeline, "_write_graph", _failing_write)
+    with pytest.raises(pipeline.PipelineError):
+        pipeline.rebuild_graph_from_published_chunks(owner_a, paper_id)
+    after_fail = pipeline.get_ingestion_status(owner_a, paper_id)
+    assert after_fail["vector_ready"] is True
+    assert after_fail["graph_ready"] is True
+    assert after_fail["graph_generation_id"] == "ggen-new"
+
+    # Owner B cannot rebuild Owner A's paper
+    with pytest.raises(pipeline.PipelineError):
+        pipeline.rebuild_graph_from_published_chunks(owner_b, paper_id)
+
+    # Active lease prevents concurrent rebuild takeover
+    pipeline._save_status(
+        owner_a,
+        paper_id,
+        status="indexing",
+        job_id="active-other-job",
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    with pytest.raises(pipeline.PipelineError, match="active lease"):
+        pipeline.rebuild_graph_from_published_chunks(owner_a, paper_id)
+def test_extract_graph_relationship_endpoint_grounding_and_diagnostics(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    chunks = [
+        {
+            "id": "p-ground#c1",
+            "text": (
+                "Chunk A states that “Sparse‑Attention” uses Neo-\nj4 retrieval over SciFact "
+                "without using fragment or catnip."
+            ),
+            "metadata": {"chunk_id": "p-ground#c1", "page": 2, "section": "Methodology"},
+        },
+        {
+            "id": "p-ground#c2",
+            "text": "Chunk B evaluates SciFact baseline accuracy at 0.91 F1.",
+            "metadata": {"chunk_id": "p-ground#c2", "page": 4, "section": "Results"},
+        },
+    ]
+
+    class _EndpointTestProvider:
+        def complete(self, messages, json_mode=True, max_tokens=4096):
+            return json.dumps({
+                "entities": [],
+                "relationships": [
+                    # A & E: Valid entity-to-entity relationship with PDF hyphenation & smart quotes
+                    {
+                        "source_type": "Method",
+                        "source_name": "Sparse-Attention",
+                        "target_type": "Dataset",
+                        "target_name": "SciFact",
+                        "type": "USES_DATASET",
+                        "evidence": '"Sparse-Attention" uses Neoj4 retrieval over SciFact',
+                        "chunk_id": "p-ground#c1",
+                        "confidence": 0.93,
+                    },
+                    # F: Valid Paper-to-entity relationship when target is grounded in cited chunk
+                    {
+                        "source_type": "Paper",
+                        "source_name": "Graph Grounding Study",
+                        "target_type": "Metric",
+                        "target_name": "F1",
+                        "type": "REPORTS_METRIC",
+                        "evidence": "Chunk B evaluates SciFact baseline accuracy at 0.91 F1.",
+                        "chunk_id": "p-ground#c2",
+                    },
+                    # B: Hallucinated source_name (even though evidence matches Chunk A)
+                    {
+                        "source_type": "Model",
+                        "source_name": "GPT-5",
+                        "target_type": "Dataset",
+                        "target_name": "SciFact",
+                        "type": "USES_DATASET",
+                        "evidence": "uses Neoj4 retrieval over SciFact",
+                        "chunk_id": "p-ground#c1",
+                    },
+                    # C: Hallucinated target_name + short substring trap ("RAG" vs "fragment", "at" vs "catnip")
+                    {
+                        "source_type": "Dataset",
+                        "source_name": "SciFact",
+                        "target_type": "Method",
+                        "target_name": "rag",
+                        "type": "RELATED_TO",
+                        "evidence": "without using fragment or catnip.",
+                        "chunk_id": "p-ground#c1",
+                    },
+                    # D: Cross-chunk confusion ("Sparse-Attention" occurs in Chunk A, but relationship cites Chunk B)
+                    {
+                        "source_type": "Method",
+                        "source_name": "Sparse-Attention",
+                        "target_type": "Dataset",
+                        "target_name": "SciFact",
+                        "type": "USES_DATASET",
+                        "evidence": "Chunk B evaluates SciFact baseline accuracy",
+                        "chunk_id": "p-ground#c2",
+                    },
+                ],
+            })
+
+    monkeypatch.setattr(pipeline, "GeminiProvider", lambda: _EndpointTestProvider())
+    metadata = {"id": "p-ground", "title": "Graph Grounding Study", "authors": []}
+    entities, relations, diag = pipeline.extract_graph_with_diagnostics(metadata, chunks)
+
+    entity_names = {(e["type"], e["name"]) for e in entities}
+    assert ("Method", "Sparse-Attention") in entity_names
+    assert ("Dataset", "SciFact") in entity_names
+    assert ("Metric", "F1") in entity_names
+    assert all(e["name"] not in {"GPT-5", "rag"} for e in entities)
+
+    chunk_rels = [r for r in relations if r.get("source_kind") == "chunk"]
+    assert len(chunk_rels) == 2
+    assert any(r["type"] == "USES_DATASET" and r["chunk_id"] == "p-ground#c1" and r["page"] == 2 and r["section"] == "Methodology" for r in chunk_rels)
+    assert any(r["type"] == "REPORTS_METRIC" and r["chunk_id"] == "p-ground#c2" and r["page"] == 4 and r["section"] == "Results" for r in chunk_rels)
+
+    assert diag["extracted_relationship_candidates"] == 5
+    assert diag["accepted_relationships"] == 2
+    assert diag["rejected_relationships"] == 3
+    assert diag["rejection_reasons"] == {
+        "source_entity_not_in_cited_chunk": 2,
+        "target_entity_not_in_cited_chunk": 1,
+    }
+    assert "fragment" not in json.dumps(diag)
+    assert "catnip" not in json.dumps(diag)
+def test_extract_graph_rejects_paraphrased_finding_not_appearing_as_complete_phrase(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    chunks = [
+        {
+            "id": "p-find#c1",
+            "text": "Empirical results confirm SparseAttention reduces memory latency by 38% across clinical abstracts.",
+            "metadata": {"chunk_id": "p-find#c1", "page": 5, "section": "Results"},
+        }
+    ]
+
+    class _ParaphraseProvider:
+        def complete(self, messages, json_mode=True, max_tokens=4096):
+            return json.dumps({
+                "entities": [
+                    {"type": "Finding", "name": "38% memory latency reduction"},
+                ],
+                "relationships": [
+                    {
+                        "source_type": "Paper",
+                        "source_name": "Latency Study",
+                        "target_type": "Finding",
+                        "target_name": "38% memory latency reduction",
+                        "type": "REPORTS_FINDING",
+                        "evidence": "SparseAttention reduces memory latency by 38%",
+                        "chunk_id": "p-find#c1",
+                    },
+                ],
+            })
+
+    monkeypatch.setattr(pipeline, "GeminiProvider", lambda: _ParaphraseProvider())
+    entities, relations, diag = pipeline.extract_graph_with_diagnostics(
+        {"id": "p-find", "title": "Latency Study", "authors": []},
+        chunks,
+    )
+    assert all(e["type"] != "Finding" for e in entities)
+    assert all(r.get("source_kind") != "chunk" for r in relations)
+    assert diag["accepted_relationships"] == 0
+    assert diag["rejected_relationships"] == 1
+    assert diag["rejection_reasons"] == {"target_entity_not_in_cited_chunk": 1}
+def test_paper_endpoint_validation_fails_closed_when_title_missing():
+    paper_key = "paper-uuid-1234"
+    assert pipeline._paper_endpoint_matches_current_paper("Unrelated Paper Title", "", paper_key) is False
+    assert pipeline._paper_endpoint_matches_current_paper("paper-uuid-1234", "", paper_key) is True
+    assert pipeline._paper_endpoint_matches_current_paper("this paper", "", paper_key) is True
+    assert pipeline._paper_endpoint_matches_current_paper("current paper", "", paper_key) is True
+    assert pipeline._paper_endpoint_matches_current_paper("Graph Grounding Study", "Graph Grounding Study", paper_key) is True
+    assert pipeline._paper_endpoint_matches_current_paper("Unrelated Paper Title", "Graph Grounding Study", paper_key) is False

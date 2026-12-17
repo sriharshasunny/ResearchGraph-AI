@@ -250,7 +250,7 @@ DEFAULT_GRAPH_EVAL_FIXTURES: list[dict[str, Any]] = [
             "entities": [
                 {"type": "Model", "name": "BERT model", "aliases": ["BERT"]},
                 {"type": "Algorithm", "name": "Reciprocal Rank Fusion"},
-                {"type": "Dataset", "name": "BioASQ benchmark"},
+                {"type": "Dataset", "name": "BioASQ benchmark", "aliases": ["BioASQ"]},
                 {"type": "Metric", "name": "F1 score"},
                 {"type": "Dataset", "name": "HallucinatedCorpus"},  # absent from text -> should reject
             ],

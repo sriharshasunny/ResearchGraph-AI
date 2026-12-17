@@ -1,12 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { 
-  Bookmark, MessageSquare, ExternalLink, 
+import {
+  Bookmark, MessageSquare, ExternalLink,
   GitCompare, Network, Copy, Check, FileText, Share2,
   Sparkles, Tag, BookOpen, Download, ChevronRight, X
 } from 'lucide-react';
-import { fetchAuthorizedPdfBlob, getPaperChunks, getPaperDetails, getPaperGraph } from '../../services/api';
-import type { PaperChunkSummary, ResearchGraph } from '../../services/api';
+import { RefreshCw } from 'lucide-react';
+import {
+  fetchAuthorizedPdfBlob,
+  generatePaperSummary,
+  getPaperChunks,
+  getPaperDetails,
+  getPaperGraph,
+  getPaperIngestionStatus,
+  rebuildPaperGraph,
+  recordActivityEvent,
+} from '../../services/api';
+import type { IngestionStatus, PaperChunkSummary, PaperSummaryResponse, ResearchGraph } from '../../services/api';
 import type { Paper } from '../../types';
 
 export const PaperDetailsPage: React.FC = () => {
@@ -41,6 +51,13 @@ export const PaperDetailsPage: React.FC = () => {
   const [privatePdfUrl, setPrivatePdfUrl] = useState<string | null>(null);
   const [privatePdfBusy, setPrivatePdfBusy] = useState(false);
   const [privatePdfError, setPrivatePdfError] = useState<string | null>(null);
+  const [ingestionStatus, setIngestionStatus] = useState<IngestionStatus | null>(null);
+  const [summaryResponse, setSummaryResponse] = useState<PaperSummaryResponse | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [graphRebuildBusy, setGraphRebuildBusy] = useState(false);
+  const [graphRebuildMessage, setGraphRebuildMessage] = useState<string | null>(null);
+  const [graphRebuildError, setGraphRebuildError] = useState<string | null>(null);
 
   const localPaper = allPapers.find(p => p.id === selectedPaperId);
   const paper = localPaper && remotePaper?.id === selectedPaperId
@@ -90,6 +107,8 @@ export const PaperDetailsPage: React.FC = () => {
           ? localPaper.abstract
           : '';
         setRemotePaper(localPaper ? { ...localPaper, ...result, abstract: result.abstract || localAbstract } : result);
+        const idempotencyKey = `paper-opened:${selectedPaperId}:${new Date().toISOString().slice(0, 16)}`;
+        void recordActivityEvent({ event_type: 'paper_opened', title: 'Opened research paper', paper_id: selectedPaperId, idempotency_key: idempotencyKey }).catch(() => undefined);
       }
     }).catch(error => { if (!cancelled) setPaperLoadError(error instanceof Error ? error.message : 'Paper metadata could not be loaded.'); })
       .finally(() => { if (!cancelled) setPaperMetadataLoading(false); });
@@ -97,16 +116,35 @@ export const PaperDetailsPage: React.FC = () => {
   }, [selectedPaperId, localPaper]);
 
   useEffect(() => {
-    if (!selectedPaperId || (localPaper && !localPaper.localUpload && localPaper.accessType !== 'private_upload')) return;
+    if (!selectedPaperId) return;
     let cancelled = false;
     setIndexedChunks([]);
     setChunksError(null);
     setChunksLoading(true);
-    getPaperChunks(selectedPaperId, 50).then(result => { if (!cancelled) setIndexedChunks(result.chunks || []); })
-      .catch(error => { if (!cancelled) setChunksError(error instanceof Error ? error.message : 'Indexed passages could not be loaded.'); })
-      .finally(() => { if (!cancelled) setChunksLoading(false); });
+    setSummaryResponse(null);
+    setSummaryError(null);
+    setGraphRebuildMessage(null);
+    setGraphRebuildError(null);
+    Promise.allSettled([
+      getPaperChunks(selectedPaperId, 50),
+      getPaperIngestionStatus(selectedPaperId),
+    ])
+      .then(([chunksRes, statusRes]) => {
+        if (cancelled) return;
+        if (chunksRes.status === 'fulfilled') {
+          setIndexedChunks(chunksRes.value.chunks || []);
+        } else {
+          setChunksError(chunksRes.reason instanceof Error ? chunksRes.reason.message : 'Indexed passages could not be loaded.');
+        }
+        if (statusRes.status === 'fulfilled') {
+          setIngestionStatus(statusRes.value);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setChunksLoading(false);
+      });
     return () => { cancelled = true; };
-  }, [selectedPaperId, localPaper]);
+  }, [selectedPaperId]);
 
   useEffect(() => {
     if (!selectedPaperId) return;
@@ -117,6 +155,41 @@ export const PaperDetailsPage: React.FC = () => {
       .catch(error => { if (!cancelled) setGraphLoadError(error instanceof Error ? error.message : 'Knowledge graph data is unavailable.'); });
     return () => { cancelled = true; };
   }, [selectedPaperId]);
+
+  const handleGenerateGroundedSummary = async (mode: 'simple' | 'expert' = tldrMode) => {
+    if (!paper || summaryLoading) return;
+    setSummaryLoading(true);
+    setSummaryError(null);
+    try {
+      const result = await generatePaperSummary(paper.id, mode);
+      setSummaryResponse(result);
+    } catch (error) {
+      setSummaryError(error instanceof Error ? error.message : 'Grounded summary generation failed.');
+    } finally {
+      setSummaryLoading(false);
+    }
+  };
+
+  const handleRebuildGraph = async () => {
+    if (!paper || graphRebuildBusy) return;
+    setGraphRebuildBusy(true);
+    setGraphRebuildError(null);
+    setGraphRebuildMessage(null);
+    try {
+      const res = await rebuildPaperGraph(paper.id);
+      setGraphRebuildMessage(res.message);
+      const [freshGraph, freshStatus] = await Promise.allSettled([
+        getPaperGraph(paper.id),
+        getPaperIngestionStatus(paper.id),
+      ]);
+      if (freshGraph.status === 'fulfilled') setPaperGraph(freshGraph.value);
+      if (freshStatus.status === 'fulfilled') setIngestionStatus(freshStatus.value);
+    } catch (error) {
+      setGraphRebuildError(error instanceof Error ? error.message : 'Knowledge graph rebuild failed.');
+    } finally {
+      setGraphRebuildBusy(false);
+    }
+  };
 
   if (!paper) {
     return (
@@ -190,9 +263,30 @@ export const PaperDetailsPage: React.FC = () => {
     setActivePage('search');
   };
 
-  // TL;DR content by mode
-  const tldrSimple = paper.tldr || 'No verified summary is available yet. Add this paper to the research index to ask questions grounded in its accessible text.';
-  const tldrExpert = paper.tldr || 'A verified technical summary is not available for this paper.';
+  const isIndexingActive = ['metadata_available', 'downloading', 'extracting', 'indexing', 'processing', 'uploaded'].includes(
+    String(ingestionStatus?.status || paper.ingestionStatus || '').toLowerCase(),
+  );
+  const methodologyChunks = indexedChunks.filter(chunk =>
+    /method|approach|framework|architecture|model|algorithm|design|theoretical|conceptual/i.test(
+      `${chunk.section || chunk.metadata?.section || ''} ${chunk.text.slice(0, 260)}`,
+    ),
+  );
+  const resultChunks = indexedChunks.filter(chunk =>
+    /result|metric|evaluation|experiment|dataset|accuracy|f1|auc|finding|benchmark/i.test(
+      `${chunk.section || chunk.metadata?.section || ''} ${chunk.text.slice(0, 260)}`,
+    ),
+  );
+  const limitationChunks = indexedChunks.filter(chunk =>
+    /limitation|future work|open question|constraint|drawback|weakness|challenge|discussion|conclusion/i.test(
+      `${chunk.section || chunk.metadata?.section || ''} ${chunk.text.slice(0, 320)}`,
+    ),
+  );
+  const findingGraphItems = paperGraphEdges
+    .filter(edge => edge.relation === 'REPORTS_FINDING' && edge.evidence)
+    .map(edge => `${graphLabelById.get(edge.target) || 'Finding'}: ${edge.evidence}${edge.page ? ` (page ${edge.page})` : ''}`);
+  const activeSummaryText = summaryResponse?.mode === tldrMode
+    ? summaryResponse.summary
+    : (summaryResponse?.summary || paper.tldr || '');
 
   const tabs = [
     { id: 'overview', label: 'Overview' },
@@ -210,14 +304,14 @@ export const PaperDetailsPage: React.FC = () => {
         {/* ── BREADCRUMB HEADER ── */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-2">
           <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px] text-gray-500 dark:text-gray-400 font-medium">
-            <button 
+            <button
               onClick={() => setActivePage('dashboard')}
               className="hover:text-blue-600 transition-colors shrink-0"
             >
               Home
             </button>
             <ChevronRight className="w-3.5 h-3.5 text-gray-400 shrink-0" />
-            <button 
+            <button
               onClick={() => setActivePage('search')}
               className="hover:text-blue-600 transition-colors shrink-0"
             >
@@ -233,8 +327,8 @@ export const PaperDetailsPage: React.FC = () => {
             <button
               onClick={() => setReaderMode(!readerMode)}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[12px] font-semibold border transition-all ${
-                readerMode 
-                  ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-700/60 text-amber-800 dark:text-amber-200' 
+                readerMode
+                  ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-700/60 text-amber-800 dark:text-amber-200'
                   : 'rg-glass-subtle hover:bg-white/80 dark:hover:bg-white/[0.08] text-gray-600 dark:text-slate-200'
               }`}
               title="Toggle distraction-free reader mode"
@@ -256,7 +350,7 @@ export const PaperDetailsPage: React.FC = () => {
         {/* ── PAPER HERO / TITLE CONTAINER ── */}
         <div className="rg-glass-elevated rounded-2xl p-6 sm:p-8 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            
+
             {/* Field & Venue Badges */}
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 text-blue-700 dark:text-blue-300 font-semibold text-[11px]">
@@ -412,7 +506,7 @@ export const PaperDetailsPage: React.FC = () => {
             <h1 className="text-xl sm:text-2xl lg:text-3xl font-extrabold text-gray-900 dark:text-white leading-snug tracking-tight">
               {paper.title}
             </h1>
-            
+
             {/* Clickable Authors */}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-3 text-[13px] text-gray-600 dark:text-gray-300">
               <span className="font-semibold text-gray-500 dark:text-gray-400">Authors:</span>
@@ -459,67 +553,116 @@ export const PaperDetailsPage: React.FC = () => {
 
         {/* ── TWO-COLUMN RESEARCH READING LAYOUT ── */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          
+
           {/* MAIN CONTENT (8 Cols) */}
           <div className="lg:col-span-8 space-y-6">
-            
+
             {activeTab === 'overview' && (
               <>
-                {/* ── INTERACTIVE TL;DR SECTION (SIMPLE vs EXPERT) ── */}
+                {/* ── USER-TRIGGERED GROUNDED SUMMARY (SIMPLE vs EXPERT) ── */}
                 <div className="rg-glass rounded-2xl p-6 border-blue-200/70 dark:border-blue-500/25 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-blue-600 dark:text-sky-400" />
                       <h2 className="text-[14px] font-bold text-gray-900 dark:text-white">
-                        Executive Summary &amp; TL;DR
+                        Grounded Summary &amp; TL;DR
                       </h2>
+                      {summaryResponse && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
+                          {summaryResponse.answer_type === 'grounded_generation' ? 'Gemini grounded' : 'Passage grounded'} · {summaryResponse.citations.length} citations
+                        </span>
+                      )}
                     </div>
 
-                    {/* Mode Segmented Control */}
-                    <div className="rg-glass-subtle flex items-center p-0.5 rounded-xl">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="rg-glass-subtle flex items-center p-0.5 rounded-xl">
+                        <button
+                          onClick={() => setTldrMode('simple')}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all ${
+                            tldrMode === 'simple'
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Simple (Intuition)
+                        </button>
+                        <button
+                          onClick={() => setTldrMode('expert')}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all ${
+                            tldrMode === 'expert'
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Expert (Rigorous)
+                        </button>
+                      </div>
                       <button
-                        onClick={() => setTldrMode('simple')}
-                        className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all ${
-                          tldrMode === 'simple'
-                            ? 'bg-blue-600 text-white shadow-xs'
-                            : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
-                        }`}
+                        type="button"
+                        onClick={() => void handleGenerateGroundedSummary(tldrMode)}
+                        disabled={summaryLoading || isIndexingActive}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                       >
-                        Simple (Intuition)
-                      </button>
-                      <button
-                        onClick={() => setTldrMode('expert')}
-                        className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all ${
-                          tldrMode === 'expert'
-                            ? 'bg-blue-600 text-white shadow-xs'
-                            : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
-                        }`}
-                      >
-                        Expert (Rigorous)
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{summaryLoading ? 'Generating summary…' : summaryResponse ? 'Regenerate Grounded Summary' : 'Generate Grounded Summary'}</span>
                       </button>
                     </div>
                   </div>
 
-                  <p className="text-[13px] text-gray-700 dark:text-slate-200 leading-relaxed font-medium">
-                    {tldrMode === 'simple' ? tldrSimple : tldrExpert}
-                  </p>
+                  {summaryError && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">{summaryError}</p>}
+                  {activeSummaryText ? (
+                    <div className="space-y-3">
+                      <p className="text-[13px] text-gray-700 dark:text-slate-200 leading-relaxed font-medium whitespace-pre-wrap">
+                        {activeSummaryText}
+                      </p>
+                      {summaryResponse && summaryResponse.citations.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {summaryResponse.citations.map(c => (
+                            <span
+                              key={c.index}
+                              title={c.supporting_passage}
+                              className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-800 dark:border-blue-900 dark:bg-blue-950/60 dark:text-blue-200"
+                            >
+                              [S{c.index}]{c.page ? ` · p.${c.page}` : ''}{c.section ? ` · ${c.section}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[13px] text-gray-500 dark:text-slate-400 leading-relaxed">
+                      {isIndexingActive
+                        ? 'This paper is currently being indexed. Summary generation will be available once vector indexing finishes.'
+                        : indexedChunks.length > 0
+                          ? 'Click "Generate Grounded Summary" to synthesize an evidence-cited overview directly from the indexed passages.'
+                          : 'No verified summary is available yet. Index the paper PDF or click Generate Grounded Summary once passages or an abstract are available.'}
+                    </p>
+                  )}
                 </div>
 
                 {/* Abstract Card */}
                 <div className={`rg-glass rounded-2xl p-6 space-y-3 ${
                   readerMode ? 'font-serif text-[15px] leading-loose max-w-[68ch] mx-auto' : ''
                 }`}>
-                  <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
-                    Abstract
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
+                      Abstract
+                    </h2>
+                    {paper.abstractProvenance && (
+                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                        {paper.abstractProvenance.section || 'Abstract'}{paper.abstractProvenance.page ? ` · Page ${paper.abstractProvenance.page}` : ''}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed max-w-[72ch]">
-                  {paper.abstract && !['Private PDF upload.', 'Abstract not available.'].includes(paper.abstract.trim())
+                  {paper.abstract && !['Private PDF upload.', 'Abstract not available.', 'Abstract not available in the uploaded metadata.'].includes(paper.abstract.trim())
                     ? paper.abstract
                     : paperMetadataLoading
                       ? 'Loading verified abstract…'
-                      : 'No explicit abstract was found in the available paper metadata or PDF text.'}
+                      : isIndexingActive
+                        ? 'PDF extraction and indexing are in progress. Check back shortly.'
+                        : 'Not reported in the available source metadata or extracted PDF structure.'}
                   </p>
-                  {paper.abstractProvenance && <p className="text-xs text-gray-500">Source: PDF {paper.abstractProvenance.section || 'abstract'}{paper.abstractProvenance.page ? ` · page ${paper.abstractProvenance.page}` : ''}</p>}
                 </div>
 
                 {/* Key Contributions & Findings */}
@@ -528,15 +671,17 @@ export const PaperDetailsPage: React.FC = () => {
                     Key contributions &amp; findings
                   </h2>
                   <ul className="space-y-2 text-[14px] text-gray-700 dark:text-slate-200 leading-relaxed">
-                    {paper.keyFindings && paper.keyFindings.length > 0 ? (
-                      paper.keyFindings.map((finding, idx) => (
+                    {(summaryResponse?.key_findings?.length ? summaryResponse.key_findings : paper.keyFindings?.length ? paper.keyFindings : findingGraphItems).length > 0 ? (
+                      (summaryResponse?.key_findings?.length ? summaryResponse.key_findings : paper.keyFindings?.length ? paper.keyFindings : findingGraphItems)!.map((finding, idx) => (
                         <li key={idx} className="flex items-start gap-2.5">
                           <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-sky-400 mt-2 shrink-0" />
                           <span>{finding}</span>
                         </li>
                       ))
                     ) : (
-                      <li className="text-gray-500 dark:text-slate-400">No verified key findings are available from the indexed paper content yet.</li>
+                      <li className="text-gray-500 dark:text-slate-400">
+                        {chunksLoading ? 'Loading indexed findings…' : isIndexingActive ? 'Paper indexing is still in progress.' : 'No explicit findings extracted yet. Run Generate Grounded Summary or inspect indexed passages below.'}
+                      </li>
                     )}
                   </ul>
                 </div>
@@ -544,9 +689,17 @@ export const PaperDetailsPage: React.FC = () => {
                 {/* Methodology & Benchmark Architecture */}
                 <div className="rg-glass rounded-2xl p-6 space-y-3">
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
-                    Methodology &amp; benchmark architecture
+                    Methodology &amp; framework evidence
                   </h2>
-                  <IndexedPassages chunks={indexedChunks} loading={chunksLoading} error={chunksError} empty="No indexed passages are available for this paper yet." />
+                  {summaryResponse?.methodology && summaryResponse.methodology !== 'Not reported in the selected source' && (
+                    <p className="rounded-xl bg-blue-50/70 p-3 text-sm text-gray-800 dark:bg-blue-950/30 dark:text-slate-100">{summaryResponse.methodology}</p>
+                  )}
+                  <IndexedPassages
+                    chunks={methodologyChunks.length > 0 ? methodologyChunks : indexedChunks}
+                    loading={chunksLoading}
+                    error={chunksError}
+                    empty={isIndexingActive ? 'Indexing in progress — passages will appear once completed.' : 'No methodology passages are indexed for this paper yet.'}
+                  />
                 </div>
 
                 {/* Limitations & Future Directions */}
@@ -554,24 +707,46 @@ export const PaperDetailsPage: React.FC = () => {
                   <h2 className="text-[15px] font-bold text-gray-900 dark:text-white">
                     Limitations &amp; future directions
                   </h2>
-                  <p className="text-[14px] text-gray-700 dark:text-gray-200 leading-relaxed">
-                    Limitations and future directions are not available from the metadata record. They will appear here only when supported by indexed paper passages.
-                  </p>
+                  {summaryResponse?.limitations ? (
+                    <p className="text-[14px] text-gray-700 dark:text-gray-200 leading-relaxed">{summaryResponse.limitations}</p>
+                  ) : limitationChunks.length > 0 ? (
+                    <IndexedPassages chunks={limitationChunks.slice(0, 4)} loading={chunksLoading} error={chunksError} empty="Not reported in the selected source." />
+                  ) : (
+                    <p className="text-[14px] text-gray-500 dark:text-slate-400 leading-relaxed">
+                      {chunksLoading ? 'Checking indexed passages…' : 'Not reported in the selected source passages.'}
+                    </p>
+                  )}
                 </div>
               </>
             )}
 
             {activeTab === 'methodology' && (
               <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
-                <h2 className="text-[16px] font-bold text-gray-900 dark:text-white">Mathematical formulation &amp; training pipeline</h2>
-                <IndexedPassages chunks={indexedChunks} loading={chunksLoading} error={chunksError} empty="No indexed passages are available for this paper yet." />
+                <h2 className="text-[16px] font-bold text-gray-900 dark:text-white">Methodology, concepts &amp; formulation</h2>
+                {summaryResponse?.methodology && (
+                  <p className="rounded-xl border border-blue-200/70 bg-blue-50/60 p-4 text-sm text-gray-800 dark:border-blue-900/40 dark:bg-blue-950/30 dark:text-slate-100">{summaryResponse.methodology}</p>
+                )}
+                <IndexedPassages
+                  chunks={methodologyChunks.length > 0 ? methodologyChunks : indexedChunks}
+                  loading={chunksLoading}
+                  error={chunksError}
+                  empty={isIndexingActive ? 'Indexing in progress…' : 'Not reported in the selected source.'}
+                />
               </div>
             )}
 
             {activeTab === 'results' && (
               <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
-                <h2 className="text-[16px] font-bold text-gray-900 dark:text-white">Benchmark metrics &amp; ablation studies</h2>
-                <IndexedPassages chunks={indexedChunks.filter(chunk => /result|metric|evaluation|experiment/i.test(chunk.metadata?.section || ''))} loading={chunksLoading} error={chunksError} empty="No result or evaluation passages are indexed for this paper yet." />
+                <h2 className="text-[16px] font-bold text-gray-900 dark:text-white">Results, metrics &amp; evaluation evidence</h2>
+                {summaryResponse?.results_metrics && (
+                  <p className="rounded-xl border border-emerald-200/70 bg-emerald-50/60 p-4 text-sm text-gray-800 dark:border-emerald-900/40 dark:bg-emerald-950/30 dark:text-slate-100">{summaryResponse.results_metrics}</p>
+                )}
+                <IndexedPassages
+                  chunks={resultChunks}
+                  loading={chunksLoading}
+                  error={chunksError}
+                  empty={indexedChunks.length > 0 ? 'Not reported in the selected source (conceptual or non-experimental studies may not report numerical evaluation metrics).' : isIndexingActive ? 'Indexing in progress…' : 'No result or evaluation passages are indexed for this paper yet.'}
+                />
               </div>
             )}
 
@@ -600,7 +775,7 @@ export const PaperDetailsPage: React.FC = () => {
                   {relatedPapers.map(rel => (
                     <div key={rel.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
-                        <h4 
+                        <h4
                           onClick={() => setSelectedPaperId(rel.id)}
                           className="text-[14px] font-bold text-gray-900 dark:text-white hover:text-blue-600 cursor-pointer"
                         >
@@ -636,18 +811,34 @@ export const PaperDetailsPage: React.FC = () => {
 
             {activeTab === 'graph' && (
               <div className="bg-[#06111F] rounded-2xl p-6 border border-blue-900/40 shadow-xl space-y-4 text-white">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-[16px] font-bold text-white flex items-center gap-2">
                     <Network className="w-4 h-4 text-cyan-400" />
                     Citation &amp; methodology neighborhood
                   </h2>
-                  <button
-                    onClick={() => setActivePage('graph')}
-                    className="text-[12px] text-cyan-300 hover:underline"
-                  >
-                    Open Full Graph Explorer →
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void handleRebuildGraph()}
+                      disabled={graphRebuildBusy || isIndexingActive}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600/80 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${graphRebuildBusy ? 'animate-spin' : ''}`} />
+                      <span>{graphRebuildBusy ? 'Rebuilding graph…' : 'Rebuild Graph from Vectors'}</span>
+                    </button>
+                    <button
+                      onClick={() => setActivePage('graph')}
+                      className="text-[12px] text-cyan-300 hover:underline"
+                    >
+                      Open Full Graph Explorer →
+                    </button>
+                  </div>
                 </div>
+                {(graphRebuildMessage || graphRebuildError) && (
+                  <p className={`text-xs ${graphRebuildError ? 'text-rose-300' : 'text-emerald-300'}`}>
+                    {graphRebuildError || graphRebuildMessage}
+                  </p>
+                )}
                 <div className="min-h-56 rounded-xl bg-[#09152E] border border-white/10 p-4">
                   {paperGraphEdges.length ? <div className="space-y-3">
                     {paperGraphEdges.map(edge => <article key={edge.id} className="rounded-lg border border-white/10 bg-white/[0.04] p-3">
@@ -667,7 +858,7 @@ export const PaperDetailsPage: React.FC = () => {
 
           {/* RIGHT PANEL: PAPER INFORMATION & MINI GRAPH (4 Cols) */}
           <div className="lg:col-span-4 space-y-6">
-            
+
             {/* Paper Information Card */}
             <div className="rg-glass rounded-2xl p-5 space-y-4">
               <h3 className="text-[14px] font-bold text-gray-900 dark:text-white pb-2 border-b border-gray-200/60 dark:border-white/[0.08]">

@@ -1,4 +1,5 @@
 """FastAPI security and contract checks; external services are mocked."""
+import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -15,6 +16,8 @@ PRIVATE_ENDPOINTS = [
     ("POST", "/api/papers/ingest", {"paper_id": "fixture:synthetic"}),
     ("GET", "/api/papers/fixture:synthetic/status", None),
     ("GET", "/api/papers/fixture:synthetic/chunks", None),
+    ("POST", "/api/papers/fixture:synthetic/summary", {"mode": "simple"}),
+    ("POST", "/api/papers/fixture:synthetic/graph/rebuild", None),
     ("GET", "/api/graph/paper/fixture:synthetic", None),
     ("GET", "/api/graph/search?q=method", None),
     ("GET", "/api/graph", None),
@@ -35,6 +38,72 @@ def signed_in_user():
     yield TEST_USER_ID
     main.app.dependency_overrides.pop(main.get_authenticated_caller, None)
     main.app.dependency_overrides.pop(main.get_current_user, None)
+
+
+def test_ingestion_alias_conflict_maps_to_http_409():
+    exc = pipeline.IngestionAliasConflictError(
+        "identifier:fixture",
+        "12345678-1234-4234-8234-123456789012",
+        "22345678-1234-4234-8234-123456789012",
+    )
+    response = asyncio.run(main.ingestion_alias_conflict_exception_handler(None, exc))
+    assert response.status_code == 409
+    assert response.body == b'{"detail":"This paper identifier is already associated with a different canonical paper."}'
+
+
+def test_public_ingestion_claim_alias_conflict_returns_http_409(monkeypatch, signed_in_user):
+    import types
+
+    canonical_id = "12345678-1234-4234-8234-123456789012"
+    monkeypatch.setattr(
+        main,
+        "get_paper_metadata",
+        lambda _paper_id: {"id": "doi:claim-conflict", "title": "Conflict fixture", "ids": {}},
+    )
+    monkeypatch.setattr(main, "extract_paper_identifiers", lambda _metadata: [])
+    monkeypatch.setattr(
+        main,
+        "resolve_or_create_paper",
+        lambda **_kwargs: types.SimpleNamespace(paper_id=canonical_id),
+    )
+    monkeypatch.setattr(
+        main,
+        "claim_ingestion_status",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            pipeline.IngestionAliasConflictError(
+                "doi:claim-conflict", "22345678-1234-4234-8234-123456789012", canonical_id
+            )
+        ),
+    )
+
+    response = client.post("/api/papers/ingest", json={"paper_id": "https://openalex.org/W123456"})
+    assert response.status_code == 409
+    assert "already associated" in response.json()["detail"]
+
+
+def test_private_asset_claim_alias_conflict_returns_http_409(monkeypatch, signed_in_user):
+    from fastapi import BackgroundTasks, HTTPException
+
+    monkeypatch.setattr(
+        main,
+        "claim_ingestion_status",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            pipeline.IngestionAliasConflictError(
+                "doi:private-conflict", "32345678-1234-4234-8234-123456789012", "42345678-1234-4234-8234-123456789012"
+            )
+        ),
+    )
+    caller = main.AuthenticatedCaller(user_id=signed_in_user, access_token="fixture-test-token")
+    with pytest.raises(HTTPException) as raised:
+        main._enqueue_private_asset_ingestion(
+            caller,
+            BackgroundTasks(),
+            paper_uuid="42345678-1234-4234-8234-123456789012",
+            worker_metadata={"id": "doi:private-conflict"},
+            legacy_keys=("doi:private-conflict",),
+            asset=None,
+        )
+    assert raised.value.status_code == 409
 
 
 def test_public_endpoints_remain_accessible_without_authentication(monkeypatch, tmp_path):
@@ -323,6 +392,432 @@ def test_rag_empty_scope_never_runs_an_unfiltered_vector_query(monkeypatch, sign
     assert response.status_code == 200
     assert response.json()["answer_type"] == "insufficient_context"
     assert response.json()["citations"] == []
+
+
+def test_library_scope_is_resolved_server_side_for_all_owned_papers(monkeypatch, signed_in_user):
+    import types
+
+    records = [
+        types.SimpleNamespace(paper_id="11111111-1111-4111-8111-111111111111"),
+        types.SimpleNamespace(paper_id="22222222-2222-4222-8222-222222222222"),
+    ]
+    calls = []
+    monkeypatch.setattr(main, "list_owned_papers", lambda caller, limit, offset=0: records if offset == 0 else [])
+    monkeypatch.setattr(main, "_load_authorized_paper_metadata", lambda caller, ids: [
+        {"paper_id": str(record.paper_id), "owner_id": signed_in_user, "title": "Paper", "authors": [],
+         "year": None, "doi": None, "external_id": None, "identifiers": {}, "abstract": "", "source_url": None,
+         "pdf_available": False, "access_type": "metadata_only", "status": "discovered", "status_label": "Not indexed yet",
+         "processing_status": "pending", "vector_ready": False, "graph_ready": False}
+        for record in records if str(record.paper_id) in ids
+    ])
+    monkeypatch.setattr(main, "query_research", lambda owner, question, ids: calls.append(ids) or {
+        "answer": "Scoped", "answer_type": "retrieval_only", "citations": [], "graph_evidence": []})
+    response = client.post("/api/rag/query", json={"question":"What is graph retrieval?", "scope_mode":"library"})
+    assert response.status_code == 200
+    assert calls == [[str(record.paper_id) for record in records]]
+    assert response.json()["scope_metadata"]["authorized_paper_count"] == 2
+
+
+def test_general_scope_never_returns_corpus_citations(monkeypatch, signed_in_user):
+    class FakeProvider:
+        def complete(self, messages):
+            assert "Do not claim" in messages[0]["content"]
+            return "A general explanation."
+
+    monkeypatch.setattr(main, "_has_gemini_api_key", lambda: True)
+    monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    response = client.post("/api/rag/query", json={"question":"Explain graph retrieval", "scope_mode":"general"})
+    assert response.status_code == 200
+    assert response.json()["answer_type"] == "general_knowledge"
+    assert response.json()["citations"] == []
+    assert response.json()["graph_evidence"] == []
+
+
+def test_workspace_scope_passes_all_five_authorized_relationships_to_rag(monkeypatch, signed_in_user):
+    import uuid
+    from backend import paper_identity
+
+    workspace_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    paper_ids = tuple(str(uuid.UUID(int=100 + i, version=4)) for i in range(5))
+    monkeypatch.setattr(paper_identity, "list_workspace_paper_uuids", lambda caller, workspace_id: paper_ids)
+    monkeypatch.setattr(paper_identity, "list_owned_papers", lambda caller, **kwargs: [
+        type("OwnedPaper", (), {"paper_id": uuid.UUID(paper_id)})() for paper_id in paper_ids
+    ] if kwargs.get("offset", 0) == 0 else [])
+    monkeypatch.setattr(main, "list_owned_papers", lambda caller, limit=100, offset=0: [
+        type("OwnedPaper", (), {"paper_id": uuid.UUID(pid), "owner_id": uuid.UUID(signed_in_user), "title": f"Paper {i}", "metadata": {}, "abstract": None, "publication_year": None, "venue": None, "source_provider": "other", "source_url": None, "pdf_url": None, "access_type": "metadata_only"})()
+        for i, pid in enumerate(paper_ids)
+    ] if offset == 0 else [])
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda *_args: ())
+    monkeypatch.setattr(main, "get_ingestion_status", lambda *_args: None)
+    calls = []
+    monkeypatch.setattr(main, "query_research", lambda owner, question, ids: calls.append((owner, ids)) or {
+        "answer": "Five sources inspected.", "answer_type": "retrieval_only", "citations": [], "graph_evidence": []})
+
+    response = client.post("/api/rag/query", json={
+        "question": "Compare the papers in this workspace.",
+        "workspace_id": workspace_id,
+        "scope_mode": "workspace",
+    })
+    assert response.status_code == 200
+    assert calls == [(signed_in_user, list(paper_ids))]
+    assert response.json()["scope_metadata"]["authorized_paper_count"] == 5
+
+
+def test_workspace_relationship_to_another_owners_paper_is_excluded(monkeypatch, signed_in_user):
+    import uuid
+    from backend import paper_identity
+
+    workspace_ids = tuple(str(uuid.UUID(int=200 + i, version=4)) for i in range(2))
+    own_id = workspace_ids[0]
+    monkeypatch.setattr(paper_identity, "list_workspace_paper_uuids", lambda *_args: workspace_ids)
+    monkeypatch.setattr(paper_identity, "list_owned_papers", lambda *_args, **_kwargs: [
+        type("OwnedPaper", (), {"paper_id": uuid.UUID(own_id)})()
+    ])
+    monkeypatch.setattr(main, "list_owned_papers", lambda caller, limit=100, offset=0: [
+        type("OwnedPaper", (), {"paper_id": uuid.UUID(own_id), "owner_id": uuid.UUID(signed_in_user), "title": "Owned", "metadata": {}, "abstract": None, "publication_year": None, "venue": None, "source_provider": "other", "source_url": None, "pdf_url": None, "access_type": "metadata_only"})()
+    ] if offset == 0 else [])
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda *_args: ())
+    monkeypatch.setattr(main, "get_ingestion_status", lambda *_args: None)
+    calls = []
+    monkeypatch.setattr(main, "query_research", lambda owner, question, ids: calls.append(ids) or {
+        "answer": "Owner's paper only.", "answer_type": "retrieval_only", "citations": [], "graph_evidence": []})
+
+    response = client.post("/api/rag/query", json={
+        "question": "Summarize this workspace.", "workspace_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "scope_mode": "workspace",
+    })
+    assert response.status_code == 200
+    assert calls == [[own_id]]
+    assert response.json()["scope_metadata"]["authorized_paper_count"] == 1
+
+
+def test_empty_workspace_relationships_reach_rag_as_empty_and_are_reported(monkeypatch, signed_in_user):
+    import uuid
+    from backend import paper_identity
+
+    monkeypatch.setattr(paper_identity, "list_workspace_paper_uuids", lambda *_args: ())
+    calls = []
+    monkeypatch.setattr(main, "query_research", lambda owner, question, ids: calls.append(ids) or {
+        "answer": "No indexed workspace papers are attached yet.", "answer_type": "insufficient_context",
+        "citations": [], "graph_evidence": []})
+    response = client.post("/api/rag/query", json={
+        "question": "Summarize this workspace.",
+        "workspace_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "scope_mode": "workspace",
+    })
+    assert response.status_code == 200
+    assert calls == []
+    assert response.json()["answer_type"] == "insufficient_context"
+    assert response.json()["scope_metadata"]["authorized_paper_count"] == 0
+    assert "does not contain any papers" in response.json()["answer"]
+
+
+def test_folder_scope_resolves_only_server_authorized_folder_relationships(monkeypatch, signed_in_user):
+    import uuid
+    from types import SimpleNamespace
+
+    workspace_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    folder_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    in_folder = str(uuid.UUID(int=101, version=4))
+    elsewhere = str(uuid.UUID(int=102, version=4))
+    monkeypatch.setattr(main, "get_workspace_folder", lambda caller, ws, folder: object())
+    monkeypatch.setattr(main, "resolve_authorized_paper_uuids", lambda caller, **kwargs: (in_folder, elsewhere))
+    monkeypatch.setattr(main, "list_workspace_paper_states", lambda caller, ws: [
+        SimpleNamespace(paper_id=in_folder, folder_id=uuid.UUID(folder_id)),
+        SimpleNamespace(paper_id=elsewhere, folder_id=None),
+    ])
+    monkeypatch.setattr(main, "list_owned_papers", lambda caller, limit=100, offset=0: [
+        SimpleNamespace(paper_id=uuid.UUID(pid), owner_id=uuid.UUID(signed_in_user), title=f"Paper {index}", metadata={}, abstract=None,
+                        publication_year=None, venue=None, source_provider="other", source_url=None, pdf_url=None, access_type="metadata_only")
+        for index, pid in enumerate((in_folder, elsewhere))
+    ] if offset == 0 else [])
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda *_args: ())
+    monkeypatch.setattr(main, "get_ingestion_status", lambda *_args: None)
+    calls = []
+    monkeypatch.setattr(main, "query_research", lambda owner, question, ids: calls.append(ids) or {
+        "answer": "Folder source only.", "answer_type": "retrieval_only", "citations": [], "graph_evidence": []})
+
+    response = client.post("/api/rag/query", json={
+        "question": "Summarize this folder.", "scope_mode": "folder",
+        "workspace_id": workspace_id, "folder_id": folder_id,
+    })
+    assert response.status_code == 200
+    assert calls == [[in_folder]]
+    assert response.json()["scope_metadata"]["authorized_paper_count"] == 1
+
+
+def test_selected_scope_rejects_unowned_and_noncanonical_ids(monkeypatch, signed_in_user):
+    monkeypatch.setattr(main, "get_owned_paper", lambda *_args: None)
+    calls = []
+    monkeypatch.setattr(main, "query_research", lambda *_args: calls.append(True) or {})
+    response = client.post("/api/rag/query", json={
+        "question": "Use these selected sources.", "scope_mode": "selected",
+        "paper_ids": ["99999999-9999-4999-8999-999999999999", "W123-invalid"],
+    })
+    assert response.status_code == 403
+    assert calls == []
+
+
+def _authorized_metadata_fixture(monkeypatch, owner_id, count=5, *, abstract=True):
+    import uuid
+    from types import SimpleNamespace
+
+    paper_ids = [str(uuid.UUID(int=300 + index, version=4)) for index in range(count)]
+    records = [SimpleNamespace(
+        paper_id=uuid.UUID(paper_id), owner_id=uuid.UUID(owner_id), title=f"Study {index + 1}",
+        abstract=f"Study {index + 1} investigates crop disease classification using a transformer.",
+        publication_year=2020 + index, venue="Journal", source_url=f"https://example.org/{index}",
+        pdf_url=None, access_type="open_access_pdf", metadata={"authors": [{"name": f"Author {index + 1}"}], "doi": f"10.1234/study{index + 1}", "external_id": f"W{index + 1}"},
+    ) for index, paper_id in enumerate(paper_ids)]
+    if not abstract:
+        for record in records:
+            record.abstract = None
+    monkeypatch.setattr(main, "resolve_authorized_paper_uuids", lambda *_args, **_kwargs: tuple(paper_ids))
+    monkeypatch.setattr(main, "list_owned_papers", lambda caller, limit=100, offset=0: records[offset:offset + limit])
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda *_args: ())
+    monkeypatch.setattr(main, "get_owned_paper", lambda caller, pid: next((record for record in records if str(record.paper_id) == str(pid)), None))
+    monkeypatch.setattr(main, "get_ingestion_status", lambda _owner, paper_id: {
+        "status": "ready" if paper_id == paper_ids[0] else "processing" if paper_id == paper_ids[1] else "abstract_only" if paper_id == paper_ids[2] else "discovered",
+        "vector_ready": paper_id == paper_ids[0], "graph_ready": False,
+    })
+    return paper_ids, records
+
+
+def test_workspace_metadata_count_uses_authorized_database_records_without_rag(monkeypatch, signed_in_user):
+    paper_ids, _records = _authorized_metadata_fixture(monkeypatch, signed_in_user)
+    monkeypatch.setattr(main, "query_research", lambda *_args: (_ for _ in ()).throw(AssertionError("metadata must not query RAG")))
+    response = client.post("/api/rag/query", json={
+        "question": "How many papers are in this workspace?", "scope_mode": "workspace",
+        "workspace_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    })
+    assert response.status_code == 200
+    assert "contains 5 papers" in response.json()["answer"]
+    assert "1 indexed" in response.json()["answer"]
+    assert "1 processing" in response.json()["answer"]
+    assert response.json()["scope_metadata"]["intent"] == "workspace_metadata"
+    assert response.json()["scope_metadata"]["authorized_paper_count"] == len(paper_ids)
+
+
+def test_workspace_metadata_lists_every_author_and_canonical_id(monkeypatch, signed_in_user):
+    paper_ids, records = _authorized_metadata_fixture(monkeypatch, signed_in_user)
+    response = client.post("/api/rag/query", json={
+        "question": "List authors for papers in this workspace", "scope_mode": "workspace",
+        "workspace_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    })
+    assert response.status_code == 200
+    for index, paper_id in enumerate(paper_ids):
+        assert records[index].title in response.json()["answer"]
+        assert f"Author {index + 1}" in response.json()["answer"]
+        assert paper_id in response.json()["answer"]
+
+
+def test_original_abstract_is_returned_exactly_without_rag_or_llm(monkeypatch, signed_in_user):
+    paper_ids, records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=1)
+    original = records[0].abstract
+    monkeypatch.setattr(main, "query_research", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("abstract extraction must bypass RAG")))
+    monkeypatch.setattr(main, "_has_gemini_api_key", lambda: False)
+    response = client.post("/api/rag/query", json={
+        "question": "Show me the original abstract", "scope_mode": "selected", "paper_ids": paper_ids,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert original in body["answer"]
+    assert body["answer"].split("\n\n")[-2] == original
+    assert body["answer"].endswith("[A1]")
+    assert body["citations"][0]["source_type"] == "abstract"
+    assert body["citations"][0]["source_id"] == "A1"
+    assert body["citations"][0]["supporting_passage"] == original
+
+
+def test_abstract_explanation_uses_original_question_and_validates_abstract_reference(monkeypatch, signed_in_user):
+    import json
+    paper_ids, records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=1)
+    monkeypatch.setattr(main, "query_research", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("abstract explanation should use the stored abstract")))
+    monkeypatch.setattr(main, "_has_gemini_api_key", lambda: True)
+    class FakeProvider:
+        def complete(self, messages):
+            payload = json.loads(messages[-1]["content"])
+            assert payload["question"] == "Explain this abstract in simple English"
+            assert payload["original_abstract"] == records[0].abstract
+            return "Problem: crop disease is hard to classify. The paper uses a transformer approach. [A1]"
+    monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    response = client.post("/api/rag/query", json={
+        "question": "Explain this abstract in simple English", "scope_mode": "selected", "paper_ids": paper_ids,
+    })
+    assert response.status_code == 200
+    assert response.json()["answer_type"] == "grounded_generation"
+    assert response.json()["citations"][0]["source_id"] == "A1"
+    assert response.json()["answer_plan"]["response_style"] == "beginner_friendly"
+
+
+def test_missing_abstract_is_reported_without_fabrication(monkeypatch, signed_in_user):
+    paper_ids, _records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=1, abstract=False)
+    response = client.post("/api/rag/query", json={
+        "question": "Show me the abstract", "scope_mode": "selected", "paper_ids": paper_ids,
+    })
+    assert response.status_code == 200
+    assert "not available" in response.json()["answer"].lower()
+    assert response.json()["citations"] == []
+
+
+def test_metadata_answers_include_typed_verified_record_citations(monkeypatch, signed_in_user):
+    paper_ids, _records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=2)
+    response = client.post("/api/rag/query", json={"question": "List canonical paper IDs", "scope_mode": "selected", "paper_ids": paper_ids})
+    assert response.status_code == 200
+    body = response.json()
+    assert all(paper_id in body["answer"] for paper_id in paper_ids)
+    assert [source["source_id"] for source in body["citations"]] == ["M1", "M2"]
+    assert all(source["source_type"] == "metadata" for source in body["citations"])
+
+
+def test_complete_paper_information_combines_metadata_abstract_and_rag_evidence(monkeypatch, signed_in_user):
+    paper_ids, records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=1)
+    monkeypatch.setattr(main, "query_research", lambda _owner, _question, ids: {
+        "answer": "Method: The study uses a transformer architecture [S1].", "answer_type": "grounded_generation",
+        "citations": [{"index": 1, "source_id": "S1", "source_type": "full_text", "paper_id": ids[0],
+                       "title": records[0].title, "chunk_id": "method-1", "section": "Methodology",
+                       "supporting_passage": "The study uses a transformer architecture."}],
+        "graph_evidence": [], "scope_metadata": {"retrieved_paper_count": 1},
+    })
+    response = client.post("/api/rag/query", json={
+        "question": "Give me the complete paper information", "scope_mode": "selected", "paper_ids": paper_ids,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer_plan"]["intent"] == "structured_paper_information"
+    assert records[0].title in body["answer"]
+    assert records[0].abstract in body["answer"]
+    assert "Not reported in the available source" in body["answer"]
+    assert [citation["source_id"] for citation in body["citations"]] == ["M1", "A1", "S1"]
+
+
+def test_all_papers_summary_retrieves_and_returns_each_authorized_paper(monkeypatch, signed_in_user):
+    import json
+    paper_ids, records = _authorized_metadata_fixture(monkeypatch, signed_in_user)
+    retrieval_calls = []
+    def retrieve(owner_id, question, selected_ids, limit=8):
+        retrieval_calls.append(list(selected_ids))
+        pid = selected_ids[0]
+        paper = records[paper_ids.index(pid)]
+        return [{"chunk_id": f"chunk-{pid}", "text": f"Full text for {paper.title} reports improved classification.",
+                 "metadata": {"owner_id": owner_id, "paper_id": pid, "paper_uuid": pid, "title": paper.title,
+                              "source_url": paper.source_url, "section": "Results", "page": 2}}]
+    monkeypatch.setattr(main, "_query_chunks", retrieve)
+    monkeypatch.setattr(main, "_has_gemini_api_key", lambda: True)
+    class FakeProvider:
+        def complete(self, messages, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            return json.dumps({"papers": [{"paper_id": paper["paper_id"],
+                "summary": f"Problem and finding for {paper['title']} are supported. {paper['evidence'][0]['citation']}"}
+                for paper in payload["papers"]]})
+    monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    response = client.post("/api/rag/query", json={
+        "question": "Explain every paper in two lines with its author and problem statement.",
+        "scope_mode": "workspace", "workspace_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope_metadata"]["covered_paper_count"] == 5
+    assert len(retrieval_calls) == 5
+    assert len(body["citations"]) == 5
+    for index, paper_id in enumerate(paper_ids):
+        assert paper_id in body["answer"]
+        assert records[index].title in body["answer"]
+        assert f"Author {index + 1}" in body["answer"]
+        paper_block = next(block for block in body["answer"].split("\n\n") if block.startswith(f"### {records[index].title}"))
+        assert len(paper_block.splitlines()) == 3
+
+
+def test_all_papers_summary_handles_gemini_failure_and_abstract_only_evidence(monkeypatch, signed_in_user):
+    paper_ids, records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=1)
+    record = records[0]
+    record.access_type = "abstract_only"
+    monkeypatch.setattr(main, "_query_chunks", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(main, "_has_gemini_api_key", lambda: True)
+    class FailedProvider:
+        def complete(self, *_args, **_kwargs):
+            raise main.PipelineError("internal provider details must not be shown")
+    monkeypatch.setattr(main, "GeminiProvider", FailedProvider)
+    response = client.post("/api/rag/query", json={
+        "question": "Summarize every paper", "scope_mode": "selected", "paper_ids": paper_ids,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer_type"] == "retrieval_only"
+    assert "abstract-level evidence" in body["answer"]
+    assert "full-text findings are unavailable" in body["answer"]
+    assert "internal provider details" not in body["answer"]
+    assert len(body["citations"]) == 1
+
+
+def test_external_paper_attachment_uses_canonical_owned_id_before_relationship_write(monkeypatch, signed_in_user):
+    canonical = "11111111-1111-4111-8111-111111111111"
+    written = []
+    monkeypatch.setattr(main, "_resolve_single_paper_for_caller", lambda caller, raw: canonical)
+    monkeypatch.setattr(main, "add_paper_to_workspace", lambda caller, **kwargs: written.append(kwargs) or canonical)
+    response = client.post(
+        "/api/workspaces/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/papers",
+        json={"paper_id": "https://openalex.org/W123"},
+    )
+    assert response.status_code == 201
+    assert response.json()["paper_id"] == canonical
+    assert written[0]["paper_id"] == canonical
+
+
+def test_external_attachment_then_workspace_query_uses_the_persisted_canonical_relationship(monkeypatch, signed_in_user):
+    import uuid
+    from types import SimpleNamespace
+
+    workspace_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    canonical_id = "11111111-1111-4111-8111-111111111111"
+    relationships = set()
+    monkeypatch.setattr(main, "_resolve_single_paper_for_caller", lambda caller, raw: canonical_id)
+    monkeypatch.setattr(main, "add_paper_to_workspace", lambda caller, **kwargs: relationships.add((str(kwargs["workspace_id"]), str(kwargs["paper_id"]))) or canonical_id)
+    attached = client.post(f"/api/workspaces/{workspace_id}/papers", json={"paper_id": "https://openalex.org/W123"})
+    assert attached.status_code == 201
+    assert relationships == {(workspace_id, canonical_id)}
+
+    monkeypatch.setattr(main, "resolve_authorized_paper_uuids", lambda caller, **kwargs: tuple(
+        paper_id for ws, paper_id in relationships if ws == kwargs.get("workspace_id")
+    ))
+    record = SimpleNamespace(
+        paper_id=uuid.UUID(canonical_id), owner_id=uuid.UUID(signed_in_user), title="Canonical Paper",
+        abstract="An abstract grounded in the owner-authorized paper record.", publication_year=2024,
+        venue=None, source_provider="openalex", source_url="https://example.org/paper", pdf_url=None,
+        access_type="metadata_only", metadata={"authors": ["Owner Author"], "doi": "10.1234/canonical"},
+    )
+    monkeypatch.setattr(main, "list_owned_papers", lambda caller, limit=100, offset=0: [record] if offset == 0 else [])
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda *_args: ())
+    monkeypatch.setattr(main, "get_ingestion_status", lambda *_args: {"status": "ready", "vector_ready": True})
+    calls = []
+    monkeypatch.setattr(main, "query_research", lambda owner, question, pids: calls.append(pids) or {
+        "answer": "Canonical evidence was queried.", "answer_type": "retrieval_only", "citations": [], "graph_evidence": []})
+    response = client.post("/api/rag/query", json={
+        "question": "What does this paper investigate?", "scope_mode": "workspace", "workspace_id": workspace_id,
+    })
+    assert response.status_code == 200
+    assert calls == [[canonical_id]]
+
+
+def test_all_papers_summary_rejects_invalid_generated_citation_and_preserves_full_coverage(monkeypatch, signed_in_user):
+    import json
+    paper_ids, _records = _authorized_metadata_fixture(monkeypatch, signed_in_user, count=2)
+    monkeypatch.setattr(main, "_query_chunks", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(main, "_has_gemini_api_key", lambda: True)
+    class InvalidCitationProvider:
+        def complete(self, messages, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            return json.dumps({"papers": [{"paper_id": paper["paper_id"], "summary": "Unsupported claim [S999]."} for paper in payload["papers"]]})
+    monkeypatch.setattr(main, "GeminiProvider", InvalidCitationProvider)
+    response = client.post("/api/rag/query", json={
+        "question": "Explain every paper", "scope_mode": "selected", "paper_ids": paper_ids,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope_metadata"]["covered_paper_count"] == 2
+    assert "Unsupported claim" not in body["answer"]
+    assert "Study 1" in body["answer"] and "Study 2" in body["answer"]
+    assert all(citation["paper_id"] in paper_ids for citation in body["citations"])
 
 
 def test_rag_api_returns_insufficient_context_instead_of_fabricating(monkeypatch, signed_in_user):
@@ -1064,10 +1559,12 @@ def test_ingest_prepare_owned_metadata_preserves_503_vs_usable_fallback(monkeypa
         metadata={},
     )
     monkeypatch.setattr(main, "get_owned_paper", lambda caller, paper_id: stored_pdf)
+    pdf_doi_id = identifiers.normalize_identifier("doi", "10.1000/owned-refresh-pdf")
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda caller, paper_id: (pdf_doi_id,))
     resp_pdf = client.post("/api/papers/ingest", json={"paper_id": str(pdf_uuid)})
     assert resp_pdf.status_code == 202
     assert bg_calls[1][2]["provider_metadata"]["pdf_url"] == "https://example.org/stored.pdf"
-    assert bg_calls[1][2]["provider_metadata"]["id"] == "https://doi.org/10.1000/owned-refresh"
+    assert bg_calls[1][2]["provider_metadata"]["id"] == "https://doi.org/10.1000/owned-refresh-pdf"
 
     # 4. Provider succeeds with richer record -> refreshed metadata forwarded.
     rich_uuid = uuid.UUID("c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4")
@@ -1083,6 +1580,8 @@ def test_ingest_prepare_owned_metadata_preserves_503_vs_usable_fallback(monkeypa
         metadata={"external_id": "https://openalex.org/W9999"},
     )
     monkeypatch.setattr(main, "get_owned_paper", lambda caller, paper_id: stored_rich_base)
+    rich_openalex_id = identifiers.normalize_identifier("openalex", "https://openalex.org/W9999")
+    monkeypatch.setattr(main, "get_identifiers_for_paper", lambda caller, paper_id: (rich_openalex_id,))
     monkeypatch.setattr(
         main,
         "get_paper_metadata",
@@ -1222,7 +1721,7 @@ def test_workspace_authorization_and_rag_graph_compare_endpoints(monkeypatch, si
     monkeypatch.setattr(
         main,
         "run_compare_papers",
-        lambda owner_id, pids, focus_question=None: {
+        lambda owner_id, pids, focus_question=None, include_synthesis=True: {
             "answer_type": "retrieval_only",
             "paper_ids": list(pids),
             "papers": [],
@@ -1625,3 +2124,59 @@ def test_workspace_organizer_api_endpoints_and_authorization(monkeypatch, signed
     assert client.delete(f"/api/workspaces/{ws1_id}/milestones/{ms_id}").status_code == 200
     assert client.delete(f"/api/workspaces/{ws1_id}/chat/sessions/{session_id}").status_code == 200
     assert client.delete(f"/api/workspaces/{ws2_id}").status_code == 200
+
+
+def test_paper_summary_and_graph_rebuild_enforce_ownership_and_return_results(signed_in_user, monkeypatch):
+    paper_uuid = "11111111-2222-4333-8444-555555555555"
+    monkeypatch.setattr(
+        main,
+        "_resolve_single_paper_for_caller",
+        lambda caller, raw_id: paper_uuid if caller.user_id == TEST_USER_ID else (_ for _ in ()).throw(main.HTTPException(status_code=403, detail="Forbidden")),
+    )
+    monkeypatch.setattr(
+        main,
+        "summarize_paper_grounded",
+        lambda uid, pid, mode="simple": {
+            "paper_id": pid,
+            "mode": mode,
+            "answer_type": "grounded_generation",
+            "summary": "Grounded summary [S1].",
+            "key_findings": ["Finding [S1]."],
+            "methodology": "Not reported in the selected source",
+            "results_metrics": "Not reported in the selected source",
+            "limitations": "Not reported in the selected source",
+            "citations": [{"index": 1, "paper_id": pid, "chunk_id": f"{pid}#0", "page": 1, "supporting_passage": "Text"}],
+            "rag_metadata": {"retrieved_count": 1, "invalid_citations_rejected": []},
+        },
+    )
+    monkeypatch.setattr(
+        main,
+        "rebuild_graph_from_published_chunks",
+        lambda uid, pid: {
+            "paper_id": pid,
+            "status": "ready",
+            "vector_generation_id": "vgen-1",
+            "graph_generation_id": "ggen-2",
+            "entity_count": 4,
+            "relationship_count": 3,
+            "graph_diagnostics": {"extraction_coverage": "semantic_complete"},
+            "message": "Knowledge graph rebuilt cleanly from published vector chunks with evidence-backed triples.",
+        },
+    )
+
+    sum_res = client.post(f"/api/papers/{paper_uuid}/summary", json={"mode": "expert"})
+    assert sum_res.status_code == 200
+    assert sum_res.json()["citations"][0]["page"] == 1
+
+    reb_res = client.post(f"/api/papers/{paper_uuid}/graph/rebuild")
+    assert reb_res.status_code == 200
+    assert reb_res.json()["graph_generation_id"] == "ggen-2"
+
+    # Cross-owner caller denied
+    other_caller = main.AuthenticatedCaller(user_id=SPOOFED_USER_ID, access_token="other-token")
+    main.app.dependency_overrides[main.get_authenticated_caller] = lambda: other_caller
+    try:
+        assert client.post(f"/api/papers/{paper_uuid}/summary", json={"mode": "simple"}).status_code == 403
+        assert client.post(f"/api/papers/{paper_uuid}/graph/rebuild").status_code == 403
+    finally:
+        main.app.dependency_overrides.pop(main.get_authenticated_caller, None)

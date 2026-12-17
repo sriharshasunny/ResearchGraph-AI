@@ -75,6 +75,7 @@ class AppSettings:
     app_env: str
     supabase_url: str
     supabase_publishable_key: str
+    supabase_db_url: str
     supabase_private_bucket: str
     cors_origins: tuple[str, ...]
     gemini_llm_model: str
@@ -147,6 +148,7 @@ def load_settings() -> AppSettings:
         app_env=app_env,
         supabase_url=os.getenv("SUPABASE_URL", "").strip().rstrip("/"),
         supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
+        supabase_db_url=os.getenv("SUPABASE_DB_URL", "").strip(),
         supabase_private_bucket=os.getenv("SUPABASE_PRIVATE_BUCKET", "research-papers").strip() or "research-papers",
         cors_origins=cors_origins,
         gemini_llm_model=os.getenv("GEMINI_LLM_MODEL", "").strip() or "gemini-3.1-flash-lite",
@@ -219,6 +221,11 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
             raise ConfigurationError("SUPABASE_URL must be a valid HTTPS URL in staging/production.")
         if not cfg.supabase_publishable_key:
             raise ConfigurationError("SUPABASE_PUBLISHABLE_KEY is required in staging/production.")
+        if not cfg.supabase_db_url:
+            raise ConfigurationError("SUPABASE_DB_URL is required in staging/production for ingestion state.")
+        parsed_db = urlparse(cfg.supabase_db_url)
+        if parsed_db.scheme not in {"postgres", "postgresql"} or not parsed_db.hostname:
+            raise ConfigurationError("SUPABASE_DB_URL must be a valid PostgreSQL connection URI.")
         if not cfg.cors_origins:
             raise ConfigurationError("CORS_ORIGINS must define at least one explicit origin in staging/production.")
         if "*" in cfg.cors_origins:
@@ -238,6 +245,7 @@ def redacted_config_summary(settings: AppSettings | None = None) -> dict[str, ob
     return {
         "app_env": cfg.app_env,
         "supabase_configured": bool(cfg.supabase_url and cfg.supabase_publishable_key),
+        "supabase_database_configured": bool(cfg.supabase_db_url),
         "private_bucket": cfg.supabase_private_bucket,
         "cors_origin_count": len(cfg.cors_origins),
         "ai_provider": "google_gemini",

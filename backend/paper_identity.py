@@ -624,6 +624,7 @@ def list_owned_papers(
     caller: AuthenticatedCaller,
     *,
     limit: int = 100,
+    offset: int = 0,
 ) -> list[StoredPaperRecord]:
     """List owner-scoped papers from Supabase under caller RLS."""
     caller_uuid, token = _validate_caller(caller)
@@ -638,6 +639,7 @@ def list_owned_papers(
             "owner_id": f"eq.{caller_uuid}",
             "order": "updated_at.desc",
             "limit": str(max(1, min(500, int(limit)))),
+            "offset": str(max(0, int(offset))),
         },
     )
     records: list[StoredPaperRecord] = []
@@ -646,6 +648,117 @@ def list_owned_papers(
         if parsed is not None:
             records.append(parsed)
     return records
+
+
+def list_research_chat_sessions(caller: AuthenticatedCaller) -> list[dict[str, Any]]:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_sessions", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
+        "order": "pinned.desc,updated_at.desc,id.desc", "limit": "500"})
+
+
+def get_research_chat_session(caller: AuthenticatedCaller, session_id: str) -> dict[str, Any] | None:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    rows = _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_sessions", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
+        "id": f"eq.{normalize_uuid(session_id)}", "limit": "1"})
+    return rows[0] if rows else None
+
+
+def mutate_research_chat_session(caller: AuthenticatedCaller, *, session_id: str | None,
+        values: dict[str, Any] | None = None, delete: bool = False) -> dict[str, Any] | None:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    values = dict(values or {})
+    if session_id is None:
+        values["owner_id"] = caller_uuid
+        rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=token,
+            resource="research_chat_sessions", params={"select": "*"}, json_body=values, prefer="return=representation")
+    else:
+        params = {"owner_id": f"eq.{caller_uuid}", "id": f"eq.{normalize_uuid(session_id)}", "select": "*"}
+        rows = _postgrest_request("DELETE" if delete else "PATCH", project_url=project_url,
+            publishable_key=key, access_token=token, resource="research_chat_sessions", params=params,
+            json_body=None if delete else values, prefer="return=representation")
+    return rows[0] if rows else None
+
+
+def list_research_chat_messages(caller: AuthenticatedCaller, session_id: str) -> list[dict[str, Any]]:
+    session = get_research_chat_session(caller, session_id)
+    if not session:
+        raise WorkspaceResourceNotFoundError("Research session was not found.")
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_messages", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
+        "session_id": f"eq.{session['id']}", "order": "created_at.asc,id.asc", "limit": "1000"})
+
+
+def append_research_chat_message(caller: AuthenticatedCaller, session_id: str,
+        values: dict[str, Any]) -> dict[str, Any]:
+    session = get_research_chat_session(caller, session_id)
+    if not session:
+        raise WorkspaceResourceNotFoundError("Research session was not found.")
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    payload = {**values, "owner_id": caller_uuid, "session_id": session["id"]}
+    rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_messages", params={"select": "*"}, json_body=payload, prefer="return=representation")
+    if not rows:
+        raise PaperIdentityError("Research message was not saved.")
+    return rows[0]
+
+
+def list_research_activity(caller: AuthenticatedCaller, *, limit: int = 50,
+        cursor_created_at: str | None = None, cursor_id: str | None = None,
+        category: str | None = None, event_type: str | None = None,
+        workspace_id: str | None = None, paper_id: str | None = None,
+        search: str | None = None, date_from: str | None = None,
+        date_to: str | None = None) -> list[dict[str, Any]]:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    params = {"select": "*", "owner_id": f"eq.{caller_uuid}", "order": "created_at.desc,id.desc",
+        "limit": str(max(1, min(101, int(limit))))}
+    if category: params["category"] = f"eq.{category}"
+    if event_type: params["event_type"] = f"eq.{event_type}"
+    if workspace_id: params["workspace_id"] = f"eq.{normalize_uuid(workspace_id)}"
+    if paper_id: params["paper_id"] = f"eq.{normalize_uuid(paper_id)}"
+    filters: list[str] = []
+    if date_from: filters.append(f"created_at.gte.{date_from}T00:00:00Z")
+    if date_to: filters.append(f"created_at.lte.{date_to}T23:59:59.999999Z")
+    if cursor_created_at and cursor_id:
+        filters.append(f"or(created_at.lt.{cursor_created_at},and(created_at.eq.{cursor_created_at},id.lt.{normalize_uuid(cursor_id)}))")
+    if search:
+        safe_search = re.sub(r"[^\w\s.-]", "", search, flags=re.UNICODE)[:100].strip()
+        if safe_search:
+            filters.append(f"or(title.ilike.*{safe_search}*,description.ilike.*{safe_search}*)")
+    if filters: params["and"] = f"({','.join(filters)})"
+    return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_activity_events", params=params)
+
+
+def record_research_activity(caller: AuthenticatedCaller, values: dict[str, Any]) -> dict[str, Any] | None:
+    caller_uuid, _caller_token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    server_token = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not server_token:
+        raise IdentityConfigurationError("SUPABASE_SERVICE_ROLE_KEY is required for trusted activity writes.")
+    payload = {**values, "owner_id": caller_uuid}
+    rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=server_token,
+        resource="research_activity_events", params={"select": "*"}, json_body=payload,
+        prefer="return=representation,resolution=ignore-duplicates")
+    return rows[0] if rows else None
+
+
+def delete_research_activity(caller: AuthenticatedCaller, event_id: str | None = None) -> int:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    params = {"owner_id": f"eq.{caller_uuid}", "select": "id"}
+    if event_id: params["id"] = f"eq.{normalize_uuid(event_id)}"
+    rows = _postgrest_request("DELETE", project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_activity_events", params=params, prefer="return=representation")
+    return len(rows)
 
 
 def lookup_paper_ids_by_identifiers(
@@ -1385,6 +1498,19 @@ def resolve_authorized_paper_uuids(
     ws_papers: list[str] | None = None
     if workspace_id is not None and str(workspace_id).strip():
         ws_papers = list(list_workspace_paper_uuids(caller, workspace_id))
+        if not ws_papers:
+            return ()
+        # A workspace_papers relationship is necessary but never sufficient by itself:
+        # ensure every linked UUID is also present in this caller's RLS-visible papers set.
+        owned_ids: set[str] = set()
+        offset = 0
+        while True:
+            owned_batch = list_owned_papers(caller, limit=500, offset=offset)
+            owned_ids.update(str(record.paper_id) for record in owned_batch)
+            if len(owned_batch) < 500:
+                break
+            offset += len(owned_batch)
+        ws_papers = [paper_id for paper_id in ws_papers if paper_id in owned_ids]
         if not ws_papers:
             return ()
 

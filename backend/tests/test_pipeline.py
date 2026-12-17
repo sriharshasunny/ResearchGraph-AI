@@ -1,5 +1,6 @@
 """Unit tests use synthetic snippets; they are not real academic records."""
 import sqlite3
+import json
 import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
@@ -1009,6 +1010,259 @@ def test_claim_ingestion_status_concurrent_claims_and_queued_dedup(monkeypatch, 
     r3, enq3 = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta)
     assert enq3 is False
     assert r3["job_id"] == r1["job_id"]
+
+
+def test_durable_alias_reuses_claim_resolves_status_and_rejects_split_paper(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    canonical_a = "12345678-1234-4234-8234-123456789012"
+    canonical_b = "22345678-1234-4234-8234-123456789012"
+    alias = "https://doi.org/10.5555/durable-alias"
+    second_alias = " openalex:W-durable-alias "
+
+    first, enqueued_first = pipeline.claim_ingestion_status(
+        USER_A,
+        canonical_a,
+        provider_metadata={"id": canonical_a, "title": "Alias fixture"},
+    )
+    assert enqueued_first is True
+
+    # The identifier is first introduced by a later claim; it must attach to the
+    # existing canonical job without scheduling another worker.
+    reused, enqueued_reused = pipeline.claim_ingestion_status(
+        USER_A,
+        canonical_a,
+        provider_metadata={"id": f" {alias} ", "title": "Alias fixture"},
+        legacy_keys=(f" {alias} ", "", alias, second_alias),
+    )
+    assert enqueued_reused is False
+    assert reused["job_id"] == first["job_id"]
+
+    with pipeline._readonly_status_conn() as conn:
+        mapping = conn.execute(
+            "SELECT paper_id FROM paper_status_aliases WHERE owner_id=? AND alias_key=?",
+            (USER_A, alias),
+        ).fetchone()
+    assert mapping["paper_id"] == canonical_a
+    with pipeline._readonly_status_conn() as conn:
+        aliases = conn.execute(
+            "SELECT alias_key,paper_id FROM paper_status_aliases WHERE owner_id=? ORDER BY alias_key",
+            (USER_A,),
+        ).fetchall()
+    assert [(row["alias_key"], row["paper_id"]) for row in aliases] == [
+        (alias, canonical_a), ("openalex:W-durable-alias", canonical_a)
+    ]
+
+    looked_up = pipeline.get_ingestion_status_for_caller(
+        USER_A, legacy_keys=(f" {alias} ", second_alias, alias)
+    )
+    assert looked_up is not None
+    assert looked_up["paper_id"] == canonical_a
+    assert looked_up["canonical_paper_id"] == canonical_a
+    assert looked_up["job_id"] == first["job_id"]
+
+    with pytest.raises(pipeline.IngestionAliasConflictError) as conflict:
+        pipeline.claim_ingestion_status(
+            USER_A,
+            canonical_b,
+            provider_metadata={"id": alias, "title": "Different canonical fixture"},
+            legacy_keys=(alias,),
+        )
+    assert conflict.value.existing_paper_id == canonical_a
+    assert conflict.value.requested_paper_id == canonical_b
+    assert pipeline.get_ingestion_status(USER_A, canonical_b) is None
+    with pipeline._readonly_status_conn() as conn:
+        assert conn.execute(
+            "SELECT paper_id FROM paper_status_aliases WHERE owner_id=? AND alias_key=?",
+            (USER_A, alias),
+        ).fetchone()["paper_id"] == canonical_a
+
+    # The same external identifier remains independent across owners.
+    owner_b_claim, owner_b_enqueued = pipeline.claim_ingestion_status(
+        USER_B,
+        canonical_b,
+        provider_metadata={"id": alias, "title": "Other owner's fixture"},
+        legacy_keys=(alias,),
+    )
+    assert owner_b_enqueued is True
+    assert owner_b_claim["canonical_paper_id"] == canonical_b
+
+
+def test_claim_normalizes_identifiers_before_lock_key_generation(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    canonical_id = "a2345678-1234-4234-8234-123456789012"
+    observed_lock_keys = []
+    original_write_tx = pipeline._status_write_tx
+
+    class ConnectionProxy:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def lock_keys(self, owner_id, paper_ids):
+            observed_lock_keys.append((owner_id, list(paper_ids)))
+
+    @contextmanager
+    def write_tx_with_lock_capture():
+        with original_write_tx() as connection:
+            yield ConnectionProxy(connection)
+
+    monkeypatch.setattr(pipeline, "_status_write_tx", write_tx_with_lock_capture)
+    pipeline.claim_ingestion_status(
+        USER_A,
+        f" {canonical_id} ",
+        provider_metadata={"id": "  openalex:W123  "},
+        legacy_keys=("openalex:W123", "  openalex:W123  ", "  "),
+    )
+    assert len(observed_lock_keys) == 1
+    owner_id, lock_keys = observed_lock_keys[0]
+    assert owner_id == USER_A
+    assert lock_keys == [canonical_id, "openalex:W123"]
+
+
+def test_caller_lookup_rejects_aliases_resolving_to_different_canonical_papers(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    canonical_a = "42345678-1234-4234-8234-123456789012"
+    canonical_b = "52345678-1234-4234-8234-123456789012"
+    alias_a = "doi:split-lookup-a"
+    alias_b = "doi:split-lookup-b"
+    pipeline.claim_ingestion_status(USER_A, canonical_a, provider_metadata={"id": alias_a})
+    pipeline.claim_ingestion_status(USER_A, canonical_b, provider_metadata={"id": alias_b})
+
+    with pytest.raises(pipeline.IngestionAliasConflictError):
+        pipeline.get_ingestion_status_for_caller(USER_A, legacy_keys=(alias_a, alias_b))
+
+
+def test_conflicting_legacy_canonical_metadata_fails_without_partial_claim(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    legacy_alias = "legacy:canonical-mismatch"
+    requested_id = "72345678-1234-4234-8234-123456789012"
+    other_id = "82345678-1234-4234-8234-123456789012"
+    with pipeline._status_write_tx() as conn:
+        conn.execute(
+            "INSERT INTO paper_statuses(owner_id,paper_id,data) VALUES(?,?,?)",
+            (USER_A, legacy_alias, json.dumps({"status": "ready", "canonical_paper_id": other_id})),
+        )
+
+    with pytest.raises(pipeline.IngestionAliasConflictError):
+        pipeline.claim_ingestion_status(
+            USER_A,
+            requested_id,
+            provider_metadata={"id": legacy_alias},
+            legacy_keys=(legacy_alias,),
+        )
+    assert pipeline.get_ingestion_status(USER_A, requested_id) is None
+    with pipeline._readonly_status_conn() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM paper_status_aliases WHERE owner_id=? AND alias_key=?",
+            (USER_A, legacy_alias),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (USER_A, legacy_alias),
+        ).fetchone()[0] == 1
+
+
+def test_claim_rolls_back_status_when_alias_persistence_fails(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    canonical = "92345678-1234-4234-8234-123456789012"
+
+    def fail_persistence(*_args, **_kwargs):
+        raise pipeline.PipelineError("fixture alias persistence failure")
+
+    monkeypatch.setattr(pipeline, "_persist_status_aliases", fail_persistence)
+    with pytest.raises(pipeline.PipelineError, match="fixture alias persistence failure"):
+        pipeline.claim_ingestion_status(
+            USER_A,
+            canonical,
+            provider_metadata={"id": "doi:transaction-rollback"},
+            legacy_keys=("doi:transaction-rollback",),
+        )
+    assert pipeline.get_ingestion_status(USER_A, canonical) is None
+
+
+def test_legacy_status_row_promotes_to_canonical_and_preserves_lease_and_generations(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    legacy_id = "openalex:W-legacy-promotion"
+    canonical_id = "62345678-1234-4234-8234-123456789012"
+    lease = pipeline._format_utc(pipeline._utc_now() + pipeline.timedelta(minutes=2))
+    legacy_state = {
+        "paper_id": legacy_id,
+        "canonical_paper_id": canonical_id,
+        "status": "indexing",
+        "stage": "embeddings",
+        "job_id": "legacy-active-job",
+        "attempt": 4,
+        "heartbeat_at": pipeline._format_utc(pipeline._utc_now()),
+        "lease_expires_at": lease,
+        "vector_generation_seq": 7,
+        "vector_generation_id": "vgen_7",
+        "pending_vector_generations": [{"generation_id": "vgen_pending"}],
+        "reclaimable_vector_generations": [{"generation_id": "vgen_old"}],
+        "graph_generation_seq": 3,
+        "graph_generation_id": "ggen_3",
+        "pending_graph_generations": [{"generation_id": "ggen_pending"}],
+        "reclaimable_graph_generations": [{"generation_id": "ggen_old"}],
+    }
+    with pipeline._status_write_tx() as conn:
+        conn.execute(
+            "INSERT INTO paper_statuses(owner_id,paper_id,data) VALUES(?,?,?)",
+            (USER_A, legacy_id, json.dumps(legacy_state)),
+        )
+
+    promoted, enqueued = pipeline.claim_ingestion_status(
+        USER_A,
+        canonical_id,
+        provider_metadata={"id": f" {legacy_id} "},
+        legacy_keys=(legacy_id,),
+    )
+    assert enqueued is False
+    assert promoted["paper_id"] == canonical_id
+    assert promoted["canonical_paper_id"] == canonical_id
+    assert promoted["job_id"] == "legacy-active-job"
+    assert promoted["attempt"] == 4
+    assert promoted["lease_expires_at"] == lease
+    for key in (
+        "vector_generation_seq", "vector_generation_id", "pending_vector_generations",
+        "reclaimable_vector_generations", "graph_generation_seq", "graph_generation_id",
+        "pending_graph_generations", "reclaimable_graph_generations",
+    ):
+        assert promoted[key] == legacy_state[key]
+    assert pipeline.get_ingestion_status(USER_A, legacy_id) is None
+    assert pipeline.get_ingestion_status(USER_A, canonical_id)["job_id"] == "legacy-active-job"
+    assert pipeline.get_ingestion_status_for_caller(USER_A, legacy_keys=(legacy_id,))["paper_id"] == canonical_id
+
+
+def test_purging_canonical_status_removes_its_alias_mappings(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("NEO4J_URI", raising=False)
+    monkeypatch.delenv("NEO4J_USERNAME", raising=False)
+    monkeypatch.delenv("NEO4J_PASSWORD", raising=False)
+    canonical = "32345678-1234-4234-8234-123456789012"
+    alias = "openalex:W-durable-purge"
+    claim, _ = pipeline.claim_ingestion_status(
+        USER_A,
+        canonical,
+        provider_metadata={"id": alias, "title": "Purge fixture"},
+        legacy_keys=(alias,),
+    )
+    pipeline._save_status(USER_A, canonical, status="ready", lease_expires_at=None)
+
+    class Collection:
+        def delete(self, **_kwargs):
+            return None
+
+    result = pipeline.purge_paper_index_data(USER_A, canonical, collection=Collection())
+    assert result["alias_rows_removed"] == 1
+    assert pipeline.get_ingestion_status(USER_A, canonical) is None
+    with pipeline._readonly_status_conn() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM paper_status_aliases WHERE owner_id=? AND alias_key=?",
+            (USER_A, alias),
+        ).fetchone()[0] == 0
 
 
 def test_stale_lease_reclaim_fencing_and_no_self_revive(monkeypatch, tmp_path):
@@ -2448,12 +2702,15 @@ def test_reconcile_vector_generations_ownership_concurrency_resurrection_and_ide
             page=None, section="Abstract", access_type="abstract_only", chunker_version=pipeline.CHUNKER_VERSION,
         )
     ]
-    claim_ab, _ = pipeline.claim_ingestion_status(USER_A, abandoned_paper_uuid, provider_metadata=meta, lease_seconds=5.0)
+    # This synthetic paper has no external identifier; reusing `meta` here would
+    # intentionally bind the same DOI alias to a different canonical UUID.
+    abandoned_meta = {**meta, "id": abandoned_paper_uuid}
+    claim_ab, _ = pipeline.claim_ingestion_status(USER_A, abandoned_paper_uuid, provider_metadata=abandoned_meta, lease_seconds=5.0)
     gen_ab, seq_ab, _ = pipeline._allocate_pending_vector_generation(
         USER_A, abandoned_paper_uuid, expected_job_id=claim_ab["job_id"], lease_seconds=0.05
     )
     assert seq_ab == 1
-    pipeline._index_chunks(USER_A, abandoned_chunks, paper_uuid=abandoned_paper_uuid, generation_id=gen_ab, generation_seq=seq_ab, provider_metadata=meta, collection=coll)
+    pipeline._index_chunks(USER_A, abandoned_chunks, paper_uuid=abandoned_paper_uuid, generation_id=gen_ab, generation_seq=seq_ab, provider_metadata=abandoned_meta, collection=coll)
     time.sleep(0.08)
     recon_ab = pipeline.reconcile_vector_generations(USER_A, abandoned_paper_uuid, collection=coll, grace_seconds=0.0)
     assert recon_ab["snapshot_seq"] == 1
@@ -3099,3 +3356,137 @@ def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsist
     assert "[S99]" not in intro["content"]
     assert "[S1]" in intro["content"]
     assert intro["citation_indices"] == [1]
+
+
+def test_cross_paper_retrieval_comparison_concepts_and_grounded_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    owner = "00000000-0000-4000-8000-000000000033"
+    other = "00000000-0000-4000-8000-000000000044"
+    p_tech = "11111111-1111-4111-8111-111111111101"
+    p_ped = "22222222-2222-4222-8222-222222222202"
+
+    chunks_by_paper = {
+        p_tech: [
+            {
+                "id": f"{p_tech}#vg1#0",
+                "chunk_id": f"{p_tech}#vg1#0",
+                "text": "ResearchGraph AI uses hybrid RAG over ChromaDB and Neo4j achieving 0.91 MRR.",
+                "metadata": {
+                    "owner_id": owner, "paper_uuid": p_tech, "paper_id": p_tech, "generation_id": "vg1",
+                    "chunk_id": f"{p_tech}#vg1#0", "chunk_index": 0, "page": 1, "section": "Results",
+                    "title": "ResearchGraph AI",
+                },
+            }
+        ],
+        p_ped: [
+            {
+                "id": f"{p_ped}#vg2#0",
+                "chunk_id": f"{p_ped}#vg2#0",
+                "text": "Inclusive pedagogy builds academic and social self-concept through dialogic inclusion.",
+                "metadata": {
+                    "owner_id": owner, "paper_uuid": p_ped, "paper_id": p_ped, "generation_id": "vg2",
+                    "chunk_id": f"{p_ped}#vg2#0", "chunk_index": 0, "page": 4, "section": "Theoretical Framework",
+                    "title": "Inclusive Pedagogy",
+                },
+            }
+        ],
+    }
+
+    for pid, vgen, title, authors in [
+        (p_tech, "vg1", "ResearchGraph AI", ["Alice Mercer"]),
+        (p_ped, "vg2", "Inclusive Pedagogy", ["Elena Vance"]),
+    ]:
+        pipeline._save_status(
+            owner,
+            pid,
+            status="ready",
+            vector_ready=True,
+            vector_generation_id=vgen,
+            graph_ready=True,
+            graph_generation_id=f"gg-{vgen}",
+            source_vector_generation_id=vgen,
+            paper={"id": pid, "title": title, "authors": authors, "abstract": f"{title} abstract."},
+        )
+
+    class _FakeCol:
+        def query(self, query_embeddings=None, n_results=5, where=None, include=None):
+            where_str = json.dumps(where or {})
+            target = p_tech if p_tech in where_str else (p_ped if p_ped in where_str else p_tech)
+            rows = chunks_by_paper[target]
+            return {
+                "ids": [[r["id"] for r in rows]],
+                "documents": [[r["text"] for r in rows]],
+                "metadatas": [[r["metadata"] for r in rows]],
+                "distances": [[0.1]],
+            }
+
+        def get(self, where=None, limit=100, include=None):
+            where_str = json.dumps(where or {})
+            target = p_tech if p_tech in where_str else p_ped
+            rows = chunks_by_paper[target]
+            return {
+                "ids": [r["id"] for r in rows],
+                "documents": [r["text"] for r in rows],
+                "metadatas": [r["metadata"] for r in rows],
+            }
+
+    class _MultiProvider:
+        dimension = 768
+        def embed(self, texts, task_type="RETRIEVAL_DOCUMENT", expected_dimension=768):
+            return [[0.01] * 768 for _ in texts]
+
+        def complete(self, messages, json_mode=False, max_tokens=2048):
+            if json_mode:
+                return json.dumps({
+                    "summary": "Conceptual and technical insights grounded in [S1], ignoring [S99].",
+                    "key_findings": ["Finds evidence [S1]."],
+                    "methodology": "Not reported in the selected source",
+                    "results_metrics": "Not reported in the selected source",
+                    "limitations": "Not reported in the selected source",
+                })
+            return "ResearchGraph AI is authored by Alice Mercer [S1] while Inclusive Pedagogy is authored by Elena Vance [S2]."
+
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda *a, **kw: _FakeCol())
+    monkeypatch.setattr(pipeline, "GeminiProvider", lambda: _MultiProvider())
+    monkeypatch.setattr(
+        pipeline,
+        "_fetch_consistent_canonical_subgraph",
+        lambda *a, **kw: {
+            "nodes": [],
+            "edges": [],
+            "graph_consistent": True,
+            "triples": [
+                {"paper_id": p_tech, "subject": "ResearchGraph AI", "subject_type": "Paper", "relation": "USES_METHOD", "object": "Hybrid RAG", "object_type": "Method", "evidence": "hybrid RAG over ChromaDB"},
+                {"paper_id": p_tech, "subject": "ResearchGraph AI", "subject_type": "Paper", "relation": "RELATED_TO", "object": "Interpretability", "object_type": "Concept", "evidence": "evidence grounded"},
+                {"paper_id": p_ped, "subject": "Inclusive Pedagogy", "subject_type": "Paper", "relation": "RELATED_TO", "object": "Interpretability", "object_type": "Concept", "evidence": "learner interpretation"},
+            ],
+        },
+    )
+
+    # 1. Cross-paper _query_chunks retrieves BOTH papers even when scored independently
+    hits = pipeline._query_chunks(owner, "Compare methodology and interpretation", [p_tech, p_ped])
+    assert { (h["metadata"]["paper_uuid"]) for h in hits } == {p_tech, p_ped}
+
+    # 2. compare_papers separates shared concepts from shared technical bridges and preserves Not reported for conceptual algorithms
+    cmp_res = pipeline.compare_papers(owner, [p_tech, p_ped], include_synthesis=False)
+    assert {c["paper_id"] for c in cmp_res["citations"]} == {p_tech, p_ped}
+    assert cmp_res["matrix"][p_ped]["algorithms"] == "Not reported in the selected source"
+    assert [c["entity"] for c in cmp_res["shared_concepts"]] == ["Interpretability"]
+    assert cmp_res["shared_technical_connections"] == []
+    assert "Shared conceptual themes only" in cmp_res["summary"]["connections_narrative"]
+
+    # 3. query_research handles multi-paper author question with distinct per-paper citations
+    qr = pipeline.query_research(owner, "Who are the authors of both papers?", [p_tech, p_ped])
+    assert {c["paper_id"] for c in qr["citations"]} == {p_tech, p_ped}
+    assert "Alice Mercer" in qr["answer"] and "Elena Vance" in qr["answer"]
+
+    # 4. summarize_paper_grounded sanitizes invalid [S99] and keeps valid [S1] + enforces owner isolation
+    summ = pipeline.summarize_paper_grounded(owner, p_ped, mode="expert")
+    assert "[S99]" not in summ["summary"]
+    assert "[S1]" in summ["summary"]
+    assert 99 in summ["rag_metadata"]["invalid_citations_rejected"]
+
+    other_summ = pipeline.summarize_paper_grounded(other, p_ped, mode="simple")
+    assert other_summ["answer_type"] == "insufficient_context"
+    assert other_summ["citations"] == []

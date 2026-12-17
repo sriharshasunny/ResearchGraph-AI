@@ -92,6 +92,7 @@ def test_mint_staging_jwts_success_masks_writes_github_env_and_verifies_headers(
 
     env_text = env_file.read_text(encoding="utf-8")
     assert f"TEST_SUPABASE_USER_A_JWT={tok_a}\n" in env_text
+    assert f"TEST_STATUS_OWNER_ID={uid_a}\n" in env_text
     assert f"TEST_SUPABASE_USER_B_JWT={tok_b}\n" in env_text
     assert refresh_a not in env_text
     assert refresh_b not in env_text

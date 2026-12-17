@@ -11,6 +11,7 @@ import type {
   WorkspaceItem,
 } from '../types';
 import { useAuth } from './AuthContext';
+import { useFeedback } from './feedbackStore';
 import { normalizeAuthenticatedUserId } from '../lib/userStorage';
 import { parseAppPageFromPath } from '../components/glass/appRouteHelpers';
 import {
@@ -25,6 +26,7 @@ import {
   deleteWorkspaceFolder as apiDeleteWorkspaceFolder,
   deleteWorkspaceMilestone as apiDeleteWorkspaceMilestone,
   getWorkspaceOrganizer as apiGetWorkspaceOrganizer,
+  ingestPaper as apiIngestPaper,
   listOwnedPapers,
   listWorkspaceChatMessages as apiListWorkspaceChatMessages,
   listWorkspacePaperIds,
@@ -61,6 +63,7 @@ import {
   type ReadingStatus,
   type WorkspaceState,
 } from './workspaceIsolation';
+import { persistWorkspacePaperAttachment } from './workspacePaperAttachment';
 
 export type { ReadingStatus } from './workspaceIsolation';
 
@@ -148,7 +151,7 @@ interface AppContextType {
     msg: ChatMessage,
     scopedPaperIds?: string[],
   ) => Promise<void>;
-  addPaperToWorkspaceState: (paper: Paper, workspaceId?: string, folderId?: string | null) => Promise<void>;
+  addPaperToWorkspaceState: (paper: Paper, workspaceId?: string, folderId?: string | null, options?: { notifySuccess?: boolean }) => Promise<void>;
   removePaperFromWorkspaceState: (paperId: string, workspaceId?: string) => Promise<void>;
   refreshRemoteWorkspaces: () => Promise<void>;
   refreshActiveWorkspaceOrganizer: () => Promise<void>;
@@ -266,12 +269,19 @@ const toChatMessageFromSummary = (m: WorkspaceChatMessageSummary): ChatMessage =
     ? m.citations.map(c => ({
         id: c.paper_id,
         index: c.index,
+        paperId: c.paper_id,
+        sourceId: c.source_id,
+        sourceType: c.source_type,
+        chunkId: c.chunk_id,
         title: c.title,
         url: resolveUrlFromCit(c),
         doi: c.doi || undefined,
+        doiUrl: c.doi_url || undefined,
         page: c.page,
         section: c.section,
         supportingPassage: c.supporting_passage,
+        accessType: c.access_type,
+        score: c.score,
       }))
     : undefined,
   relatedConcepts: Array.isArray(m.related_concepts) ? m.related_concepts : undefined,
@@ -305,6 +315,7 @@ const mapWorkspaceSummary = (ws: WorkspaceSummary, paperIds: string[], prev?: Wo
 
 export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const { user, loading: authLoading } = useAuth();
+  const { notify } = useFeedback();
   const activeUserId = authLoading ? null : normalizeAuthenticatedUserId(user?.id);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -316,6 +327,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [workspaceMutationError, setWorkspaceMutationError] = useState<string | null>(null);
   const [chatSessionsByWorkspace, setChatSessionsByWorkspace] = useState<Record<string, WorkspaceChatSessionItem[]>>({});
   const organizerAbortRef = useRef<AbortController | null>(null);
+  const organizerWorkspaceIdRef = useRef<string | null>(null);
   const activeWorkspaceIdRef = useRef<string>(DEFAULT_LOCAL_WORKSPACE_ID);
 
   const clearWorkspaceMutationError = useCallback(() => setWorkspaceMutationError(null), []);
@@ -430,6 +442,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const resetPrivateState = useCallback(() => {
     organizerAbortRef.current?.abort();
+    organizerAbortRef.current = null;
+    organizerWorkspaceIdRef.current = null;
+    setWorkspaceBundleLoading(false);
     setChatSessionsByWorkspace({});
     setWorkspaceSyncError(null);
     setWorkspaceBundleError(null);
@@ -473,13 +488,23 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   }, [updateWorkspace]);
 
-  const loadWorkspaceOrganizer = useCallback(async (workspaceId: string) => {
+  const loadWorkspaceOrganizer = useCallback(async (workspaceId: string, force = false) => {
     if (!activeUserId || !UUID_REGEX.test(workspaceId)) {
+      return;
+    }
+    const currentRequest = organizerAbortRef.current;
+    if (
+      !force &&
+      currentRequest &&
+      !currentRequest.signal.aborted &&
+      organizerWorkspaceIdRef.current === workspaceId
+    ) {
       return;
     }
     organizerAbortRef.current?.abort();
     const controller = new AbortController();
     organizerAbortRef.current = controller;
+    organizerWorkspaceIdRef.current = workspaceId;
     setWorkspaceBundleLoading(true);
     setWorkspaceBundleError(null);
     try {
@@ -505,7 +530,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const currentWs = prev.workspaces.find((ws) => ws.id === workspaceId);
         return applyCloudOrganizerBundle(prev, {
           workspaceId,
-          activeWorkspaceId: activeWorkspaceIdRef.current,
+          activeWorkspaceId: workspaceId,
           aborted: controller.signal.aborted,
           cloudWorkspace: mapWorkspaceSummary(bundle.workspace, paperIds, currentWs),
           folders,
@@ -517,7 +542,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
       });
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || activeWorkspaceIdRef.current !== workspaceId) return;
       const failureMsg =
         error instanceof Error && error.message.trim().length > 0
           ? error.message
@@ -527,6 +552,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     } finally {
       if (organizerAbortRef.current === controller) {
         organizerAbortRef.current = null;
+        organizerWorkspaceIdRef.current = null;
         setWorkspaceBundleLoading(false);
       }
     }
@@ -563,7 +589,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         void mig;
       }
 
-      let targetLoadWsId: string | null = null;
       updateWorkspace((prev) => {
         const mergedPaperMap = new Map(prev.allPapers.map((p) => [p.id, p]));
         for (const rp of remotePapers) {
@@ -576,9 +601,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const localOnlyWorkspaces = prev.workspaces.filter((ws) => !ws.isBackendSynced);
         const mergedRemote = remoteWsEntries.map((remoteWs) => {
           const prevLocal = prev.workspaces.find((w) => w.id === remoteWs.id);
-          const extraLocalIds = (prevLocal?.paperIds || []).filter(
-            (pid) => !remoteWs.paperIds.includes(pid) && !UUID_REGEX.test(pid),
-          );
           return {
             ...remoteWs,
             folders: prevLocal?.folders?.length ? prevLocal.folders : remoteWs.folders,
@@ -587,7 +609,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             paperReadingStatuses: prevLocal?.paperReadingStatuses ?? {},
             paperNotesMap: prevLocal?.paperNotesMap ?? {},
             tasks: prevLocal?.tasks ?? [],
-            paperIds: Array.from(new Set([...remoteWs.paperIds, ...extraLocalIds])),
+            // Cloud workspace membership is authoritative on the server. Keep browser-only IDs
+            // in local workspaces only; merging them here made cloud UI scope disagree with RAG.
+            paperIds: remoteWs.paperIds,
           };
         });
         const filteredLocal = mergedRemote.length > 0
@@ -598,9 +622,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const chosenActive =
           fallbackList.find((ws) => ws.id === prev.activeWorkspaceId) || fallbackList[0];
         activeWorkspaceIdRef.current = chosenActive.id;
-        if (chosenActive.isBackendSynced && UUID_REGEX.test(chosenActive.id)) {
-          targetLoadWsId = chosenActive.id;
-        }
         return {
           ...prev,
           allPapers: [...mergedPaperMap.values()],
@@ -610,15 +631,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           activeProject: chosenActive.name,
         };
       });
-      if (targetLoadWsId) {
-        void loadWorkspaceOrganizer(targetLoadWsId);
-      }
     } catch (error) {
       setWorkspaceSyncError(error instanceof Error ? error.message : 'Could not sync workspaces with cloud.');
     } finally {
       setWorkspaceSyncLoading(false);
     }
-  }, [activeUserId, loadWorkspaceOrganizer, updateWorkspace]);
+  }, [activeUserId, updateWorkspace]);
 
   useEffect(() => {
     if (!activeUserId) return;
@@ -628,16 +646,24 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [activeUserId, refreshRemoteWorkspaces]);
 
+  const activeWorkspaceForOrganizer = effectiveWorkspace.workspaces.find(
+    workspaceItem => workspaceItem.id === effectiveWorkspace.activeWorkspaceId,
+  );
+  const activeWorkspaceIsBackendSynced = Boolean(
+    activeWorkspaceForOrganizer?.isBackendSynced && UUID_REGEX.test(effectiveWorkspace.activeWorkspaceId),
+  );
+
   useEffect(() => {
     activeWorkspaceIdRef.current = effectiveWorkspace.activeWorkspaceId;
-    const activeWs = effectiveWorkspace.workspaces.find(w => w.id === effectiveWorkspace.activeWorkspaceId);
-    if (activeUserId && activeWs?.isBackendSynced && UUID_REGEX.test(activeWs.id)) {
-      void loadWorkspaceOrganizer(activeWs.id);
+    if (activeUserId && activeWorkspaceIsBackendSynced) {
+      void loadWorkspaceOrganizer(effectiveWorkspace.activeWorkspaceId);
+    } else if (organizerAbortRef.current) {
+      organizerAbortRef.current.abort();
     }
-  }, [activeUserId, effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, loadWorkspaceOrganizer]);
+  }, [activeUserId, effectiveWorkspace.activeWorkspaceId, activeWorkspaceIsBackendSynced, loadWorkspaceOrganizer]);
 
   const refreshActiveWorkspaceOrganizer = useCallback(async () => {
-    await loadWorkspaceOrganizer(activeWorkspaceIdRef.current);
+    await loadWorkspaceOrganizer(activeWorkspaceIdRef.current, true);
   }, [loadWorkspaceOrganizer]);
 
   const createUserWorkspace = useCallback(async (
@@ -658,9 +684,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       activeWorkspaceId: item.id,
       activeProject: item.name,
     }));
-    await loadWorkspaceOrganizer(item.id);
+    notify({ type: 'success', title: 'Workspace created', description: `“${item.name}” is ready to organize.` });
     return item;
-  }, [loadWorkspaceOrganizer, updateWorkspace]);
+  }, [notify, updateWorkspace]);
 
   const updateWorkspaceMeta = useCallback(async (
     workspaceId: string,
@@ -692,7 +718,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Could not update workspace in cloud.';
         setWorkspaceMutationError(msg);
+        notify({ type: 'error', title: 'Workspace update failed', description: msg });
         throw error;
+      }
+      if (patch.name !== undefined || patch.description !== undefined || patch.color !== undefined || patch.pinned !== undefined) {
+        notify({ type: 'success', title: 'Workspace updated', description: 'Your workspace details were saved.' });
       }
       return;
     }
@@ -708,7 +738,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         activeProject: updatedActive?.name || prev.activeProject,
       };
     });
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    if (patch.name !== undefined || patch.description !== undefined || patch.color !== undefined || patch.pinned !== undefined) {
+      notify({ type: 'success', title: 'Workspace updated', description: 'Your workspace details were saved.' });
+    }
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const deleteLocalWorkspace = useCallback(async (workspaceId: string) => {
     setWorkspaceMutationError(null);
@@ -719,7 +752,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Could not delete workspace.';
         setWorkspaceMutationError(msg);
-        return;
+        throw error;
       }
     }
     updateWorkspace((prev) => {
@@ -734,13 +767,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         activeProject: nextActive.name,
       };
     });
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Workspace deleted', description: targetWs ? `“${targetWs.name}” was deleted.` : 'The workspace was deleted.' });
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const addFolderToWorkspace = useCallback(async (workspaceId: string, folderName: string): Promise<WorkspaceFolderItem | null> => {
     const trimmed = folderName.trim();
     if (!trimmed) return null;
     setWorkspaceMutationError(null);
     const targetWs = effectiveWorkspace.workspaces.find(ws => ws.id === workspaceId);
+    if (targetWs?.folderItems?.some(folder => folder.name.toLowerCase() === trimmed.toLowerCase())) return null;
     if (targetWs?.isBackendSynced && UUID_REGEX.test(workspaceId)) {
       try {
         const created = await apiCreateWorkspaceFolder(workspaceId, trimmed);
@@ -753,9 +788,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             return { ...ws, folderItems: nextItems, folders: nextItems.map(f => f.name) };
           }),
         }));
+        notify({ type: 'success', title: 'Folder created', description: `“${trimmed}” was added to the workspace.` });
         return item;
       } catch (error) {
-        setWorkspaceMutationError(error instanceof Error ? error.message : 'Failed to create folder.');
+        const message = error instanceof Error ? error.message : 'Failed to create folder.';
+        setWorkspaceMutationError(message);
+        notify({ type: 'error', title: 'Folder creation failed', description: message });
         return null;
       }
     }
@@ -777,8 +815,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return { ...ws, folderItems: nextItems, folders: nextItems.map(f => f.name) };
       }),
     }));
+    notify({ type: 'success', title: 'Folder created', description: `“${trimmed}” was added to the workspace.` });
     return localFolder;
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const renameFolderInWorkspace = useCallback(async (workspaceId: string, folderId: string, newName: string) => {
     const trimmed = newName.trim();
@@ -797,8 +836,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             return { ...ws, folderItems: nextItems, folders: nextItems.map(f => f.name) };
           }),
         }));
+        notify({ type: 'success', title: 'Folder renamed', description: `The folder is now “${trimmed}”.` });
       } catch (error) {
-        setWorkspaceMutationError(error instanceof Error ? error.message : 'Failed to rename folder.');
+        const message = error instanceof Error ? error.message : 'Failed to rename folder.';
+        setWorkspaceMutationError(message);
+        notify({ type: 'error', title: 'Folder rename failed', description: message });
       }
       return;
     }
@@ -811,7 +853,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return { ...ws, folderItems: nextItems, folders: nextItems.map(f => f.name) };
       }),
     }));
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Folder renamed', description: `The folder is now “${trimmed}”.` });
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const deleteFolderInWorkspace = useCallback(async (workspaceId: string, folderId: string) => {
     setWorkspaceMutationError(null);
@@ -820,7 +863,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       try {
         await apiDeleteWorkspaceFolder(workspaceId, folderId);
       } catch (error) {
-        setWorkspaceMutationError(error instanceof Error ? error.message : 'Failed to delete folder.');
+        const message = error instanceof Error ? error.message : 'Failed to delete folder.';
+        setWorkspaceMutationError(message);
+        notify({ type: 'error', title: 'Folder deletion failed', description: message });
         return;
       }
     }
@@ -841,7 +886,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
       }),
     }));
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Folder deleted', description: 'The folder was removed from the workspace.' });
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const assignPaperFolder = useCallback(async (workspaceId: string, paperId: string, folderId: string | null) => {
     setWorkspaceMutationError(null);
@@ -924,8 +970,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ),
         }));
       } catch (error) {
-        setWorkspaceMutationError(error instanceof Error ? error.message : 'Failed to create milestone.');
+        const message = error instanceof Error ? error.message : 'Failed to create milestone.';
+        setWorkspaceMutationError(message);
+        notify({ type: 'error', title: 'Milestone creation failed', description: message });
+        return;
       }
+      notify({ type: 'success', title: 'Milestone created', description: `“${trimmed}” was added to the project.` });
       return;
     }
 
@@ -943,7 +993,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           : ws,
       ),
     }));
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Milestone created', description: `“${trimmed}” was added to the project.` });
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const editProjectTask = useCallback(async (
     workspaceId: string,
@@ -971,8 +1022,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ),
         }));
       } catch (error) {
-        setWorkspaceMutationError(error instanceof Error ? error.message : 'Failed to update milestone.');
+        const message = error instanceof Error ? error.message : 'Failed to update milestone.';
+        setWorkspaceMutationError(message);
+        notify({ type: 'error', title: 'Milestone update failed', description: message });
+        return;
       }
+      notify({ type: 'success', title: 'Milestone updated', description: 'Your project milestone was saved.' });
       return;
     }
 
@@ -1001,7 +1056,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           : ws,
       ),
     }));
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Milestone updated', description: 'Your project milestone was saved.' });
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const toggleProjectTask = useCallback(async (workspaceId: string, taskId: string) => {
     const targetWs = effectiveWorkspace.workspaces.find(ws => ws.id === workspaceId);
@@ -1017,7 +1073,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       try {
         await apiDeleteWorkspaceMilestone(workspaceId, taskId);
       } catch (error) {
-        setWorkspaceMutationError(error instanceof Error ? error.message : 'Failed to delete milestone.');
+        const message = error instanceof Error ? error.message : 'Failed to delete milestone.';
+        setWorkspaceMutationError(message);
+        notify({ type: 'error', title: 'Milestone deletion failed', description: message });
         return;
       }
     }
@@ -1032,7 +1090,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           : ws,
       ),
     }));
-  }, [effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Milestone deleted', description: 'The milestone was removed from the project.' });
+  }, [effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const loadChatMessagesForSession = useCallback(async (
     workspaceId: string,
@@ -1060,6 +1119,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ...prev,
         [workspaceId]: [item, ...(prev[workspaceId] || [])],
       }));
+      notify({ type: 'success', title: 'Research session created', description: `“${item.title}” is ready.` });
       return item;
     }
     const localSession: WorkspaceChatSessionItem = {
@@ -1075,8 +1135,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ...prev,
       [workspaceId]: [localSession, ...(prev[workspaceId] || [])],
     }));
+    notify({ type: 'success', title: 'Research session created', description: `“${localSession.title}” is ready.` });
     return localSession;
-  }, [effectiveWorkspace.workspaces]);
+  }, [effectiveWorkspace.workspaces, notify]);
 
   const updateChatSessionInWorkspace = useCallback(async (
     workspaceId: string,
@@ -1097,6 +1158,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ...prev,
         [workspaceId]: (prev[workspaceId] || []).map(s => (s.id === sessionId ? mapped : s)),
       }));
+      notify({
+        type: 'success',
+        title: patch.scopeMode !== undefined || patch.scopedPaperIds !== undefined ? 'Session scope updated' : patch.title !== undefined ? 'Session renamed' : 'Session updated',
+        description: patch.scopeMode !== undefined || patch.scopedPaperIds !== undefined ? 'The sources for this conversation were updated.' : undefined,
+      });
       return;
     }
     setChatSessionsByWorkspace(prev => ({
@@ -1105,7 +1171,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         s.id === sessionId ? { ...s, ...patch } : s,
       ),
     }));
-  }, [effectiveWorkspace.workspaces]);
+    notify({
+      type: 'success',
+      title: patch.scopeMode !== undefined || patch.scopedPaperIds !== undefined ? 'Session scope updated' : patch.title !== undefined ? 'Session renamed' : 'Session updated',
+      description: patch.scopeMode !== undefined || patch.scopedPaperIds !== undefined ? 'The sources for this conversation were updated.' : undefined,
+    });
+  }, [effectiveWorkspace.workspaces, notify]);
 
   const deleteChatSessionInWorkspace = useCallback(async (workspaceId: string, sessionId: string) => {
     setWorkspaceMutationError(null);
@@ -1117,7 +1188,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ...prev,
       [workspaceId]: (prev[workspaceId] || []).filter(s => s.id !== sessionId),
     }));
-  }, [effectiveWorkspace.workspaces]);
+    notify({ type: 'success', title: 'Research session deleted', description: 'The conversation was removed.' });
+  }, [effectiveWorkspace.workspaces, notify]);
 
   const persistChatMessageInSession = useCallback(async (
     workspaceId: string,
@@ -1135,13 +1207,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       answer_type: msg.answerType ?? null,
       citations: (msg.citations || []).map(c => ({
         index: c.index,
+        source_id: c.sourceId,
+        source_type: c.sourceType,
         paper_id: c.id,
         title: c.title,
         doi: c.doi ?? null,
         url: c.url ?? null,
         page: c.page ?? null,
         section: c.section ?? null,
-        chunk_id: `${c.id}-${c.index}`,
+        chunk_id: c.chunkId || `${c.id}-${c.index}`,
         supporting_passage: c.supportingPassage || '',
       })),
       related_concepts: msg.relatedConcepts || [],
@@ -1149,24 +1223,41 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   }, [effectiveWorkspace.workspaces]);
 
-  const addPaperToWorkspaceState = useCallback(async (paper: Paper, workspaceId?: string, folderId: string | null = null) => {
+  const addPaperToWorkspaceState = useCallback(async (paper: Paper, workspaceId?: string, folderId: string | null = null, options: { notifySuccess?: boolean } = {}) => {
     const targetWorkspaceId = workspaceId || effectiveWorkspace.activeWorkspaceId;
     const targetWs = effectiveWorkspace.workspaces.find((ws) => ws.id === targetWorkspaceId);
+    const alreadyAttached = Boolean(targetWs?.paperIds.includes(paper.id));
+    let persistedPaper = paper;
+    if (targetWs?.isBackendSynced && UUID_REGEX.test(targetWs.id)) {
+      try {
+        persistedPaper = await persistWorkspacePaperAttachment(paper, targetWs.id, folderId, {
+          ingest: apiIngestPaper,
+          attach: async (workspace, paperId, folder) => apiAddPaperToWorkspace(workspace, paperId, {
+            folder_id: folder && UUID_REGEX.test(folder) ? folder : undefined,
+          }),
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to persist paper in backend workspace.';
+        setWorkspaceSyncError(message);
+        notify({ type: 'error', title: 'Could not add paper', description: message });
+        throw error;
+      }
+    }
     updateWorkspace((prev) => {
-      const exists = prev.allPapers.some((p) => p.id === paper.id);
+      const exists = prev.allPapers.some((p) => p.id === persistedPaper.id);
       const nextPapers = exists
-        ? prev.allPapers.map((p) => (p.id === paper.id ? { ...p, ...paper } : p))
-        : [paper, ...prev.allPapers];
-      const nextSaved = prev.savedPaperIds.includes(paper.id)
+        ? prev.allPapers.map((p) => (p.id === persistedPaper.id ? { ...p, ...persistedPaper } : p))
+        : [persistedPaper, ...prev.allPapers];
+      const nextSaved = prev.savedPaperIds.includes(persistedPaper.id)
         ? prev.savedPaperIds
-        : [paper.id, ...prev.savedPaperIds];
+        : [persistedPaper.id, ...prev.savedPaperIds];
       const nextWorkspaces = prev.workspaces.map((ws) =>
         ws.id === targetWorkspaceId
           ? {
               ...ws,
-              paperIds: ws.paperIds.includes(paper.id) ? ws.paperIds : [paper.id, ...ws.paperIds],
+              paperIds: ws.paperIds.includes(persistedPaper.id) ? ws.paperIds : [persistedPaper.id, ...ws.paperIds],
               paperFolders: folderId
-                ? { ...(ws.paperFolders || {}), [paper.id]: folderId }
+                ? { ...(ws.paperFolders || {}), [persistedPaper.id]: folderId }
                 : ws.paperFolders,
             }
           : ws,
@@ -1179,21 +1270,25 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         workspaces: nextWorkspaces,
       };
     });
-
-    if (targetWs?.isBackendSynced && UUID_REGEX.test(targetWs.id) && UUID_REGEX.test(paper.id)) {
-      try {
-        await apiAddPaperToWorkspace(targetWs.id, paper.id, {
-          folder_id: folderId && UUID_REGEX.test(folderId) ? folderId : undefined,
-        });
-      } catch (error) {
-        setWorkspaceSyncError(error instanceof Error ? error.message : 'Failed to persist paper in backend workspace.');
-      }
+    if (!alreadyAttached && options.notifySuccess !== false) {
+      notify({ type: 'success', title: 'Paper added to workspace', description: `“${persistedPaper.title}” is now in this workspace.` });
     }
-  }, [activeUserId, effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, updateWorkspace]);
+  }, [activeUserId, effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const removePaperFromWorkspaceState = useCallback(async (paperId: string, workspaceId?: string) => {
     const targetWorkspaceId = workspaceId || effectiveWorkspace.activeWorkspaceId;
     const targetWs = effectiveWorkspace.workspaces.find((ws) => ws.id === targetWorkspaceId);
+    if (!targetWs?.paperIds.includes(paperId)) return;
+    if (targetWs.isBackendSynced && UUID_REGEX.test(targetWs.id) && UUID_REGEX.test(paperId)) {
+      try {
+        await apiRemovePaperFromWorkspace(targetWs.id, paperId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to remove paper from backend workspace.';
+        setWorkspaceSyncError(message);
+        notify({ type: 'error', title: 'Could not remove paper', description: message });
+        throw error;
+      }
+    }
     updateWorkspace((prev) => ({
       ...prev,
       workspaces: prev.workspaces.map((ws) =>
@@ -1202,15 +1297,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           : ws,
       ),
     }));
-
-    if (targetWs?.isBackendSynced && UUID_REGEX.test(targetWs.id) && UUID_REGEX.test(paperId)) {
-      try {
-        await apiRemovePaperFromWorkspace(targetWs.id, paperId);
-      } catch (error) {
-        setWorkspaceSyncError(error instanceof Error ? error.message : 'Failed to remove paper from backend workspace.');
-      }
-    }
-  }, [effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, updateWorkspace]);
+    notify({ type: 'success', title: 'Paper removed', description: 'The paper was removed from this workspace.' });
+  }, [effectiveWorkspace.activeWorkspaceId, effectiveWorkspace.workspaces, notify, updateWorkspace]);
 
   const setChatScope = useCallback((chatScope: string) => {
     updateWorkspace((prev) => ({ ...prev, chatScope }));

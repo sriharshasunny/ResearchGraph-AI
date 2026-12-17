@@ -33,7 +33,13 @@ export interface PaperSearchResult {
   totalCount?: number;
 }
 
-const backendBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+// Local Vite development uses a same-origin proxy so the hosted API remains
+// reachable without requiring local CORS changes. Explicit env configuration
+// takes precedence for developers running a local or alternate backend.
+const backendBaseUrl = (
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? '/backend' : 'https://researchgraph-ai-qdl5.onrender.com')
+).replace(/\/$/, '');
 
 export interface IngestionStatus {
   paper_id: string;
@@ -86,6 +92,8 @@ export interface PrivatePdfUploadResponse {
 
 export interface RagCitation {
   index: number;
+  source_id?: string;
+  source_type?: 'abstract' | 'full_text' | 'metadata' | 'graph' | string;
   paper_id: string;
   title: string;
   authors?: string[];
@@ -112,11 +120,12 @@ export interface RagMetadata {
   graph_partial?: boolean;
   llm_unavailable?: boolean;
   invalid_citations_rejected?: number[];
+  invalid_source_refs?: string[];
 }
 
 export interface RagResponse {
   answer: string;
-  answer_type: 'grounded_generation' | 'retrieval_only' | 'insufficient_context';
+  answer_type: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'general_knowledge' | 'workspace_metadata';
   citations: RagCitation[];
   vector_evidence?: Array<{
     index: number;
@@ -130,6 +139,8 @@ export interface RagResponse {
     supporting_passage: string;
   }>;
   graph_evidence: Array<{
+    source_id?: string;
+    source_type?: 'graph' | string;
     paper_id?: string;
     paper_title?: string;
     relation?: string;
@@ -144,7 +155,18 @@ export interface RagResponse {
   shared_entities?: SharedGraphConnection[];
   graph_connections?: Array<Record<string, unknown>>;
   graph_partial?: boolean;
+  answer_plan?: {
+    intent?: string;
+    route_intent?: string;
+    requested_information?: string[];
+    response_style?: string;
+    explanation_depth?: string;
+    output_format?: string;
+    selected_source_types?: string[];
+    interpretation_mode?: string;
+  };
   rag_metadata?: RagMetadata;
+  scope_metadata?: { scope_mode: string; intent?: string; authorized_paper_count: number; retrieved_paper_count: number; graph_evidence_count: number; citations_count: number; covered_paper_count?: number };
 }
 
 export interface ResearchGraph {
@@ -251,6 +273,8 @@ export interface WorkflowContradiction {
   paper_b_id: string;
   paper_b_title: string;
   paper_b_claim: string;
+  paper_a_citation?: string | null;
+  paper_b_citation?: string | null;
   comparable: boolean;
   shared_datasets: string[];
   explanation: string;
@@ -266,14 +290,23 @@ export interface CompareResponse {
     authors: string[];
     year?: number | null;
     venue?: string | null;
+    source_type?: string | null;
+    access_type?: string | null;
     doi?: string | null;
     source_url?: string | null;
     abstract: string;
+    abstract_provenance?: { page?: number; section?: string; source?: string } | null;
     vector_ready: boolean;
     graph_consistent: boolean;
   }>;
   matrix: Record<string, Record<string, string>>;
   cell_citations?: Record<string, Record<string, number[]>>;
+  synthesis?: {
+    recommendation?: string;
+    key_conflicts?: string;
+    connections_narrative?: string;
+  } | null;
+  synthesis_status?: 'not_requested' | 'complete' | 'unavailable' | 'failed';
   contradictions?: WorkflowContradiction[];
   summary: {
     recommendation: string;
@@ -281,6 +314,8 @@ export interface CompareResponse {
     connections_narrative: string;
   };
   shared_connections: SharedGraphConnection[];
+  shared_technical_connections?: SharedGraphConnection[];
+  shared_concepts?: SharedGraphConnection[];
   connections_graph: ResearchGraph;
   citations: RagCitation[];
   graph_evidence: Array<Record<string, unknown>>;
@@ -390,11 +425,26 @@ export interface WorkspaceChatMessageSummary {
   workspace_id: string;
   role: 'user' | 'assistant';
   content: string;
-  answer_type?: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'error' | null;
+  answer_type?: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'general_knowledge' | 'workspace_metadata' | 'error' | null;
   citations: RagCitation[];
   related_concepts: string[];
   scoped_paper_ids: string[];
   created_at?: string | null;
+}
+
+export interface ResearchChatSession {
+  id: string; title: string; scope_mode: 'workspace' | 'library' | 'selected' | 'general';
+  workspace_id?: string | null; scoped_paper_ids: string[]; pinned: boolean; created_at: string; updated_at: string;
+}
+export interface ResearchChatMessage {
+  id: string; session_id: string; role: 'user' | 'assistant'; content: string; answer_type?: string | null;
+  citations: RagCitation[]; graph_evidence: Array<Record<string, unknown>>; related_concepts: string[];
+  scoped_paper_ids: string[]; created_at: string;
+}
+export interface ResearchActivityEvent {
+  id: string; event_type: string; category: string; title: string; description?: string | null;
+  entity_type?: string | null; entity_id?: string | null; workspace_id?: string | null; session_id?: string | null;
+  paper_id?: string | null; status?: string | null; metadata: Record<string, unknown>; created_at: string;
 }
 
 export interface WorkspaceOrganizerBundle {
@@ -445,7 +495,7 @@ const backendRequest = async <T,>(path: string, init?: RequestInit): Promise<T> 
   try {
     response = await fetch(`${backendBaseUrl}${path}`, { ...init, headers });
   } catch {
-    throw new Error('Research backend is unavailable. Set VITE_API_BASE_URL to the deployed FastAPI service.');
+    throw new Error('Could not reach the ResearchGraph API. The service may be waking up or temporarily unavailable. Try again shortly.');
   }
   const data = await response.json().catch(() => ({})) as { detail?: string };
   if (response.status === 401) {
@@ -462,7 +512,24 @@ export const ingestPaper = (paperId: string) => backendRequest<IngestionStatus>(
 export const getPaperIngestionStatus = (paperId: string) => backendRequest<IngestionStatus>(`/api/paper-status?paper_id=${encodeURIComponent(paperId)}`);
 
 export const getPaperDetails = async (paperId: string): Promise<Paper> => {
-  const data = await backendRequest<{ id: string; title: string; authors: Array<string | { name: string }>; abstract?: string; abstract_provenance?: Paper['abstractProvenance']; year?: number; doi?: string; venue?: string; source?: string; source_url?: string; pdf_url?: string; open_access?: boolean }>(`/api/paper?id=${encodeURIComponent(paperId)}`);
+  const data = await backendRequest<{
+    id: string;
+    title: string;
+    authors: Array<string | { name: string }>;
+    abstract?: string;
+    abstract_provenance?: Paper['abstractProvenance'];
+    year?: number;
+    doi?: string;
+    venue?: string;
+    source?: string;
+    source_url?: string;
+    pdf_url?: string;
+    open_access?: boolean;
+    vector_ready?: boolean;
+    graph_ready?: boolean;
+    ingestion_status?: string;
+    graph_diagnostics?: Record<string, unknown>;
+  }>(`/api/paper?id=${encodeURIComponent(paperId)}`);
   return {
     id: data.id,
     title: data.title,
@@ -478,6 +545,10 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
     url: data.source_url,
     pdfUrl: data.pdf_url,
     openAccess: data.open_access,
+    vectorReady: data.vector_ready,
+    graphReady: data.graph_ready,
+    ingestionStatus: data.ingestion_status,
+    graphDiagnostics: data.graph_diagnostics,
   };
 };
 
@@ -486,15 +557,35 @@ export const askResearchQuestion = (
   paperIds: string[],
   signal?: AbortSignal,
   workspaceId?: string,
+  scopeMode?: 'workspace' | 'folder' | 'library' | 'selected' | 'general',
+  folderId?: string | null,
 ) => backendRequest<RagResponse>('/api/rag/query', {
   method: 'POST',
-  body: JSON.stringify({ question, paper_ids: paperIds, ...(workspaceId ? { workspace_id: workspaceId } : {}) }),
+  body: JSON.stringify({ question, paper_ids: paperIds, ...(workspaceId ? { workspace_id: workspaceId } : {}), ...(scopeMode ? { scope_mode: scopeMode } : {}), ...(scopeMode === 'folder' ? { folder_id: folderId ?? null } : {}) }),
   signal,
 });
 
+export const listResearchSessions = (signal?: AbortSignal) => backendRequest<{ sessions: ResearchChatSession[] }>('/api/research/sessions', { signal });
+export const createResearchSession = (input: Partial<ResearchChatSession>) => backendRequest<ResearchChatSession>('/api/research/sessions', { method: 'POST', body: JSON.stringify(input) });
+export const updateResearchSession = (id: string, input: Partial<ResearchChatSession>) => backendRequest<ResearchChatSession>(`/api/research/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) });
+export const deleteResearchSession = (id: string) => backendRequest<void>(`/api/research/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const listResearchMessages = (id: string, signal?: AbortSignal) => backendRequest<{ messages: ResearchChatMessage[] }>(`/api/research/sessions/${encodeURIComponent(id)}/messages`, { signal });
+export const appendResearchMessage = (id: string, input: Partial<ResearchChatMessage>) => backendRequest<ResearchChatMessage>(`/api/research/sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify(input) });
+export const askResearchSession = (id: string, question: string, signal?: AbortSignal) => backendRequest<{
+  session: ResearchChatSession; user_message: ResearchChatMessage; assistant_message: ResearchChatMessage; response: RagResponse;
+}>(`/api/research/sessions/${encodeURIComponent(id)}/ask`, { method: 'POST', body: JSON.stringify({ question }), signal });
+export const listActivityEvents = (params: { limit?: number; cursor?: string; category?: string; search?: string; from?: string; to?: string } = {}, signal?: AbortSignal) => {
+  const query = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => { if (value) query.set(key, String(value)); });
+  return backendRequest<{ events: ResearchActivityEvent[]; next_cursor: string | null; has_more: boolean }>(`/api/activity/events?${query}`, { signal });
+};
+export const deleteActivityEvent = (id: string) => backendRequest<void>(`/api/activity/events/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const clearActivityEvents = () => backendRequest<void>('/api/activity/events', { method: 'DELETE' });
+export const recordActivityEvent = (input: { event_type: 'paper_opened' | 'paper_search_performed' | 'graph_search_performed' | 'graph_exploration_performed'; title: string; description?: string; paper_id?: string; workspace_id?: string; session_id?: string; metadata?: Record<string, unknown>; idempotency_key?: string }) => backendRequest<{ id?: string }>('/api/activity/events', { method: 'POST', body: JSON.stringify(input) });
+
 export const comparePapers = (
   paperIds: string[],
-  options: { workspaceId?: string; focusQuestion?: string } = {},
+  options: { workspaceId?: string; focusQuestion?: string; includeSynthesis?: boolean } = {},
   signal?: AbortSignal,
 ) => backendRequest<CompareResponse>('/api/compare', {
   method: 'POST',
@@ -502,6 +593,7 @@ export const comparePapers = (
     paper_ids: paperIds,
     ...(options.workspaceId ? { workspace_id: options.workspaceId } : {}),
     ...(options.focusQuestion ? { focus_question: options.focusQuestion } : {}),
+    ...(options.includeSynthesis !== undefined ? { include_synthesis: options.includeSynthesis } : {}),
   }),
   signal,
 });
@@ -692,7 +784,7 @@ export const appendWorkspaceChatMessage = (
   payload: {
     role: 'user' | 'assistant';
     content: string;
-    answer_type?: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'error' | null;
+    answer_type?: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'general_knowledge' | 'workspace_metadata' | 'error' | null;
     citations?: RagCitation[];
     related_concepts?: string[];
     scoped_paper_ids?: string[];
@@ -833,6 +925,41 @@ export const getPaperChunks = (paperId: string, limit = 25) =>
   backendRequest<{ paper_id: string; chunks: PaperChunkSummary[] }>(
     `/api/papers/${encodeURIComponent(paperId)}/chunks?limit=${encodeURIComponent(String(limit))}`,
   );
+
+export interface PaperSummaryResponse {
+  paper_id: string;
+  mode: 'simple' | 'expert';
+  answer_type: 'grounded_generation' | 'retrieval_only' | 'insufficient_context';
+  summary: string;
+  key_findings: string[];
+  methodology: string;
+  results_metrics: string;
+  limitations: string;
+  citations: RagCitation[];
+  rag_metadata: { retrieved_count: number; invalid_citations_rejected: number[] };
+}
+
+export const generatePaperSummary = (paperId: string, mode: 'simple' | 'expert' = 'simple') =>
+  backendRequest<PaperSummaryResponse>(`/api/papers/${encodeURIComponent(paperId)}/summary`, {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
+
+export interface GraphRebuildResponse {
+  paper_id: string;
+  status: string;
+  vector_generation_id?: string | null;
+  graph_generation_id?: string | null;
+  entity_count: number;
+  relationship_count: number;
+  graph_diagnostics?: Record<string, unknown>;
+  message: string;
+}
+
+export const rebuildPaperGraph = (paperId: string) =>
+  backendRequest<GraphRebuildResponse>(`/api/papers/${encodeURIComponent(paperId)}/graph/rebuild`, {
+    method: 'POST',
+  });
 
 export type WorkflowType =
   | 'literature_review'

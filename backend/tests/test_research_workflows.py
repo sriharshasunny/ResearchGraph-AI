@@ -104,7 +104,9 @@ def test_compare_papers_includes_12_dimensions_not_reported_and_comparability_sa
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
-    pipeline._save_status(USER_A, P1, paper={"id": P1, "paper_uuid": P1, "title": "P1 Clinical", "year": 2025, "abstract": "Address QA latency.", "authors": []}, vector_ready=True, vector_generation_id="v1")
+    long_abstract = "Full source abstract describes the complete clinical research problem. " * 80
+    full_result_passage = "Our method reached 0.88 F1 on PubMedQA. " + ("Complete supporting experimental passage. " * 60)
+    pipeline._save_status(USER_A, P1, paper={"id": P1, "paper_uuid": P1, "title": "P1 Clinical", "year": 2025, "abstract": long_abstract, "authors": [], "source_provider": "OpenAlex"}, vector_ready=True, vector_generation_id="v1")
     pipeline._save_status(USER_A, P2, paper={"id": P2, "paper_uuid": P2, "title": "P2 Vision", "year": 2024, "abstract": "Address classification.", "authors": []}, vector_ready=True, vector_generation_id="v2")
 
     with (
@@ -112,20 +114,51 @@ def test_compare_papers_includes_12_dimensions_not_reported_and_comparability_sa
             pipeline,
             "_gather_rag_chunks_for_papers",
             return_value=[
-                {"chunk_id": "c1", "text": "Our method reached 0.88 F1 on PubMedQA.", "metadata": {"paper_uuid": P1, "paper_id": P1, "title": "P1 Clinical", "page": 2}},
+                {"chunk_id": "c1", "text": full_result_passage, "metadata": {"paper_uuid": P1, "paper_id": P1, "title": "P1 Clinical", "page": 2}},
                 {"chunk_id": "c2", "text": "Baseline achieved 0.79 accuracy on ImageNet.", "metadata": {"paper_uuid": P2, "paper_id": P2, "title": "P2 Vision", "page": 3}},
             ],
         ),
         patch.object(pipeline, "_consistent_graph_generations_for_papers", return_value={}),
     ):
-        res = pipeline.compare_papers(USER_A, [P1, P2])
+        monkeypatch.setattr(pipeline, "_has_gemini_api_key", lambda: True)
+        monkeypatch.setattr(pipeline, "GeminiProvider", lambda: pytest.fail("Initial retrieval must not invoke Gemini"))
+        res = pipeline.compare_papers(USER_A, [P1, P2], include_synthesis=False)
 
     for req_key in ("problem", "objective", "method", "architecture", "algorithms", "dataset", "metrics", "results", "baselines", "main_contribution", "limitations", "future_work"):
         assert req_key in res["matrix"][P1]
     assert res["matrix"][P1]["baselines"] == "Not reported in the selected source"
+    assert res["matrix"][P1]["problem"] == long_abstract.strip()
+    assert full_result_passage in res["matrix"][P1]["results"]
+    assert res["citations"][0]["supporting_passage"] == full_result_passage.strip()
+    assert res["synthesis"] is None and res["synthesis_status"] == "not_requested"
     assert res["cell_citations"][P1]["results"] == [1]
     assert res["contradictions"][0]["status"] == "not_directly_comparable"
     assert res["contradictions"][0]["comparable"] is False
+
+    class FakeGemini:
+        def complete(self, *_args, **_kwargs):
+            return json.dumps({"summary": {
+                "recommendation": "Review both studies [S1] [S2]",
+                "key_conflicts": "No direct contradiction verified.",
+                "connections_narrative": "No common graph entity was verified.",
+            }})
+
+    monkeypatch.setattr(pipeline, "GeminiProvider", FakeGemini)
+    with (
+        patch.object(
+            pipeline,
+            "_gather_rag_chunks_for_papers",
+            return_value=[
+                {"chunk_id": "c1", "text": full_result_passage, "metadata": {"paper_uuid": P1, "paper_id": P1, "title": "P1 Clinical", "page": 2}},
+                {"chunk_id": "c2", "text": "Baseline achieved 0.79 accuracy on ImageNet.", "metadata": {"paper_uuid": P2, "paper_id": P2, "title": "P2 Vision", "page": 3}},
+            ],
+        ),
+        patch.object(pipeline, "_consistent_graph_generations_for_papers", return_value={}),
+    ):
+        synthesized = pipeline.compare_papers(USER_A, [P1, P2], include_synthesis=True)
+    assert synthesized["synthesis_status"] == "complete"
+    assert synthesized["synthesis"]["recommendation"].endswith("[S1] [S2]")
+    assert synthesized["matrix"] == res["matrix"]
 
 
 def test_research_gap_analysis_prevents_global_novelty_and_rejects_uncited_llm_gaps(monkeypatch):

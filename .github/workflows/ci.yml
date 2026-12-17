@@ -42,6 +42,8 @@ jobs:
           RATE_LIMIT_ENABLED: "false"
         run: python -m pytest backend/tests/ -q -rs
       - name: Run deterministic RAG, Graph, and Workflow evaluations
+        env:
+          APP_ENV: test
         run: |
           python -m backend.rag_eval
           python -m backend.graph_eval
@@ -67,7 +69,7 @@ jobs:
       - name: Build production bundle
         run: npm run build
       - name: Run frontend isolation, auth lifecycle, and UI routing tests
-        run: node --test tests/phase2Isolation.test.ts tests/authLifecycle.test.ts tests/phase11UiRouting.test.ts
+        run: node --test tests/phase2Isolation.test.ts tests/authLifecycle.test.ts tests/phase11UiRouting.test.ts tests/compareFeature.test.ts tests/feedback.test.ts tests/workspacePaperAttachment.test.ts
 
   live-staging-integration:
     name: Opt-In Live Staging Verification

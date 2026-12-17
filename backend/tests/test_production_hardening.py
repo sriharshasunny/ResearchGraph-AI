@@ -35,6 +35,7 @@ def test_production_config_validation_fails_closed_on_missing_or_wildcard_settin
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_secret_value")
+    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://user:password@db.example.supabase.co:5432/postgres")
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
     monkeypatch.setenv("GEMINI_API_KEY", "sk-live-very-secret-key-99999")
     monkeypatch.setenv("NEO4J_URI", "neo4j+s://example.databases.neo4j.io")
@@ -57,6 +58,11 @@ def test_production_config_validation_fails_closed_on_missing_or_wildcard_settin
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
     monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
     with pytest.raises(config.ConfigurationError, match="SUPABASE_PUBLISHABLE_KEY"):
+        config.validate_runtime_configuration()
+
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_secret_value")
+    monkeypatch.delenv("SUPABASE_DB_URL", raising=False)
+    with pytest.raises(config.ConfigurationError, match="SUPABASE_DB_URL"):
         config.validate_runtime_configuration()
 
     # Partial Neo4j config rejected even in test env
@@ -326,6 +332,8 @@ def _mock_production_env(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("SUPABASE_URL", "https://stageprodcheck.supabase.co")
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://runtime:password@db.stageprodcheck.supabase.co:5432/postgres")
+    monkeypatch.setattr(main.status_store, "open_postgres_pool", lambda: None)
     monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com")
     monkeypatch.setenv("NEO4J_URI", "neo4j+s://graph.example.neo4j.io")
     monkeypatch.setenv("NEO4J_USERNAME", "neo4j")

@@ -1,1024 +1,136 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, FileText, MessageSquare, Pin, Plus, Search, Send, Trash2 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import type { ChatMessage, Paper } from '../../types';
-import {
-  Send, Sparkles, Plus, MessageSquare, 
-  Trash2, Download, ExternalLink, ChevronDown, ChevronUp,
-  Database, Network, BookOpen, Layers, Square, Copy, Check,
-  Pin, Edit2, RotateCcw, X, GitCompare, Printer
-} from 'lucide-react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { askResearchQuestion, runResearchWorkflow, type WorkflowType } from '../../services/api';
+import { useFeedback } from '../../context/feedbackStore';
+import { askResearchSession, createResearchSession, deleteResearchSession, listResearchMessages, listResearchSessions, updateResearchSession, type ResearchChatMessage, type ResearchChatSession } from '../../services/api';
 
-interface SessionItem {
-  id: string;
-  title: string;
-  date: string;
-  pinned: boolean;
-}
+type Scope = ResearchChatSession['scope_mode'];
+const scopeLabel: Record<Scope, string> = { workspace: 'Workspace', library: 'All My Library', selected: 'Selected Papers', general: 'General Knowledge' };
 
 export const ChatPage: React.FC = () => {
-  const {
-    chatMessages,
-    addChatMessage,
-    clearChat,
-    setActivePage,
-    setSelectedPaperId,
-    searchQuery,
-    setSearchQuery,
-    allPapers,
-    selectedPaperId,
-    comparisonPaperIds,
-    toggleComparisonPaper,
-    workspaces,
-    activeWorkspace,
-    setActiveWorkspaceId,
-  } = useApp();
+  const { allPapers, workspaces, setSelectedPaperId, setActivePage } = useApp();
+  const { confirm, notify } = useFeedback();
+  const [sessions, setSessions] = useState<ResearchChatSession[]>([]);
+  const [selected, setSelected] = useState<ResearchChatSession | null>(null);
+  const [messages, setMessages] = useState<ResearchChatMessage[]>([]);
+  const [papersInScope, setPapersInScope] = useState<string[]>([]);
+  const [filter, setFilter] = useState('');
+  const [question, setQuestion] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const [tab, setTab] = useState<'sessions' | 'chat' | 'evidence'>('chat');
+  const [activeMessage, setActiveMessage] = useState<string | null>(null);
+  const controller = useRef<AbortController | null>(null);
+  const bottom = useRef<HTMLDivElement>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  useEffect(() => { selectedIdRef.current = selected?.id || null; }, [selected?.id]);
 
-  const [prompt, setPrompt] = useState('');
-  const [isTyping, setIsTyping] = useState(false);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [showContextDetails, setShowContextDetails] = useState(false);
-  const [showMobileSources, setShowMobileSources] = useState(false);
-  const [activeSessionId, setActiveSessionId] = useState('s1');
-  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
-  const [workflowMode, setWorkflowMode] = useState<'rag_qa' | WorkflowType>('rag_qa');
-  const [followUpSuggestions, setFollowUpSuggestions] = useState<string[]>([]);
-  
-  // Research Context Papers
-  const [contextPaperIds, setContextPaperIds] = useState<string[]>(() => selectedPaperId ? [selectedPaperId] : []);
-  const [isAddContextModalOpen, setIsAddContextModalOpen] = useState(false);
-
-  // Sessions state with Pin, Rename, Delete
-  const [sessions, setSessions] = useState<SessionItem[]>([
-    { id: 's1', title: 'DINOv2 vs MAE Comparison', date: 'Today, 21:42', pinned: true },
-    { id: 's2', title: 'RAG in Education Systems', date: 'Today, 19:15', pinned: false },
-    { id: 's3', title: 'Plant Disease Detection with ViTs', date: 'Yesterday', pinned: false },
-    { id: 's4', title: 'Graph Neural Networks Topology', date: '3 days ago', pinned: false },
-  ]);
-  const [sessionToDelete, setSessionToDelete] = useState<string | null>(null);
-  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState('');
-  const latestCitations = [...chatMessages].reverse().find(message => message.sender === 'assistant' && message.citations?.length)?.citations || [];
-
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const requestControllerRef = useRef<AbortController | null>(null);
-
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
-  useEffect(() => {
-    scrollToBottom();
-  }, [chatMessages, isTyping, isStreaming]);
-
-  // Cancel an in-flight request when leaving the chat.
-  useEffect(() => {
-    return () => {
-      requestControllerRef.current?.abort();
-    };
-  }, []);
-
-  const handleSendMessage = useCallback(async (textToSend?: string) => {
-    const content = textToSend || prompt;
-    if (!content.trim() || isStreaming) return;
-
-    const userMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
-      sender: 'user',
-      content: content.trim(),
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-
-    addChatMessage(userMsg);
-    setPrompt('');
-    setIsTyping(true);
-    setIsStreaming(true);
-    const controller = new AbortController();
-    requestControllerRef.current = controller;
+  const loadSessions = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true); setError('');
     try {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
-      const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
-      if (workflowMode === 'rag_qa') {
-        const response = await askResearchQuestion(content.trim(), contextPaperIds, controller.signal, backendWsId);
-        setFollowUpSuggestions([]);
-        addChatMessage({
-          id: `ai-${Date.now()}`,
-          sender: 'assistant',
-          content: response.answer,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          answerType: response.answer_type,
-          graphPartial: Boolean(response.graph_partial ?? response.rag_metadata?.graph_partial),
-          graphEvidence: response.graph_evidence,
-          retryQuestion: content.trim(),
-          ragMetadata: response.rag_metadata
-            ? {
-                retrievalMode: response.rag_metadata.retrieval_mode,
-                retrievedCount: response.rag_metadata.retrieved_count,
-                distinctPapers: response.rag_metadata.distinct_papers,
-                graphPartial: response.rag_metadata.graph_partial,
-                llmUnavailable: response.rag_metadata.llm_unavailable,
-                invalidCitationsRejected: response.rag_metadata.invalid_citations_rejected,
-              }
-            : undefined,
-          citations: response.citations.map(citation => ({
-            id: citation.paper_id,
-            paperId: citation.paper_id,
-            chunkId: citation.chunk_id,
-            index: citation.index,
-            title: citation.title,
-            url: citation.url || undefined,
-            doi: citation.doi || undefined,
-            doiUrl: citation.doi_url || undefined,
-            page: citation.page,
-            section: citation.section,
-            supportingPassage: citation.supporting_passage,
-            accessType: citation.access_type,
-            score: citation.score,
-          })),
-        });
-      } else {
-        const wf = await runResearchWorkflow({
-          workflow_type: workflowMode,
-          question: content.trim(),
-          workspace_id: backendWsId,
-          paper_ids: contextPaperIds.length > 0 ? contextPaperIds : undefined,
-        }, controller.signal);
-        setFollowUpSuggestions(wf.follow_up_questions || []);
-        const formattedAnswer = wf.sections.length > 0
-          ? wf.sections.map(sec => `**${sec.title}**\n${sec.content}`).join('\n\n')
-          : wf.key_findings.join('\n');
-        addChatMessage({
-          id: `ai-${Date.now()}`,
-          sender: 'assistant',
-          content: formattedAnswer || 'No grounded workflow evidence available for this workspace selection.',
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          answerType: wf.status === 'insufficient_evidence' ? 'insufficient_context' : (wf.status === 'partial' ? 'retrieval_only' : 'grounded_generation'),
-          retryQuestion: content.trim(),
-          citations: (wf.citations || []).map(citation => ({
-            id: citation.paper_id,
-            paperId: citation.paper_id,
-            chunkId: citation.chunk_id,
-            index: citation.index,
-            title: citation.title,
-            url: citation.url || undefined,
-            doi: citation.doi || undefined,
-            doiUrl: citation.doi_url || undefined,
-            page: citation.page,
-            section: citation.section,
-            supportingPassage: citation.supporting_passage,
-            accessType: citation.access_type,
-            score: citation.score,
-          })),
-        });
-      }
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      addChatMessage({
-        id: `ai-${Date.now()}`,
-        sender: 'assistant',
-        content: error instanceof Error ? error.message : 'The research backend could not answer this question.',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        answerType: 'error',
-        retryQuestion: content.trim(),
-      });
-    } finally {
-      if (requestControllerRef.current === controller) requestControllerRef.current = null;
-      setIsTyping(false);
-      setIsStreaming(false);
-    }
-  }, [activeWorkspace.id, activeWorkspace.isBackendSynced, addChatMessage, contextPaperIds, isStreaming, prompt, workflowMode]);
-
-  // Handle incoming query from other pages.
+      const result = await listResearchSessions(signal); setSessions(result.sessions);
+      const resumeId = sessionStorage.getItem('researchgraph.resumeSessionId');
+      const resumed = resumeId ? result.sessions.find(item => item.id === resumeId) : undefined;
+      if (resumed) sessionStorage.removeItem('researchgraph.resumeSessionId');
+      setSelected(current => resumed || (current && result.sessions.some(item => item.id === current.id) ? result.sessions.find(item => item.id === current.id)! : null));
+    } catch (cause) { if (!signal?.aborted) setError(cause instanceof Error ? cause.message : 'Could not load sessions.'); }
+    finally { if (!signal?.aborted) setLoading(false); }
+  }, []);
+  useEffect(() => { const abort = new AbortController(); void loadSessions(abort.signal); return () => { abort.abort(); controller.current?.abort(); }; }, [loadSessions]);
+  const selectedSessionId = selected?.id;
   useEffect(() => {
-    const incoming = searchQuery?.trim();
-    if (!incoming) return;
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled) return;
-      void handleSendMessage(incoming);
-      setSearchQuery('');
+    if (!selectedSessionId) { setMessages([]); return; }
+    const abort = new AbortController(); controller.current?.abort(); setMessages([]); setActiveMessage(null); setError('');
+    void listResearchMessages(selectedSessionId, abort.signal).then(result => { setMessages(result.messages); setActiveMessage([...result.messages].reverse().find(m => m.role === 'assistant')?.id || null); }).catch(cause => { if (!abort.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not load this conversation.'); });
+    return () => abort.abort();
+  }, [selectedSessionId]);
+  useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length]);
+
+  const activeEvidence = useMemo(() => messages.find(message => message.id === activeMessage) || null, [messages, activeMessage]);
+  const workspaceName = workspaces.find(item => item.id === selected?.workspace_id)?.name;
+  const createSession = async () => {
+    setError('');
+    try {
+      const created = await createResearchSession({ title: 'New Research Session', scope_mode: 'library', scoped_paper_ids: [], pinned: false });
+      setSessions(list => [created, ...list]); setSelected(created); setTab('chat');
+      notify({ type: 'success', title: 'Research session created', description: 'Your new conversation is ready.' });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not create a session.'); }
+  };
+  const changeScope = async (scope_mode: Scope) => {
+    if (!selected) return;
+    const patch: Partial<ResearchChatSession> = { scope_mode, workspace_id: null, scoped_paper_ids: [] };
+    if (scope_mode === 'workspace') patch.workspace_id = workspaces[0]?.id || null;
+    if (scope_mode === 'selected') patch.scoped_paper_ids = papersInScope;
+    try { const next = await updateResearchSession(selected.id, patch); setSelected(next); setSessions(list => list.map(item => item.id === next.id ? next : item)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The sources for this conversation were updated.' }); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not update session scope.'); }
+  };
+  const submit = async (event?: React.FormEvent) => {
+    event?.preventDefault(); const text = question.trim(); if (!text || !selected || sending) return;
+    setSending(true); setError(''); const abort = new AbortController(); controller.current = abort;
+    try {
+      setQuestion('');
+      const result = await askResearchSession(selected.id, text, abort.signal);
+      if (abort.signal.aborted || selected?.id !== result.session.id) return;
+      setMessages(list => [...list, result.user_message, result.assistant_message]); setActiveMessage(result.assistant_message.id);
+      setSelected(result.session); setSessions(list => list.map(item => item.id === result.session.id ? result.session : item));
+    } catch (cause) { if (!abort.signal.aborted) setError(cause instanceof Error ? cause.message : 'The answer could not be saved. Your question remains in this session if it was accepted.'); }
+    finally {
+      if (controller.current === abort) controller.current = null;
+      if (abort.signal.aborted && selectedIdRef.current === selected.id) {
+        void listResearchMessages(selected.id).then(result => setMessages(result.messages)).catch(() => undefined);
+      }
+      setSending(false);
+    }
+  };
+  const rename = async (session: ResearchChatSession) => { const title = window.prompt('Session title', session.title)?.trim(); if (!title || title === session.title) return;
+    try { const next = await updateResearchSession(session.id, { title }); setSessions(list => list.map(item => item.id === next.id ? next : item)); if (selected?.id === next.id) setSelected(next); notify({ type: 'success', title: 'Session renamed', description: `This conversation is now “${next.title}”.` }); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not rename session.'); }
+  };
+  const togglePin = async (session: ResearchChatSession) => { try { const next = await updateResearchSession(session.id, { pinned: !session.pinned }); setSessions(list => [...list.map(item => item.id === next.id ? next : item)].sort((a,b) => Number(b.pinned)-Number(a.pinned) || b.updated_at.localeCompare(a.updated_at))); notify({ type: 'success', title: next.pinned ? 'Session pinned' : 'Session unpinned' }); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not update pin.'); } };
+  const remove = async (session: ResearchChatSession) => {
+    await confirm({
+      title: 'Delete this research session?',
+      description: `“${session.title}” and its conversation will be permanently removed. This cannot be undone.`,
+      confirmLabel: 'Delete session',
+      variant: 'destructive',
+      onConfirm: async () => {
+        await deleteResearchSession(session.id);
+        const next = sessions.filter(item => item.id !== session.id);
+        setSessions(next);
+        if (selected?.id === session.id) setSelected(next[0] || null);
+        notify({ type: 'success', title: 'Research session deleted', description: 'The conversation was removed.' });
+      },
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [searchQuery, setSearchQuery, handleSendMessage]);
-
-  const handleStopStreaming = () => {
-    requestControllerRef.current?.abort();
-    requestControllerRef.current = null;
-    setIsStreaming(false);
-    setIsTyping(false);
   };
+  const filteredSessions = sessions.filter(item => item.title.toLowerCase().includes(filter.toLowerCase()));
+  const scopeDescription = selected?.scope_mode === 'workspace' ? `Only papers in ${workspaceName || 'this workspace'} are searched.` : selected?.scope_mode === 'library' ? 'Searches your complete authorized research library.' : selected?.scope_mode === 'selected' ? 'Only the selected papers are searched.' : 'General response without indexed-library evidence.';
+  const panel = (name: 'sessions' | 'chat' | 'evidence') => tab === name ? 'flex' : 'hidden xl:flex';
 
-  const handleCopyMessage = (msgId: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedMsgId(msgId);
-    setTimeout(() => setCopiedMsgId(null), 2000);
-  };
-
-  const handleExportChat = () => {
-    const text = chatMessages
-      .map(m => `### ${m.sender.toUpperCase()} (${m.timestamp})\n\n${m.content}\n`)
-      .join('\n---\n\n');
-    const header = `# ResearchGraph AI - Session Export\nGenerated: ${new Date().toLocaleString()}\n\n---\n\n`;
-    const blob = new Blob([header + text], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `ResearchGraph-Session-${new Date().toISOString().slice(0, 10)}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handlePrintChat = () => {
-    window.print();
-  };
-
-  const handleOpenSource = (paperId: string) => {
-    setSelectedPaperId(paperId);
-    setActivePage('details');
-  };
-
-  // Session Management Actions
-  const handlePinSession = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setSessions(prev =>
-      prev
-        .map(s => (s.id === id ? { ...s, pinned: !s.pinned } : s))
-        .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0))
-    );
-  };
-
-  const handleStartRename = (session: SessionItem, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setEditingSessionId(session.id);
-    setEditingTitle(session.title);
-  };
-
-  const handleSaveRename = (id: string) => {
-    if (editingTitle.trim()) {
-      setSessions(prev => prev.map(s => s.id === id ? { ...s, title: editingTitle.trim() } : s));
-    }
-    setEditingSessionId(null);
-  };
-
-  const handleDeleteSession = (id: string) => {
-    setSessions(prev => prev.filter(s => s.id !== id));
-    setSessionToDelete(null);
-    if (activeSessionId === id) {
-      clearChat();
-    }
-  };
-
-  // Context Management Actions
-  const handleRemoveContextPaper = (id: string) => {
-    setContextPaperIds(prev => prev.filter(pId => pId !== id));
-  };
-
-  const handleAddContextPaper = (paper: Paper) => {
-    if (!contextPaperIds.includes(paper.id)) {
-      setContextPaperIds(prev => [...prev, paper.id]);
-    }
-    setIsAddContextModalOpen(false);
-  };
-
-  const suggestedPrompts = [
-    {
-      title: 'Compare DINOv2 vs MAE',
-      desc: 'Self-distillation vs masked autoencoding representations',
-      icon: <GitCompare className="w-4 h-4 text-cyan-500" />
-    },
-    {
-      title: 'Explain Transformer Attention',
-      desc: 'Mathematical formulation of Scaled Dot-Product Attention',
-      icon: <Database className="w-4 h-4 text-indigo-500" />
-    },
-    {
-      title: 'Research Gaps in GNNs',
-      desc: 'Identify bottlenecks in over-smoothing and scalability',
-      icon: <Network className="w-4 h-4 text-purple-500" />
-    },
-    {
-      title: 'How LoRA Fine-Tuning Works',
-      desc: 'Low-rank matrix decomposition for efficient adaptation',
-      icon: <Sparkles className="w-4 h-4 text-emerald-500" />
-    }
-  ];
-
-  return (
-    <div className="flex h-[calc(100vh-64px)] w-full overflow-hidden bg-transparent">
-      
-      {/* ── LEFT PANEL: RESEARCH SESSIONS (260px) ── */}
-      <aside className="w-64 shrink-0 rg-glass-elevated border-r border-slate-200/60 dark:border-white/[0.08] flex flex-col justify-between hidden md:flex transition-colors duration-200">
-        <div className="p-4 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-[13px] font-bold text-gray-900 dark:text-white">
-              Research Sessions
-            </h2>
-            <button
-              onClick={() => {
-                clearChat();
-                const newId = `s-${Date.now()}`;
-                setSessions(prev => [{ id: newId, title: 'New Academic Inquest', date: 'Just now', pinned: false }, ...prev]);
-                setActiveSessionId(newId);
-              }}
-              title="Start New Research Session"
-              className="p-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-            </button>
-          </div>
-
-          <button
-            onClick={() => {
-              clearChat();
-              const newId = `s-${Date.now()}`;
-              setSessions(prev => [{ id: newId, title: 'New Academic Inquest', date: 'Just now', pinned: false }, ...prev]);
-              setActiveSessionId(newId);
-            }}
-            className="w-full py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-[12px] font-bold flex items-center justify-center gap-1.5 transition-colors shadow-sm"
-          >
-            <Plus className="w-4 h-4" />
-            <span>New Research Session</span>
-          </button>
-
-          <div className="space-y-1 overflow-y-auto max-h-[calc(100vh-270px)] scrollbar-thin pt-1">
-            {sessions.map((s) => (
-              <div
-                key={s.id}
-                onClick={() => setActiveSessionId(s.id)}
-                className={`group relative w-full text-left p-3 rounded-xl transition-all cursor-pointer ${
-                  activeSessionId === s.id
-                    ? 'bg-blue-50/80 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-700/60 text-blue-900 dark:text-blue-200 shadow-sm'
-                    : 'hover:bg-gray-50 dark:hover:bg-slate-800/60 text-gray-700 dark:text-slate-300 border border-transparent'
-                }`}
-              >
-                {editingSessionId === s.id ? (
-                  <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
-                    <input
-                      type="text"
-                      value={editingTitle}
-                      onChange={e => setEditingTitle(e.target.value)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') handleSaveRename(s.id);
-                        if (e.key === 'Escape') setEditingSessionId(null);
-                      }}
-                      autoFocus
-                      className="flex-1 px-1.5 py-0.5 text-[12px] bg-white dark:bg-slate-800 border border-blue-400 dark:border-blue-500 text-gray-900 dark:text-white rounded focus:outline-none"
-                    />
-                    <button
-                      onClick={() => handleSaveRename(s.id)}
-                      className="p-1 text-emerald-600 dark:text-emerald-400 hover:text-emerald-700"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <div className="flex items-center justify-between gap-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        {s.pinned ? (
-                          <Pin className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 fill-current" />
-                        ) : (
-                          <MessageSquare className={`w-3.5 h-3.5 shrink-0 ${activeSessionId === s.id ? 'text-blue-600 dark:text-blue-400' : 'text-gray-400 dark:text-slate-500'}`} />
-                        )}
-                        <span className="text-[13px] font-semibold truncate leading-tight">{s.title}</span>
-                      </div>
-                      
-                      {/* Session action buttons on hover */}
-                      <div className="hidden group-hover:flex items-center gap-1 shrink-0">
-                        <button
-                          onClick={(e) => handlePinSession(s.id, e)}
-                          title={s.pinned ? 'Unpin' : 'Pin session'}
-                          className="p-1 text-gray-400 dark:text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-                        >
-                          <Pin className="w-3 h-3" />
-                        </button>
-                        <button
-                          onClick={(e) => handleStartRename(s, e)}
-                          title="Rename session"
-                          className="p-1 text-gray-400 dark:text-slate-500 hover:text-gray-700 dark:hover:text-slate-200 transition-colors"
-                        >
-                          <Edit2 className="w-3 h-3" />
-                        </button>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSessionToDelete(s.id);
-                          }}
-                          title="Delete session"
-                          className="p-1 text-gray-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 transition-colors"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="text-[11px] text-gray-400 dark:text-slate-500 mt-1 pl-5.5 font-medium">{s.date}</div>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Bottom Actions */}
-        <div className="p-3 border-t border-slate-200/60 dark:border-white/[0.08] flex items-center gap-1.5 bg-transparent transition-colors duration-200">
-          <button
-            onClick={handleExportChat}
-            className="flex-1 py-1.5 px-2 rounded-lg hover:bg-gray-200/60 dark:hover:bg-slate-800 text-gray-600 dark:text-slate-300 text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
-            title="Export as Markdown (.md)"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export .md</span>
-          </button>
-          <button
-            onClick={handlePrintChat}
-            className="py-1.5 px-2 rounded-lg hover:bg-gray-200/60 dark:hover:bg-slate-800 text-gray-600 dark:text-slate-300 text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
-            title="Print or Save as PDF"
-          >
-            <Printer className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={clearChat}
-            title="Clear Chat History"
-            className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-gray-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 transition-colors"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
+  return <div className="h-[calc(100vh-64px)] min-h-[560px] w-full overflow-hidden p-3 sm:p-4">
+    <div className="mx-auto grid h-full max-w-[1700px] min-h-0 grid-cols-1 gap-3 xl:grid-cols-[230px_minmax(0,1fr)_320px]">
+      <aside className={`${panel('sessions')} min-h-0 flex-col rounded-2xl border border-gray-200/80 bg-white/70 dark:border-white/10 dark:bg-[#0d1728]/80`}>
+        <div className="border-b border-gray-200/70 p-4 dark:border-white/10"><div className="flex items-center justify-between"><h2 className="text-sm font-bold text-gray-900 dark:text-white">Research Sessions</h2><button onClick={() => void createSession()} className="rounded-lg p-2 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-500/10" title="New session"><Plus className="h-4 w-4" /></button></div><label className="relative mt-3 block"><Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-gray-400" /><input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Find sessions" className="w-full rounded-lg border border-gray-200 bg-white/80 py-2 pl-8 pr-2 text-xs dark:border-white/10 dark:bg-white/5" /></label></div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">{loading && !sessions.length ? <p className="p-3 text-xs text-gray-500">Loading sessions…</p> : filteredSessions.length ? filteredSessions.map(session => <div key={session.id} className={`group mb-1 rounded-xl p-2.5 ${selected?.id === session.id ? 'bg-blue-50 dark:bg-blue-500/10' : 'hover:bg-gray-100/70 dark:hover:bg-white/5'}`}><button onClick={() => { setSelected(session); setTab('chat'); }} className="w-full text-left"><span className="block truncate text-xs font-semibold text-gray-800 dark:text-gray-100">{session.title}</span><span className="mt-1 block text-[10px] text-gray-500">{scopeLabel[session.scope_mode]} · {new Date(session.updated_at).toLocaleDateString()}</span></button><div className="mt-1 flex gap-1 opacity-60 group-hover:opacity-100"><button onClick={() => void togglePin(session)} className="rounded p-1 hover:bg-white dark:hover:bg-white/10" title={session.pinned ? 'Unpin' : 'Pin'}><Pin className="h-3 w-3" /></button><button onClick={() => void rename(session)} className="rounded px-1 text-[10px] hover:bg-white dark:hover:bg-white/10">Rename</button><button onClick={() => void remove(session)} className="rounded p-1 text-gray-400 hover:text-red-600"><Trash2 className="h-3 w-3" /></button></div></div>) : <div className="p-4 text-center"><MessageSquare className="mx-auto h-6 w-6 text-gray-400" /><p className="mt-2 text-xs text-gray-500">No research sessions yet.</p><button onClick={() => void createSession()} className="mt-3 text-xs font-semibold text-blue-600">Create a session</button></div>}</div>
       </aside>
 
-      {/* ── CENTER PANEL: CONVERSATION AREA (Flex-1) ── */}
-      <main className="flex-1 flex flex-col h-full overflow-hidden bg-transparent relative">
-        
-        {/* Chat Header */}
-        <div className="px-4 sm:px-6 py-3.5 rg-glass-elevated border-b border-slate-200/60 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0 transition-colors duration-200">
-          <div className="min-w-0">
-            <h1 className="text-[16px] font-bold text-gray-900 dark:text-white flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              AI Research Assistant
-            </h1>
-            <p className="text-[12px] text-gray-500 dark:text-gray-400">
-              Ask questions, compare studies, explore empirical findings.
-            </p>
-          </div>
+      <section className={`${panel('chat')} min-h-0 flex-col overflow-hidden rounded-2xl border border-gray-200/80 bg-white/75 dark:border-white/10 dark:bg-[#0d1728]/80`}>
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200/70 p-3 sm:p-4 dark:border-white/10"><div className="min-w-0"><div className="flex items-center gap-2"><BookOpen className="h-4 w-4 text-blue-600" /><h1 className="truncate text-sm font-bold text-gray-900 dark:text-white">{selected?.title || 'AI Research Assistant'}</h1></div><p className="mt-1 text-[11px] text-gray-500">{scopeDescription}</p></div><div className="flex items-center gap-2"><select aria-label="Research scope" disabled={!selected} value={selected?.scope_mode || 'library'} onChange={e => void changeScope(e.target.value as Scope)} className="max-w-[170px] rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs dark:border-white/10 dark:bg-[#14233b]"><option value="workspace">Workspace</option><option value="library">All My Library</option><option value="selected">Selected Papers</option><option value="general">General Knowledge</option></select><button onClick={() => setTab('evidence')} className="rounded-lg border px-2 py-1.5 text-xs md:hidden">Evidence</button></div></header>
+        {selected?.scope_mode === 'workspace' && <div className="flex items-center gap-2 border-b border-gray-200/70 px-4 py-2 dark:border-white/10"><span className="text-xs text-gray-500">Workspace</span><select aria-label="Workspace" value={selected.workspace_id || ''} onChange={e => void updateResearchSession(selected.id, { workspace_id: e.target.value }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); notify({ type: 'success', title: 'Session scope updated', description: 'This conversation now uses the selected workspace.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.'))} className="rounded-md border bg-transparent px-2 py-1 text-xs dark:border-white/10">{workspaces.map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}</select></div>}
+        {selected?.scope_mode === 'selected' && <div className="flex flex-wrap items-center gap-2 border-b border-gray-200/70 px-4 py-2 dark:border-white/10"><span className="text-xs text-gray-500">Papers</span><select aria-label="Add a paper to selected scope" value="" onChange={e => { const id = e.target.value; if (!id || !selected) return; const ids = [...new Set([...selected.scoped_paper_ids, id])]; void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The selected papers are now included in this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} className="rounded-md border bg-transparent px-2 py-1 text-xs dark:border-white/10"><option value="">Add paper…</option>{allPapers.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}</select>{selected.scoped_paper_ids.map(id => <button key={id} onClick={() => { const ids = selected.scoped_paper_ids.filter(p => p !== id); void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The selected paper was removed from this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} className="rounded-full bg-blue-50 px-2 py-1 text-[10px] text-blue-700 dark:bg-blue-500/10 dark:text-blue-200">{allPapers.find(p => p.id === id)?.title || 'Paper'} ×</button>)}</div>}
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">{error && <div role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">{error}</div>}{!selected ? <div className="flex h-full flex-col items-center justify-center text-center"><MessageSquare className="h-10 w-10 text-blue-500/70" /><h2 className="mt-4 text-lg font-semibold text-gray-900 dark:text-white">Start a research conversation</h2><p className="mt-2 max-w-sm text-sm text-gray-500">Create a session to ask grounded questions about your library or start a general knowledge chat.</p><button onClick={() => void createSession()} className="mt-5 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white"><Plus className="h-4 w-4" />New session</button></div> : messages.length === 0 && !sending ? <div className="flex h-full items-center justify-center text-center"><div><BookOpen className="mx-auto h-9 w-9 text-blue-500/70" /><h2 className="mt-3 font-semibold text-gray-900 dark:text-white">{selected.scope_mode === 'workspace' ? 'Ask about papers in this workspace.' : selected.scope_mode === 'library' ? 'Search your complete research library.' : selected.scope_mode === 'selected' ? 'Ask about the selected papers.' : 'Ask a general research or technical question.'}</h2><p className="mt-2 text-xs text-gray-500">Your conversation is saved to this session.</p></div></div> : <div className="mx-auto max-w-3xl space-y-5">{messages.map(message => <article key={message.id} onClick={() => message.role === 'assistant' && setActiveMessage(message.id)} className={`rounded-2xl p-4 ${message.role === 'user' ? 'ml-8 bg-blue-50 dark:bg-blue-500/10' : `mr-4 border ${activeMessage === message.id ? 'border-blue-400/70 bg-white/70 dark:bg-white/5' : 'border-gray-200/70 dark:border-white/10'}`}`}><div className="mb-2 flex items-center justify-between"><span className="text-[11px] font-bold uppercase tracking-wide text-gray-500">{message.role === 'user' ? 'You' : message.answer_type === 'general_knowledge' ? 'General Knowledge · Not grounded' : message.answer_type === 'retrieval_only' ? 'Retrieval only' : message.answer_type === 'insufficient_context' ? 'Insufficient evidence' : 'Grounded answer'}</span>{message.role === 'assistant' && <button onClick={e => { e.stopPropagation(); setActiveMessage(message.id); setTab('evidence'); }} className="text-[11px] text-blue-600">Evidence</button>}</div><div className="whitespace-pre-wrap text-sm leading-7 text-gray-800 dark:text-gray-100">{message.content}</div></article>)}{sending && <p className="text-xs text-gray-500">Preparing an answer…</p>}<div ref={bottom} /></div>}</div>
+        <form onSubmit={e => void submit(e)} className="border-t border-gray-200/70 p-3 sm:p-4 dark:border-white/10"><div className="mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 dark:border-white/10 dark:bg-white/5"><textarea value={question} onChange={e => setQuestion(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void submit(); } }} disabled={!selected || sending} rows={2} placeholder={selected ? 'Ask a research question… (Shift+Enter for a new line)' : 'Create a session to begin'} className="max-h-36 min-h-[46px] flex-1 resize-y bg-transparent p-2 text-sm outline-none disabled:opacity-60" /><button type={sending ? 'button' : 'submit'} onClick={sending ? () => controller.current?.abort() : undefined} disabled={!sending && (!selected || !question.trim())} className="rounded-xl bg-blue-600 p-3 text-white disabled:opacity-40" aria-label={sending ? 'Stop' : 'Send'}>{sending ? <span className="block h-4 w-4 rounded-sm bg-white" /> : <Send className="h-4 w-4" />}</button></div><div className="mx-auto mt-2 flex max-w-3xl justify-between text-[10px] text-gray-500"><span>{selected ? `${scopeLabel[selected.scope_mode]} · ${selected.scope_mode === 'general' ? 'No indexed sources consulted' : 'Owner-authorized sources'}` : 'Choose a scope after creating a session'}</span>{selected?.scope_mode === 'general' && <span>General responses include no corpus citations.</span>}</div></form>
+      </section>
 
-          <div className="flex items-center gap-2">
-            <select
-              aria-label="Active workspace scope"
-              value={activeWorkspace.id}
-              onChange={e => setActiveWorkspaceId(e.target.value)}
-              className="hidden md:block h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 outline-none focus:border-blue-500"
-            >
-              {workspaces.map(ws => (
-                <option key={ws.id} value={ws.id}>
-                  Workspace: {ws.name} ({ws.paperIds.length})
-                </option>
-              ))}
-            </select>
-            <button
-              onClick={() => setShowMobileSources(!showMobileSources)}
-              className="lg:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-200 text-[11px] font-semibold"
-            >
-              <BookOpen className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              <span>Sources ({latestCitations.length})</span>
-            </button>
-            <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold border border-emerald-200 dark:border-emerald-800/60">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              Citations appear when indexed evidence is available
-            </span>
-          </div>
-        </div>
-
-        {/* Message Stream */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 scrollbar-thin">
-          
-          {/* EMPTY STATE SUGGESTED PROMPTS */}
-          {chatMessages.length <= 1 && (
-            <div className="max-w-2xl mx-auto py-8 text-center space-y-6">
-              <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-950/60 border border-blue-100 dark:border-blue-900/60 flex items-center justify-center mx-auto text-blue-600 dark:text-blue-400 shadow-xs">
-                <Sparkles className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="text-lg font-bold text-gray-900 dark:text-white">How can I assist your research today?</h3>
-                <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                  Synthesize literature, extract methodology trade-offs, and map citations.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left pt-2">
-                {suggestedPrompts.map((item, idx) => (
-                  <div
-                    key={idx}
-                    onClick={() => handleSendMessage(item.title)}
-                    className="p-3.5 rounded-2xl bg-white dark:bg-[#0E172A] border border-gray-200 dark:border-slate-800 hover:border-blue-300 dark:hover:border-blue-500/50 hover:shadow-md transition-all cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-2 mb-1">
-                      <div className="p-1 rounded-lg bg-gray-50 dark:bg-slate-800 group-hover:bg-blue-50 dark:group-hover:bg-blue-950/60 transition-colors">
-                        {item.icon}
-                      </div>
-                      <h4 className="text-[13px] font-bold text-gray-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
-                        {item.title}
-                      </h4>
-                    </div>
-                    <p className="text-[11px] text-gray-500 dark:text-gray-400 pl-7 leading-relaxed">
-                      {item.desc}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {chatMessages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex ${msg.sender === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              <div
-                className={`max-w-[88%] sm:max-w-[80%] rounded-2xl p-4 sm:p-5 text-[13px] sm:text-[14px] leading-relaxed ${
-                  msg.sender === 'user'
-                    ? 'bg-blue-600 text-white font-medium rounded-br-none shadow-sm'
-                    : 'bg-white dark:bg-[#0E172A] border border-gray-200 dark:border-slate-800 text-gray-800 dark:text-slate-100 rounded-bl-none shadow-sm font-sans'
-                }`}
-              >
-                {/* Assistant Label Header */}
-                {msg.sender === 'assistant' && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2 pb-2 border-b border-gray-100 dark:border-slate-800">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`text-[10.5px] font-bold tracking-wider px-2 py-0.5 rounded-full border ${
-                          msg.answerType === 'retrieval_only'
-                            ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
-                            : msg.answerType === 'insufficient_context'
-                              ? 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
-                              : msg.answerType === 'error'
-                                ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60'
-                                : 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60'
-                        }`}
-                      >
-                        {msg.answerType === 'retrieval_only'
-                          ? 'Retrieval Only'
-                          : msg.answerType === 'insufficient_context'
-                            ? 'Insufficient Evidence'
-                            : msg.answerType === 'error'
-                              ? 'Service Error'
-                              : 'Grounded Answer'}
-                      </span>
-                      {msg.graphPartial && (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60">
-                          Partial Graph Evidence
-                        </span>
-                      )}
-                      <span className="text-[11px] text-gray-400 dark:text-slate-500">· {msg.timestamp}</span>
-                    </div>
-
-                    {/* Message Actions */}
-                    <div className="flex items-center gap-1">
-                      {(msg.answerType === 'error' || msg.answerType === 'retrieval_only') && (
-                        <button
-                          type="button"
-                          onClick={() => handleSendMessage(prompt || 'Retry previous question')}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded transition-colors"
-                          title="Retry query"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          Retry
-                        </button>
-                      )}
-                      <button
-                        onClick={() => handleCopyMessage(msg.id, msg.content)}
-                        className="p-1 text-gray-400 dark:text-slate-500 hover:text-gray-700 dark:hover:text-slate-200 rounded transition-colors"
-                        title="Copy message"
-                      >
-                        {copiedMsgId === msg.id ? <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      </button>
-                      <button
-                        onClick={() => handleSendMessage(prompt || 'Regenerate synthesis')}
-                        className="p-1 text-gray-400 dark:text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 rounded transition-colors"
-                        title="Regenerate response"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Formatted Markdown Content */}
-                <div className="space-y-3 whitespace-pre-wrap text-gray-800 dark:text-slate-100">
-                  {msg.content.split('\n\n').map((block, i) => {
-                    if (block.startsWith('|')) {
-                      return (
-                        <div key={i} className="my-3 overflow-x-auto">
-                          <pre className="font-mono text-[12px] bg-gray-50 dark:bg-[#080E1A] p-3 rounded-xl border border-gray-200 dark:border-slate-800 text-gray-800 dark:text-slate-200">
-                            {block}
-                          </pre>
-                        </div>
-                      );
-                    }
-                    return <p key={i}>{block}</p>;
-                  })}
-                </div>
-
-                {msg.citations && msg.citations.length > 0 && <div className="mt-4 border-t border-gray-100 dark:border-slate-800 pt-3">
-                  <p className="mb-2 text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-slate-400">Retrieved sources</p>
-                  <div className="flex flex-col gap-2">
-                    {msg.citations.map(citation => <div key={`${msg.id}-${citation.index}`} className="rounded-lg border border-blue-100 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/40 p-2.5 text-[11px]">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <button type="button" onClick={() => handleOpenSource(citation.paperId || citation.id)} className="text-left font-semibold text-blue-800 dark:text-blue-300 hover:underline">[S{citation.index}] {citation.title}</button>
-                        <div className="flex items-center gap-1.5 text-[10px] text-gray-500 dark:text-slate-400">
-                          {citation.accessType && (
-                            <span className="rounded bg-white/80 dark:bg-slate-800 px-1.5 py-0.5 font-semibold border border-blue-100 dark:border-slate-700">
-                              {citation.accessType === 'private_upload' ? 'Private PDF' : citation.accessType === 'abstract_only' ? 'Abstract' : 'Open Access'}
-                            </span>
-                          )}
-                          <span>{citation.page ? `Page ${citation.page}` : citation.section || 'Paper passage'}</span>
-                        </div>
-                      </div>
-                      {citation.supportingPassage && (
-                        <details className="mt-1.5 group">
-                          <summary className="cursor-pointer font-medium text-blue-700 dark:text-blue-300 hover:underline select-none">
-                            Inspect supporting passage
-                          </summary>
-                          <p className="mt-1.5 rounded-md bg-white/80 dark:bg-slate-900/70 p-2 leading-relaxed text-gray-700 dark:text-slate-300 border border-blue-100/70 dark:border-slate-800">
-                            {citation.supportingPassage}
-                          </p>
-                        </details>
-                      )}
-                      <div className="mt-1.5 flex flex-wrap items-center gap-3">
-                        <button type="button" onClick={() => handleOpenSource(citation.paperId || citation.id)} className="text-blue-700 dark:text-blue-400 font-semibold hover:underline">
-                          Open source paper
-                        </button>
-                        {(citation.doiUrl || citation.url) && (
-                          <a href={citation.doiUrl || citation.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline">
-                            <ExternalLink className="h-3 w-3" /> {citation.doi ? `DOI ${citation.doi}` : 'Original source'}
-                          </a>
-                        )}
-                      </div>
-                    </div>)}
-                  </div>
-                </div>}
-
-                {msg.sender === 'user' && (
-                  <div className="text-right text-[10px] text-blue-200 mt-1">
-                    {msg.timestamp}
-                  </div>
-                )}
-              </div>
-            </div>
-          ))}
-
-          {isTyping && (
-            <div className="flex justify-start">
-              <div className="bg-white dark:bg-[#0E172A] border border-gray-200 dark:border-slate-800 rounded-2xl rounded-bl-none p-4 shadow-sm flex items-center gap-3">
-                <Sparkles className="w-4 h-4 text-blue-600 animate-spin" />
-                <span className="text-[12px] text-gray-500 dark:text-gray-400 font-medium animate-pulse">
-                  Retrieving papers, cross-referencing citations &amp; generating synthesis...
-                </span>
-              </div>
-            </div>
-          )}
-
-          <div ref={messagesEndRef} />
-        </div>
-
-        {/* ── EDITABLE RESEARCH CONTEXT BAR ── */}
-        <div className="px-4 sm:px-6 pt-2 shrink-0">
-          <div className="bg-white dark:bg-[#0E172A] border border-gray-200 dark:border-slate-800 rounded-2xl p-2.5 shadow-sm transition-colors duration-200">
-            <div className="flex items-center justify-between">
-              <button
-                onClick={() => setShowContextDetails(!showContextDetails)}
-                className="flex items-center gap-2 text-[12px] font-semibold text-gray-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-              >
-                <Layers className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <span>Research Context: {contextPaperIds.length} papers active</span>
-                {showContextDetails ? <ChevronUp className="w-3.5 h-3.5 text-gray-400" /> : <ChevronDown className="w-3.5 h-3.5 text-gray-400" />}
-              </button>
-
-              <button
-                onClick={() => setIsAddContextModalOpen(true)}
-                className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 px-2 py-1 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950/60 transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add paper</span>
-              </button>
-            </div>
-
-            <AnimatePresence>
-              {showContextDetails && (
-                <motion.div
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  exit={{ opacity: 0, height: 0 }}
-                  className="pt-2.5 mt-2 border-t border-gray-100 dark:border-slate-800 space-y-2"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {contextPaperIds.map(pId => {
-                      const paperObj = allPapers.find(p => p.id === pId);
-                      return (
-                        <span
-                          key={pId}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-[11px] text-gray-700 dark:text-slate-200"
-                        >
-                          <BookOpen className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
-                          <span className="max-w-[180px] truncate font-medium">{paperObj?.title || pId}</span>
-                          <button
-                            onClick={() => handleRemoveContextPaper(pId)}
-                            className="p-0.5 text-gray-400 dark:text-slate-500 hover:text-red-500 dark:hover:text-red-400 rounded transition-colors"
-                            title="Remove from context"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </span>
-                      );
-                    })}
-                  </div>
-                  
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-gray-500 dark:text-slate-400 pt-1">
-                    <div className="flex items-center gap-1.5">
-                      <Database className="w-3 h-3 text-blue-600 dark:text-blue-400" />
-                      <span>Vector Retrieval: Top-k dense embeddings enabled</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <Network className="w-3 h-3 text-purple-600 dark:text-purple-400" />
-                      <span>Knowledge Graph: 2-hop topological traversal enabled</span>
-                    </div>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        </div>
-
-        {/* ── WORKFLOW MODE & FOLLOW-UPS BAR ── */}
-        <div className="px-4 sm:px-6 pt-2 flex flex-wrap items-center gap-1.5 shrink-0">
-          {([
-            { id: 'rag_qa', label: 'RAG Q&A' },
-            { id: 'research_question_analysis', label: 'Question Analysis' },
-            { id: 'research_gap_analysis', label: 'Gap Candidates' },
-            { id: 'methodology_discovery', label: 'Methods Discovery' },
-            { id: 'dataset_discovery', label: 'Dataset Discovery' },
-            { id: 'model_analysis', label: 'Model Analysis' },
-          ] as const).map(item => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setWorkflowMode(item.id)}
-              className={`px-2.5 py-1 rounded-lg text-[10.5px] font-semibold border transition ${
-                workflowMode === item.id
-                  ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                  : 'bg-white dark:bg-[#0E172A] border-gray-200 dark:border-slate-800 text-gray-600 dark:text-slate-300 hover:border-blue-300'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-
-        {followUpSuggestions.length > 0 && (
-          <div className="px-4 sm:px-6 pt-1.5 flex flex-wrap items-center gap-1.5 shrink-0">
-            <span className="text-[10px] font-bold uppercase text-gray-400">Follow-up:</span>
-            {followUpSuggestions.map((q, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => void handleSendMessage(q)}
-                className="text-[11px] rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50/70 dark:bg-blue-950/30 px-2.5 py-0.5 text-blue-700 dark:text-blue-300 hover:underline truncate max-w-xs"
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* ── CHAT INPUT COMPONENT ── */}
-        <div className="p-4 sm:p-6 shrink-0">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSendMessage();
-            }}
-            className="relative flex items-center rg-glass-elevated rounded-2xl p-2 focus-within:border-blue-500 dark:focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100/80 dark:focus-within:ring-blue-500/20 transition-all"
-          >
-            <textarea
-              rows={1}
-              placeholder="Ask a research inquiry (e.g. Compare DINOv2 vs MAE loss, explain Attention equations)..."
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSendMessage();
-                }
-              }}
-              className="flex-1 px-3 py-2 text-[14px] text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-slate-500 bg-transparent resize-none focus:outline-none max-h-32"
-            />
-
-            {isStreaming ? (
-              <button
-                type="button"
-                onClick={handleStopStreaming}
-                className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-900/60 text-red-600 dark:text-red-300 font-semibold text-[12px] flex items-center gap-1.5 transition-all shrink-0 border border-red-200 dark:border-red-800/60"
-                title="Stop generating"
-              >
-                <Square className="w-3.5 h-3.5 fill-current" />
-                <span>Stop</span>
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!prompt.trim() || isTyping}
-                className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 shadow-sm ${
-                  prompt.trim() && !isTyping
-                    ? 'bg-blue-600 hover:bg-blue-500 text-white cursor-pointer hover:scale-105 active:scale-95'
-                    : 'bg-gray-100 dark:bg-slate-800 text-gray-400 dark:text-slate-600 cursor-not-allowed opacity-50'
-                }`}
-                title="Send inquiry (Enter)"
-              >
-                <Send className="w-4 h-4" />
-              </button>
-            )}
-          </form>
-          <div className="text-[11px] text-gray-400 dark:text-slate-500 text-right mt-1.5 pr-2">
-            Press <span className="font-mono bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 px-1 rounded">Enter</span> to send, <span className="font-mono bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-slate-300 px-1 rounded">Shift + Enter</span> for new line
-          </div>
-        </div>
-
-      </main>
-
-      {/* ── RIGHT PANEL: GROUNDED SOURCES (300px) ── */}
-      <aside className={`w-72 shrink-0 rg-glass-elevated border-l border-slate-200/60 dark:border-white/[0.08] p-5 flex flex-col justify-between overflow-y-auto scrollbar-thin transition-colors duration-200 ${
-        showMobileSources ? 'fixed inset-y-0 right-0 z-40 shadow-2xl block' : 'hidden lg:flex'
-      }`}>
-        <div className="space-y-4">
-          <div className="flex items-center justify-between pb-2 border-b border-gray-100 dark:border-slate-800">
-            <h2 className="text-[13px] font-bold text-gray-900 dark:text-white">
-              Sources &amp; Grounding
-            </h2>
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-mono font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 rounded-full border border-blue-200 dark:border-blue-800/60">
-                {latestCitations.length} SOURCES
-              </span>
-              {showMobileSources && (
-                <button
-                  onClick={() => setShowMobileSources(false)}
-                  className="lg:hidden p-1 text-gray-400 hover:text-gray-700 dark:text-gray-200"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <p className="text-[11px] text-gray-500 dark:text-slate-400">
-            Sources from the latest answer are shown here with retrieved passages:
-          </p>
-
-          <div className="space-y-3">
-            {latestCitations.map(src => (
-              <div
-                key={`${src.index}-${src.id}`}
-                className="p-3.5 rounded-2xl border border-gray-200 dark:border-slate-800 bg-gray-50 dark:bg-slate-900/70 hover:bg-white dark:hover:bg-slate-800/90 hover:border-blue-300 dark:hover:border-blue-500/50 hover:shadow-sm transition-all space-y-2"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-mono font-extrabold text-blue-600 dark:text-blue-400 bg-white dark:bg-slate-800 px-2 py-0.5 rounded-md border border-gray-200 dark:border-slate-700">
-                    [{src.index}]
-                  </span>
-                  <span className="text-[10px] font-medium text-gray-400 dark:text-slate-500">{src.page ? `Page ${src.page}` : src.section || 'Passage'}</span>
-                </div>
-
-                <h4 className="text-[13px] font-bold text-gray-900 dark:text-white leading-snug line-clamp-2">
-                  {src.title}
-                </h4>
-
-                {src.supportingPassage && (
-                  <details className="text-[11px]">
-                    <summary className="cursor-pointer font-semibold text-blue-600 dark:text-blue-400 hover:underline select-none">
-                      Expand passage
-                    </summary>
-                    <p className="mt-1.5 leading-relaxed text-gray-600 dark:text-slate-300">{src.supportingPassage}</p>
-                  </details>
-                )}
-
-                <div className="flex items-center justify-between pt-1">
-                  <span className="text-[10px] font-medium text-gray-400 dark:text-slate-500">
-                    {src.accessType === 'private_upload' ? 'Private upload evidence' : 'Indexed evidence passage'}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {(src.doiUrl || src.url) && (
-                      <a
-                        href={src.doiUrl || src.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[11px] font-medium text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
-                      >
-                        DOI
-                      </a>
-                    )}
-                    <button
-                      onClick={() => toggleComparisonPaper(src.paperId || src.id)}
-                      className="text-[11px] font-semibold text-purple-600 dark:text-purple-400 hover:text-purple-700 dark:hover:text-purple-300 transition-colors"
-                    >
-                      {comparisonPaperIds.includes(src.paperId || src.id) ? 'In Compare' : '+ Compare'}
-                    </button>
-                    <button
-                      onClick={() => handleOpenSource(src.paperId || src.id)}
-                      className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300"
-                    >
-                      <span>Open</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="pt-4 border-t border-gray-100 dark:border-slate-800">
-          <div className="p-3 rounded-xl bg-blue-50/60 dark:bg-blue-950/40 border border-blue-100 dark:border-blue-900/50 text-[11px] text-blue-900 dark:text-blue-200 leading-relaxed">
-            <span className="font-bold block mb-0.5">Academic Verification</span>
-            Answers are generated only when matching indexed passages are available. Check each source passage before relying on a claim.
-          </div>
+      <aside className={`${panel('evidence')} min-h-0 flex-col overflow-hidden rounded-2xl border border-gray-200/80 bg-white/70 dark:border-white/10 dark:bg-[#0d1728]/80`}>
+        <header className="border-b border-gray-200/70 p-4 dark:border-white/10"><div className="flex items-center justify-between"><h2 className="text-sm font-bold text-gray-900 dark:text-white">Research Context</h2><button onClick={() => setTab('chat')} className="text-xs text-blue-600 md:hidden">Back to chat</button></div><p className="mt-1 text-xs text-gray-500">{selected ? scopeLabel[selected.scope_mode] : 'No active session'}{workspaceName ? ` · ${workspaceName}` : ''}</p></header>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4"><section><h3 className="text-xs font-bold uppercase tracking-wide text-gray-500">Sources & grounding</h3>{!activeEvidence || (!activeEvidence.citations?.length && !activeEvidence.graph_evidence?.length) ? <p className="mt-3 rounded-xl bg-gray-50 p-3 text-xs leading-5 text-gray-500 dark:bg-white/5">No passages or graph connections were returned for this answer.</p> : <div className="mt-3 space-y-3">{activeEvidence.citations.map((citation, index) => <div key={`${citation.paper_id}-${citation.chunk_id}`} className="rounded-xl border border-gray-200/70 p-3 dark:border-white/10"><div className="flex items-start gap-2"><FileText className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" /><div><button onClick={() => { setSelectedPaperId(citation.paper_id); setActivePage('details'); }} className="text-left text-xs font-semibold text-blue-700 dark:text-blue-300">[S{citation.index || index + 1}] {citation.title}</button><p className="mt-1 text-[10px] text-gray-500">{citation.page ? `Page ${citation.page}` : ''}{citation.section ? ` · ${citation.section}` : ''}</p></div></div><p className="mt-2 text-xs leading-5 text-gray-600 dark:text-gray-300">{citation.supporting_passage}</p></div>)}</div>}</section>
+          <section className="mt-6"><h3 className="text-xs font-bold uppercase tracking-wide text-gray-500">Knowledge graph connections</h3>{activeEvidence?.graph_evidence?.length ? <div className="mt-3 space-y-2">{activeEvidence.graph_evidence.map((item, index) => <div key={index} className="rounded-xl border border-gray-200/70 p-3 text-xs dark:border-white/10"><p className="font-semibold text-gray-800 dark:text-gray-100">{String(item.entity || 'Entity')} <span className="text-violet-600">{String(item.relation || 'related to')}</span> {String(item.connected_entity || item.entity_type || 'connection')}</p><p className="mt-1 text-gray-500">{String(item.paper_title || '')}{item.evidence ? ` · ${String(item.evidence)}` : ''}</p></div>)}</div> : <p className="mt-3 rounded-xl bg-gray-50 p-3 text-xs text-gray-500 dark:bg-white/5">No graph connections were returned for this answer.</p>}</section>
+          <section className="mt-6"><h3 className="text-xs font-bold uppercase tracking-wide text-gray-500">Available papers</h3><p className="mt-2 text-xs text-gray-500">{selected?.scope_mode === 'workspace' ? 'Workspace papers are retrieved securely by the server.' : selected?.scope_mode === 'library' ? 'Your full library is resolved by the server.' : selected?.scope_mode === 'selected' ? `${selected.scoped_paper_ids.length} selected` : 'Not used in general knowledge mode.'}</p></section>
         </div>
       </aside>
-
-      {/* ── MODAL: DELETE SESSION CONFIRMATION ── */}
-      {sessionToDelete && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#0E172A] rounded-3xl max-w-sm w-full border border-gray-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
-            <h3 className="text-[16px] font-bold text-gray-900 dark:text-white">Delete research session?</h3>
-            <p className="text-[13px] text-gray-500 dark:text-slate-400">
-              This will remove the conversation history for this inquest. This action cannot be undone.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                onClick={() => setSessionToDelete(null)}
-                className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-200 text-[12px] font-semibold transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => handleDeleteSession(sessionToDelete)}
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-[12px] font-semibold transition-colors shadow-sm"
-              >
-                Delete Session
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── MODAL: ADD PAPER TO CONTEXT ── */}
-      {isAddContextModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#0E172A] rounded-3xl max-w-md w-full border border-gray-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-gray-100 dark:border-slate-800">
-              <h3 className="text-[16px] font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                Add Paper to Research Context
-              </h3>
-              <button
-                onClick={() => setIsAddContextModalOpen(false)}
-                className="p-1 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-400 hover:text-gray-700 dark:hover:text-slate-200 transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="max-h-64 overflow-y-auto space-y-2 scrollbar-thin">
-              {allPapers.map(p => {
-                const isAlreadyIn = contextPaperIds.includes(p.id);
-                return (
-                  <div
-                    key={p.id}
-                    onClick={() => !isAlreadyIn && handleAddContextPaper(p)}
-                    className={`p-3 rounded-2xl border transition-all flex items-center justify-between ${
-                      isAlreadyIn
-                        ? 'bg-gray-50 dark:bg-slate-800/60 border-gray-200 dark:border-slate-800 opacity-60 cursor-default'
-                        : 'bg-white dark:bg-slate-800/80 border-gray-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-500/50 hover:bg-blue-50/40 dark:hover:bg-slate-700/60 cursor-pointer'
-                    }`}
-                  >
-                    <div>
-                      <h4 className="text-[13px] font-bold text-gray-900 dark:text-white line-clamp-1">{p.title}</h4>
-                      <p className="text-[11px] text-gray-500 dark:text-slate-400">{p.authors[0]} et al. · {p.year}</p>
-                    </div>
-                    {isAlreadyIn ? (
-                      <span className="text-[11px] text-gray-400 dark:text-slate-500 font-semibold">Active</span>
-                    ) : (
-                      <button className="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-[11px] font-semibold">
-                        Add
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
-
     </div>
-  );
+    <nav className="fixed bottom-2 left-1/2 z-20 flex -translate-x-1/2 gap-1 rounded-xl border border-gray-200 bg-white/95 p-1 shadow-lg dark:border-white/10 dark:bg-[#101d32]/95 md:hidden">{(['sessions','chat','evidence'] as const).map(item => <button key={item} onClick={() => setTab(item)} className={`rounded-lg px-4 py-2 text-xs font-semibold capitalize ${tab === item ? 'bg-blue-600 text-white' : 'text-gray-600 dark:text-gray-300'}`}>{item}</button>)}</nav>
+  </div>;
 };

@@ -373,6 +373,8 @@ def mint_and_export_staging_jwts(*, github_env_path: str | Path | None = None) -
     with target_env.open("a", encoding="utf-8") as fh:
         fh.write(f"TEST_SUPABASE_USER_A_JWT={token_a}\n")
         fh.write(f"TEST_SUPABASE_USER_B_JWT={token_b}\n")
+        if not os.getenv("TEST_STATUS_OWNER_ID", "").strip():
+            fh.write(f"TEST_STATUS_OWNER_ID={user_a_id}\n")
 
     print(
         "Authenticated two distinct staging test users and exported "

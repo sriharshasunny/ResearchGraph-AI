@@ -3,6 +3,7 @@ import { Routes, Route, Navigate, useLocation, useNavigate, useNavigationType } 
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { useApp } from './context/AppContext';
 import { useAuth } from './context/AuthContext';
+import { FeedbackViewport } from './context/FeedbackContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
@@ -229,6 +230,7 @@ const MainAppLayout = () => {
           </main>
         </div>
       </div>
+      <FeedbackViewport />
     </motion.div>
   );
 };
