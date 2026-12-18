@@ -1,0 +1,217 @@
+name: ResearchGraph AI - Live Staging Verification
+
+# This workflow is intentionally manual-only and lives on the default branch
+# so GitHub exposes the Run workflow control. It always checks out the
+# feature branch and is hard-locked to the non-production staging project.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: researchgraph-ai-live-staging-verification
+  cancel-in-progress: false
+
+jobs:
+  live-staging-verification:
+    name: Live staging verification (eeipjpnxbqjbgmqlxpxp)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      chroma:
+        image: chromadb/chroma:1.5.9
+        ports:
+          - 8000:8000
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the release-candidate branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/unified-workspace-rag-kg
+          persist-credentials: false
+
+      - name: Record the exact source revision
+        run: |
+          echo "Source branch: feature/unified-workspace-rag-kg"
+          echo "Source commit: $(git rev-parse HEAD)"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install live staging test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements-dev.txt
+          python -m pip check
+          python -c "import psycopg"
+
+      - name: Enforce the exact non-production staging target
+        env:
+          EXPECTED_STAGING_PROJECT_REF: eeipjpnxbqjbgmqlxpxp
+          DISALLOWED_PRODUCTION_PROJECT_REF: uhwsbovuzmwvbgrynfiy
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          expected = os.environ["EXPECTED_STAGING_PROJECT_REF"]
+          production = os.environ["DISALLOWED_PRODUCTION_PROJECT_REF"]
+          allowed = {
+              value.strip().lower()
+              for value in os.environ.get("RG_STAGING_PROJECT_ALLOWLIST", "").split(",")
+              if value.strip()
+          }
+          supabase_url = urlparse(os.environ.get("TEST_SUPABASE_URL", "").strip())
+          dsn_raw = os.environ.get("TEST_POSTGRES_DSN", "").strip()
+          dsn = urlparse(dsn_raw)
+
+          if not allowed or expected not in allowed:
+              raise SystemExit("The staging allowlist must contain only the approved staging project reference.")
+          if production in allowed:
+              raise SystemExit("The production project reference is forbidden in the staging allowlist.")
+          if supabase_url.scheme != "https" or supabase_url.hostname != f"{expected}.supabase.co":
+              raise SystemExit("TEST_SUPABASE_URL does not identify the approved staging project.")
+          if not dsn_raw or dsn.scheme not in {"postgres", "postgresql"}:
+              raise SystemExit("TEST_POSTGRES_DSN is missing or is not a PostgreSQL connection URI.")
+          dsn_identity = f"{dsn.hostname or ''} {dsn.username or ''}".lower()
+          if expected not in dsn_identity or production in dsn_identity:
+              raise SystemExit("TEST_POSTGRES_DSN does not identify the approved staging project.")
+          print("Exact staging project identity and non-production allowlist verified.")
+          PY
+
+      - name: Wait for temporary ChromaDB service
+        run: |
+          python - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "http://127.0.0.1:8000"
+          paths = ("/api/v2/heartbeat", "/api/v1/heartbeat")
+          deadline = time.monotonic() + 120
+          last_error = "not reachable yet"
+          ready = False
+
+          while time.monotonic() < deadline:
+              for path in paths:
+                  try:
+                      with urllib.request.urlopen(base + path, timeout=3) as response:
+                          payload = json.loads(response.read().decode("utf-8"))
+                          if response.status == 200 and "nanosecond heartbeat" in payload:
+                              print(f"ChromaDB is ready at {path}.")
+                              ready = True
+                              break
+                          last_error = f"unexpected heartbeat payload at {path}"
+                  except urllib.error.HTTPError as exc:
+                      last_error = f"HTTP {exc.code} at {path}"
+                      if path == paths[0] and exc.code in (404, 410):
+                          continue
+                  except Exception as exc:
+                      last_error = type(exc).__name__
+              if ready:
+                  break
+              time.sleep(2)
+
+          if not ready:
+              raise SystemExit(f"ChromaDB did not become ready within 120 seconds: {last_error}")
+          PY
+
+      - name: Authenticate dedicated staging test users
+        env:
+          APP_ENV: staging
+          EXPECTED_STAGING_PROJECT_REF: eeipjpnxbqjbgmqlxpxp
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_USER_A_EMAIL: ${{ secrets.TEST_SUPABASE_USER_A_EMAIL }}
+          TEST_SUPABASE_USER_A_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_A_PASSWORD }}
+          TEST_SUPABASE_USER_B_EMAIL: ${{ secrets.TEST_SUPABASE_USER_B_EMAIL }}
+          TEST_SUPABASE_USER_B_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_B_PASSWORD }}
+        run: |
+          if [[ -z "${RG_STAGING_PROJECT_ALLOWLIST:-}" ]]; then
+            echo "::error::RG_STAGING_PROJECT_ALLOWLIST must be configured."
+            exit 1
+          fi
+          python -m backend.staging_auth
+
+      - name: Run strict staging safety preflight
+        env:
+          APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          CHROMA_HOST: 127.0.0.1
+          CHROMA_PORT: "8000"
+          CHROMA_SSL: "false"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.1-flash-lite
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: python -m backend.staging_preflight --require-live
+
+      - name: Run live staging integration suite and reject skips
+        env:
+          # Keep ordinary local/mocked tests on SQLite. The dedicated Postgres
+          # integration fixture explicitly switches to staging/Postgres itself.
+          APP_ENV: test
+          INGESTION_STATUS_BACKEND: sqlite
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STRICT_LIVE_TESTS: "1"
+          REQUIRE_LIVE_IDENTITY_TESTS: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          CHROMA_HOST: 127.0.0.1
+          CHROMA_PORT: "8000"
+          CHROMA_SSL: "false"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.1-flash-lite
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: |
+          python -m pytest \
+            backend/tests/integration/ \
+            backend/tests/test_paper_identity.py \
+            backend/tests/test_private_assets.py \
+            backend/tests/test_graph_phase9b.py \
+            backend/tests/test_production_hardening.py \
+            --strict-markers \
+            --junitxml=/tmp/live-staging-junit.xml \
+            -q -rs
+          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"
