@@ -60,9 +60,9 @@ jobs:
         env:
           EXPECTED_STAGING_PROJECT_REF: eeipjpnxbqjbgmqlxpxp
           DISALLOWED_PRODUCTION_PROJECT_REF: uhwsbovuzmwvbgrynfiy
-          RG_STAGING_PROJECT_ALLOWLIST: \${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
-          TEST_SUPABASE_URL: \${{ secrets.TEST_SUPABASE_URL }}
-          TEST_POSTGRES_DSN: \${{ secrets.TEST_POSTGRES_DSN }}
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
         run: |
           python - <<'PY'
           import os
@@ -135,13 +135,13 @@ jobs:
         env:
           APP_ENV: staging
           EXPECTED_STAGING_PROJECT_REF: eeipjpnxbqjbgmqlxpxp
-          RG_STAGING_PROJECT_ALLOWLIST: \${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
-          TEST_SUPABASE_URL: \${{ secrets.TEST_SUPABASE_URL }}
-          TEST_SUPABASE_PUBLISHABLE_KEY: \${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          TEST_SUPABASE_USER_A_EMAIL: \${{ secrets.TEST_SUPABASE_USER_A_EMAIL }}
-          TEST_SUPABASE_USER_A_PASSWORD: \${{ secrets.TEST_SUPABASE_USER_A_PASSWORD }}
-          TEST_SUPABASE_USER_B_EMAIL: \${{ secrets.TEST_SUPABASE_USER_B_EMAIL }}
-          TEST_SUPABASE_USER_B_PASSWORD: \${{ secrets.TEST_SUPABASE_USER_B_PASSWORD }}
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_USER_A_EMAIL: ${{ secrets.TEST_SUPABASE_USER_A_EMAIL }}
+          TEST_SUPABASE_USER_A_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_A_PASSWORD }}
+          TEST_SUPABASE_USER_B_EMAIL: ${{ secrets.TEST_SUPABASE_USER_B_EMAIL }}
+          TEST_SUPABASE_USER_B_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_B_PASSWORD }}
         run: |
           if [[ -z "\${RG_STAGING_PROJECT_ALLOWLIST:-}" ]]; then
             echo "::error::RG_STAGING_PROJECT_ALLOWLIST must be configured."
@@ -155,24 +155,24 @@ jobs:
           RG_STAGING_CONFIRMED: "1"
           RG_REQUIRE_STAGING_ALLOWLIST: "1"
           RG_REQUIRE_STAGING_DSN: "1"
-          RG_STAGING_PROJECT_ALLOWLIST: \${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
-          SUPABASE_URL: \${{ secrets.TEST_SUPABASE_URL }}
-          SUPABASE_PUBLISHABLE_KEY: \${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          SUPABASE_DB_URL: \${{ secrets.TEST_POSTGRES_DSN }}
-          TEST_SUPABASE_URL: \${{ secrets.TEST_SUPABASE_URL }}
-          TEST_SUPABASE_PUBLISHABLE_KEY: \${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          TEST_POSTGRES_DSN: \${{ secrets.TEST_POSTGRES_DSN }}
-          TEST_NEO4J_URI: \${{ secrets.TEST_NEO4J_URI }}
-          TEST_NEO4J_USER: \${{ secrets.TEST_NEO4J_USER }}
-          TEST_NEO4J_PASSWORD: \${{ secrets.TEST_NEO4J_PASSWORD }}
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
           CHROMA_HOST: 127.0.0.1
           CHROMA_PORT: "8000"
           CHROMA_SSL: "false"
-          GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
           GEMINI_EMBEDDING_DIMENSION: "768"
-          CORS_ORIGINS: \${{ secrets.STAGING_CORS_ORIGINS }}
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: python -m backend.staging_preflight --require-live
 
       - name: Run live staging integration suite and reject skips
@@ -183,24 +183,24 @@ jobs:
           RG_REQUIRE_STAGING_DSN: "1"
           RG_STRICT_LIVE_TESTS: "1"
           REQUIRE_LIVE_IDENTITY_TESTS: "1"
-          RG_STAGING_PROJECT_ALLOWLIST: \${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
-          SUPABASE_URL: \${{ secrets.TEST_SUPABASE_URL }}
-          SUPABASE_PUBLISHABLE_KEY: \${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          SUPABASE_DB_URL: \${{ secrets.TEST_POSTGRES_DSN }}
-          TEST_SUPABASE_URL: \${{ secrets.TEST_SUPABASE_URL }}
-          TEST_SUPABASE_PUBLISHABLE_KEY: \${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
-          TEST_POSTGRES_DSN: \${{ secrets.TEST_POSTGRES_DSN }}
-          TEST_NEO4J_URI: \${{ secrets.TEST_NEO4J_URI }}
-          TEST_NEO4J_USER: \${{ secrets.TEST_NEO4J_USER }}
-          TEST_NEO4J_PASSWORD: \${{ secrets.TEST_NEO4J_PASSWORD }}
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
           CHROMA_HOST: 127.0.0.1
           CHROMA_PORT: "8000"
           CHROMA_SSL: "false"
-          GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
           GEMINI_EMBEDDING_DIMENSION: "768"
-          CORS_ORIGINS: \${{ secrets.STAGING_CORS_ORIGINS }}
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: |
           python -m pytest \
             backend/tests/integration/ \
