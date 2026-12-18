@@ -143,7 +143,7 @@ jobs:
           TEST_SUPABASE_USER_B_EMAIL: ${{ secrets.TEST_SUPABASE_USER_B_EMAIL }}
           TEST_SUPABASE_USER_B_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_B_PASSWORD }}
         run: |
-          if [[ -z "\${RG_STAGING_PROJECT_ALLOWLIST:-}" ]]; then
+          if [[ -z "${RG_STAGING_PROJECT_ALLOWLIST:-}" ]]; then
             echo "::error::RG_STAGING_PROJECT_ALLOWLIST must be configured."
             exit 1
           fi
@@ -177,7 +177,10 @@ jobs:
 
       - name: Run live staging integration suite and reject skips
         env:
-          APP_ENV: staging
+          # Keep ordinary local/mocked tests on SQLite. The dedicated Postgres
+          # integration fixture explicitly switches to staging/Postgres itself.
+          APP_ENV: test
+          INGESTION_STATUS_BACKEND: sqlite
           RG_STAGING_CONFIRMED: "1"
           RG_REQUIRE_STAGING_ALLOWLIST: "1"
           RG_REQUIRE_STAGING_DSN: "1"
