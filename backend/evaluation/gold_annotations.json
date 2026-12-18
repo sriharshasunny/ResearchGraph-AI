@@ -1,0 +1,80 @@
+{
+  "annotation_schema_version": "10a.v1",
+  "human_verified_source_note": "Gold annotations below reflect manually curated bibliographic/methodological ground truth independent of ResearchGraph LLM outputs. Extend chunk_ids and supporting_passages after running ingestion on staged open-access PDFs.",
+  "papers": {
+    "vaswani_2017_attention": {
+      "expected_entities": [
+        {"name": "Transformer", "type": "Model"},
+        {"name": "Scaled Dot-Product Attention", "type": "Algorithm"},
+        {"name": "WMT 2014 English-to-German", "type": "Dataset"},
+        {"name": "BLEU", "type": "Metric"}
+      ],
+      "expected_relations": [
+        {"subject": "Vaswani 2017", "predicate": "USES_MODEL", "object": "Transformer"},
+        {"subject": "Vaswani 2017", "predicate": "USES_DATASET", "object": "WMT 2014 English-to-German"},
+        {"subject": "Vaswani 2017", "predicate": "REPORTS_METRIC", "object": "BLEU"}
+      ],
+      "comparison_dimensions": {
+        "problem": "Sequential computation bottlenecks in recurrent sequence transduction models",
+        "method": "Self-attention sequence-to-sequence architecture without recurrence or convolution",
+        "model": "Transformer",
+        "dataset": "WMT 2014 English-to-German and English-to-French",
+        "metrics": "BLEU"
+      }
+    },
+    "lewis_2020_rag": {
+      "expected_entities": [
+        {"name": "RAG", "type": "Model"},
+        {"name": "Dense Passage Retrieval", "type": "Method"},
+        {"name": "BART", "type": "Model"},
+        {"name": "Natural Questions", "type": "Dataset"},
+        {"name": "Exact Match", "type": "Metric"}
+      ],
+      "expected_relations": [
+        {"subject": "Lewis 2020", "predicate": "USES_METHOD", "object": "Dense Passage Retrieval"},
+        {"subject": "Lewis 2020", "predicate": "USES_MODEL", "object": "BART"},
+        {"subject": "Lewis 2020", "predicate": "USES_DATASET", "object": "Natural Questions"},
+        {"subject": "Lewis 2020", "predicate": "REPORTS_METRIC", "object": "Exact Match"}
+      ],
+      "comparison_dimensions": {
+        "problem": "Static parametric language models cannot easily update or ground world knowledge with provenance",
+        "method": "Hybrid parametric seq2seq memory (BART) coupled with non-parametric dense Wikipedia vector index",
+        "model": "RAG-Sequence and RAG-Token (DPR + BART-large)",
+        "dataset": "Natural Questions, TriviaQA, WebQuestions, CuratedTrec, MS-MARCO, FEVER",
+        "metrics": "Exact Match, F1, ROUGE-L, BLEU-1"
+      }
+    },
+    "edge_2024_graphrag": {
+      "expected_entities": [
+        {"name": "GraphRAG", "type": "Method"},
+        {"name": "Leiden", "type": "Algorithm"},
+        {"name": "Map-Reduce Summarization", "type": "Method"}
+      ],
+      "expected_relations": [
+        {"subject": "Edge 2024", "predicate": "USES_METHOD", "object": "GraphRAG"},
+        {"subject": "Edge 2024", "predicate": "USES_ALGORITHM", "object": "Leiden"}
+      ],
+      "comparison_dimensions": {
+        "problem": "Baseline vector RAG struggles with global query-focused summarization across an entire corpus",
+        "method": "LLM-derived entity knowledge graph partitioned into hierarchical communities for map-reduce synthesis",
+        "model": "GraphRAG",
+        "dataset": "Podcast transcripts and Violent Incidents Information from News Articles (VIINA)",
+        "metrics": "Win rate on comprehensiveness, diversity, empowerment, directness"
+      }
+    }
+  },
+  "queries": [
+    {
+      "query_id": "q_real_1",
+      "question": "How do Lewis et al. (RAG) and Edge et al. (GraphRAG) address global vs local evidence retrieval?",
+      "expected_papers": ["lewis_2020_rag", "edge_2024_graphrag"],
+      "expected_citation_min": 2
+    },
+    {
+      "query_id": "q_real_2",
+      "question": "Which datasets and evaluation metrics differ between Lewis et al. RAG and Vaswani et al. Transformer?",
+      "expected_papers": ["vaswani_2017_attention", "lewis_2020_rag"],
+      "expected_non_comparable_metrics": true
+    }
+  ]
+}

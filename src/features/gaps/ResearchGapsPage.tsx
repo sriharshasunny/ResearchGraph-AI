@@ -1,558 +1,512 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { 
-  Activity, ArrowLeft, Search, Sparkles, MessageSquare, 
-  AlertCircle, Bookmark, Check, Plus, ExternalLink,
-  ChevronDown, ChevronUp, X, Download, Copy, FileText
+import {
+  Activity, ArrowLeft, Search, Sparkles, MessageSquare,
+  AlertCircle, Bookmark, Check, ExternalLink,
+  ChevronDown, ChevronUp, LoaderCircle, FileText, FolderKanban, RefreshCw
 } from 'lucide-react';
+import {
+  listWorkflowDeliverables,
+  runResearchWorkflow,
+  saveWorkflowDeliverable,
+  type RagCitation,
+  type ResearchWorkflowResponse,
+  type WorkflowDeliverableItem,
+  type WorkflowGapCandidate,
+} from '../../services/api';
 
-interface ResearchGap {
-  id: string;
-  title: string;
-  desc: string;
-  evidence: { paperId: string; title: string; authors: string; year: number }[];
-  confidenceScore: number; // 0 - 100
-  confidenceLabel: 'High' | 'Medium' | 'Exploratory';
-  confidenceReason: string;
-  impactLevel: 'Breakthrough' | 'High Impact' | 'Incremental';
-  recommendation: string;
-  field: string;
-}
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const STATUS_BADGE_MAP: Record<WorkflowGapCandidate['gap_status'], { label: string; badgeClass: string }> = {
+  author_reported_open_problem: {
+    label: 'Author-Reported Open Problem',
+    badgeClass: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800/60',
+  },
+  corpus_observed_underexplored_combination: {
+    label: 'Corpus-Observed Underexplored Combination',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
+  },
+  requires_external_literature_validation: {
+    label: 'Requires External Literature Validation',
+    badgeClass: 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800/60',
+  },
+  insufficient_corpus_evidence: {
+    label: 'Insufficient Corpus Evidence',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+  },
+};
 
 export const ResearchGapsPage: React.FC = () => {
-  const { setActivePage, setSearchQuery, setSelectedPaperId } = useApp();
+  const {
+    activeWorkspace,
+    activeWorkspacePapers,
+    workspaces,
+    setActiveWorkspaceId,
+    setActivePage,
+    setSearchQuery,
+    setSelectedPaperId,
+  } = useApp();
 
-  const [topicInput, setTopicInput] = useState('Vision Transformers in Plant Pathology & Agriculture');
+  const [topicInput, setTopicInput] = useState('Open research problems, empirical limitations, and dataset coverage asymmetries');
+  const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
+  const [filterStrength, setFilterStrength] = useState<'all' | 'strong' | 'moderate' | 'limited'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | WorkflowGapCandidate['gap_status']>('all');
+
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [filterConfidence, setFilterConfidence] = useState<'All' | 'High' | 'Medium'>('All');
-  const [filterImpact, setFilterImpact] = useState<'All' | 'Breakthrough' | 'High Impact' | 'Incremental'>('All');
-  const [sortBy, setSortBy] = useState<'confidence' | 'impact' | 'title'>('confidence');
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [workflowResult, setWorkflowResult] = useState<ResearchWorkflowResponse | null>(null);
+  const [expandedGapId, setExpandedGapId] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [savedDeliverables, setSavedDeliverables] = useState<WorkflowDeliverableItem[]>([]);
+  const [showDeliverables, setShowDeliverables] = useState(false);
 
-  // Epistemic notice collapsible & dismissible state
-  const [isNoticeDismissed, setIsNoticeDismissed] = useState(false);
-  const [isNoticeCollapsed, setIsNoticeCollapsed] = useState(false);
+  const backendWsId = activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id)
+    ? activeWorkspace.id
+    : undefined;
 
-  // Saved gaps state
-  const [savedGapIds, setSavedGapIds] = useState<string[]>(['g1']);
-  const [savedToast, setSavedToast] = useState<string | null>(null);
+  const targetPaperIds = useMemo(() => {
+    const valid = selectedPaperIds.filter(id => activeWorkspacePapers.some(p => p.id === id));
+    return (valid.length > 0 ? valid : activeWorkspacePapers.map(p => p.id)).filter(id => !id.startsWith('upload-'));
+  }, [activeWorkspacePapers, selectedPaperIds]);
 
-  // Proposal Draft State & Modal
-  const [proposalGapIds, setProposalGapIds] = useState<string[]>(['g1']);
-  const [isProposalModalOpen, setIsProposalModalOpen] = useState(false);
-  const [copiedProposal, setCopiedProposal] = useState(false);
-
-  const initialGaps: ResearchGap[] = [
-    {
-      id: 'g1',
-      title: 'Limited evaluation on real-world agricultural & in-field microclimate domain shifts',
-      desc: 'While models like DINOv2 and ViT achieve high benchmark accuracy (ImageNet, PlantVillage), few studies investigate domain shift caused by real-world shadows, leaf occlusion, soil reflectance, and outdoor illumination variations.',
-      evidence: [
-        { paperId: 'p3', title: 'DINOv2: Learning Robust Visual Features without Supervision', authors: 'M. Oquab et al.', year: 2023 },
-        { paperId: 'p2', title: 'An Image is Worth 16x16 Words: Transformers for Image Recognition', authors: 'A. Dosovitskiy et al.', year: 2020 }
-      ],
-      confidenceScore: 92,
-      confidenceLabel: 'High',
-      confidenceReason: 'Supported by 4 independent empirical benchmarks and 2 conflicting ablation studies across published literature.',
-      impactLevel: 'Breakthrough',
-      recommendation: 'Collect multi-spectral UAV in-field datasets paired with ground-truth environmental sensor telemetry.',
-      field: 'Computer Vision & Agriculture'
-    },
-    {
-      id: 'g2',
-      title: 'Post-training edge quantization & latency bottlenecks on low-power IoT drone hardware',
-      desc: 'ViT architectures with billions of parameters (ViT-Giant) require substantial GPU compute. There is a marked deficit in post-training 4-bit/8-bit quantization benchmarks tailored specifically for real-time field robotics.',
-      evidence: [
-        { paperId: 'p4', title: 'Masked Autoencoders Are Scalable Vision Learners (MAE)', authors: 'K. He et al.', year: 2022 },
-        { paperId: 'p8', title: 'LoRA: Low-Rank Adaptation of Large Models', authors: 'E. Hu et al.', year: 2021 }
-      ],
-      confidenceScore: 84,
-      confidenceLabel: 'High',
-      confidenceReason: 'Grounded in documented compute profiling across mobile Jetson and Raspberry Pi benchmarks.',
-      impactLevel: 'High Impact',
-      recommendation: 'Evaluate structured pruning combined with integer quantization on NVIDIA Jetson Orin accelerators.',
-      field: 'Edge Computing & Hardware Acceleration'
-    },
-    {
-      id: 'g3',
-      title: 'Absence of multimodal cross-modal grounding connecting visual lesions to pathogen genomic taxonomies',
-      desc: 'Current diagnostic models classify leaf phenotypes in isolation without cross-referencing published genomic resistance markers or dynamic weather forecast time-series data.',
-      evidence: [
-        { paperId: 'p1', title: 'Attention Is All You Need', authors: 'A. Vaswani et al.', year: 2017 },
-        { paperId: 'p5', title: 'DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via RL', authors: 'DeepSeek-AI', year: 2025 }
-      ],
-      confidenceScore: 78,
-      confidenceLabel: 'Medium',
-      confidenceReason: 'Derived from cross-domain taxonomy deficits between NCBI pathogen genomes and computer vision literature.',
-      impactLevel: 'Breakthrough',
-      recommendation: 'Construct a GraphRAG knowledge topology integrating NCBI genomic taxonomy with plant phenotype computer vision.',
-      field: 'Multimodal AI & Genomics'
-    },
-    {
-      id: 'g4',
-      title: 'Lack of uncertainty quantification in automated pathogen severity scoring',
-      desc: 'Standard classification models output uncalibrated softmax confidence scores that fail to distinguish between unfamiliar disease phenotypes and blurry camera artifacts, risking false negative diagnoses in production greenhouses.',
-      evidence: [
-        { paperId: 'p3', title: 'DINOv2: Learning Robust Visual Features without Supervision', authors: 'M. Oquab et al.', year: 2023 }
-      ],
-      confidenceScore: 71,
-      confidenceLabel: 'Medium',
-      confidenceReason: 'Supported by clinical pathology calibration studies demonstrating overconfidence in OOD test scenarios.',
-      impactLevel: 'Incremental',
-      recommendation: 'Incorporate conformal prediction bands and Bayesian dropout ensembles for calibrated severity intervals.',
-      field: 'Trustworthy AI & Calibration'
-    }
-  ];
-
-  const [gaps] = useState<ResearchGap[]>(initialGaps);
-
-  const handleAnalyze = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!topicInput.trim()) return;
-
+  const executeGapAnalysis = useCallback(async (overrideTopic?: string) => {
+    const query = (overrideTopic ?? topicInput).trim() || 'Identify author-reported limitations and corpus-observed open research directions';
     setIsAnalyzing(true);
-    setTimeout(() => {
-      setIsAnalyzing(false);
-    }, 700);
-  };
-
-  const handleExploreInChat = (gapTitle: string) => {
-    setSearchQuery(`Help me develop a research grant proposal addressing this research gap: "${gapTitle}". Break down theoretical justification, specific aims, empirical methodology, and expected results.`);
-    setActivePage('chat');
-  };
-
-  const handleOpenPaper = (paperId: string) => {
-    setSelectedPaperId(paperId);
-    setActivePage('details');
-  };
-
-  const toggleSaveGap = (gapId: string) => {
-    if (savedGapIds.includes(gapId)) {
-      setSavedGapIds(prev => prev.filter(id => id !== gapId));
-      setSavedToast('Gap removed from saved library.');
-    } else {
-      setSavedGapIds(prev => [...prev, gapId]);
-      setSavedToast('Gap saved to research library.');
-    }
-    setTimeout(() => setSavedToast(null), 2500);
-  };
-
-  const toggleAddToProposal = (gapId: string) => {
-    if (proposalGapIds.includes(gapId)) {
-      setProposalGapIds(prev => prev.filter(id => id !== gapId));
-    } else {
-      setProposalGapIds(prev => [...prev, gapId]);
-    }
-  };
-
-  // Filter and sort gaps
-  const filteredGaps = gaps
-    .filter(g => {
-      if (filterConfidence !== 'All' && g.confidenceLabel !== filterConfidence) return false;
-      if (filterImpact !== 'All' && g.impactLevel !== filterImpact) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      if (sortBy === 'confidence') return b.confidenceScore - a.confidenceScore;
-      if (sortBy === 'impact') {
-        const score = (lvl: string) => lvl === 'Breakthrough' ? 3 : lvl === 'High Impact' ? 2 : 1;
-        return score(b.impactLevel) - score(a.impactLevel);
+    setAnalysisError(null);
+    setSavedNotice(null);
+    try {
+      const response = await runResearchWorkflow({
+        workflow_type: 'research_gap_analysis',
+        question: query,
+        workspace_id: backendWsId,
+        paper_ids: targetPaperIds,
+        detail_level: 'standard',
+      });
+      setWorkflowResult(response);
+      if (response.gap_candidates.length > 0) {
+        setExpandedGapId(response.gap_candidates[0].gap_id);
       }
-      return a.title.localeCompare(b.title);
+    } catch (error) {
+      setWorkflowResult(null);
+      setAnalysisError(error instanceof Error ? error.message : 'Research gap analysis failed.');
+    } finally {
+      setIsAnalyzing(false);
+    }
+  }, [backendWsId, targetPaperIds, topicInput]);
+
+  useEffect(() => {
+    if (!backendWsId) return;
+    listWorkflowDeliverables(backendWsId, 'research_gap_analysis')
+      .then(res => setSavedDeliverables(res.deliverables || []))
+      .catch(() => setSavedDeliverables([]));
+  }, [backendWsId]);
+
+  const citationsById = useMemo(() => {
+    const map = new Map<string, RagCitation>();
+    for (const c of workflowResult?.citations || []) {
+      map.set(`S${c.index}`, c);
+    }
+    return map;
+  }, [workflowResult]);
+
+  const visibleCandidates = useMemo(() => {
+    return (workflowResult?.gap_candidates || []).filter(c => {
+      if (filterStrength !== 'all' && c.evidence_strength !== filterStrength) return false;
+      if (filterStatus !== 'all' && c.gap_status !== filterStatus) return false;
+      return true;
     });
+  }, [filterStatus, filterStrength, workflowResult]);
 
-  const selectedProposalGaps = gaps.filter(g => proposalGapIds.includes(g.id));
-
-  const proposalMarkdown = `# Research Grant Proposal Outline\n` +
-    `Generated by ResearchGraph AI · Topic: ${topicInput}\n\n` +
-    `## Executive Summary\n` +
-    `This proposal addresses ${selectedProposalGaps.length} critical, unresolved research gaps identified through systematic literature indexing.\n\n` +
-    `## Specific Aims & Targeted Research Gaps\n` +
-    selectedProposalGaps.map((g, idx) => (
-      `### Aim ${idx + 1}: ${g.title}\n` +
-      `- Problem Statement: ${g.desc}\n` +
-      `- Proposed Methodology: ${g.recommendation}\n` +
-      `- Confidence Rating: ${g.confidenceScore}% (${g.confidenceReason})\n`
-    )).join('\n') +
-    `\n## Experimental Plan & Benchmarks\n` +
-    `- Dataset Procurement & Domain Shift Validation\n` +
-    `- Ablation Studies & Metric Evaluation\n` +
-    `- Open-Source Code, Model Weights, & Reproduction Protocol\n`;
-
-  const handleCopyProposal = () => {
-    navigator.clipboard.writeText(proposalMarkdown);
-    setCopiedProposal(true);
-    setTimeout(() => setCopiedProposal(false), 2000);
+  const handleSaveDeliverable = async () => {
+    if (!workflowResult) return;
+    setSavedNotice(null);
+    try {
+      const created = await saveWorkflowDeliverable({
+        workflow_type: 'research_gap_analysis',
+        title: `Gap Analysis: ${topicInput.slice(0, 80)}`,
+        question: topicInput,
+        status: workflowResult.status,
+        workspace_id: backendWsId,
+        paper_ids: targetPaperIds,
+        output_payload: workflowResult as unknown as Record<string, unknown>,
+        citations: workflowResult.citations,
+      });
+      setSavedDeliverables(prev => [created, ...prev.filter(d => d.id !== created.id)]);
+      setSavedNotice('Saved research gap analysis deliverable to cloud workspace.');
+    } catch (error) {
+      setSavedNotice(error instanceof Error ? error.message : 'Could not save deliverable.');
+    }
   };
 
-  const handleDownloadProposal = () => {
-    const blob = new Blob([proposalMarkdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Research-Proposal-Outline-${new Date().toISOString().slice(0, 10)}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleTogglePaper = (pid: string) => {
+    setSelectedPaperIds(prev => (prev.includes(pid) ? prev.filter(id => id !== pid) : [...prev, pid]));
   };
 
   return (
-    <div className="relative w-full min-h-[calc(100vh-60px)] overflow-x-hidden p-4 sm:p-6 lg:p-8 pb-24 bg-transparent">
-      <div className="max-w-[1140px] mx-auto space-y-6">
+    <div className="relative w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24 bg-transparent">
+      <div className="max-w-[1620px] mx-auto space-y-6">
 
-        {/* ── HEADER ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
+        {/* HEADER */}
+        <div className="rg-glass-elevated rounded-2xl p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <button
+                type="button"
                 onClick={() => setActivePage('dashboard')}
-                className="p-2 rounded-xl text-gray-400 hover:text-gray-900 dark:text-white hover:bg-gray-100 transition-colors"
+                className="p-2 rounded-xl text-gray-400 hover:text-gray-900 dark:text-slate-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-800 transition-colors"
                 title="Return to Home"
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
               <div>
                 <h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-white tracking-tight flex items-center gap-2">
-                  <Activity className="w-5 h-5 text-rose-600" />
-                  Discover Potential Research Gaps
+                  <Activity className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                  Preliminary Research Gap Analysis
                 </h1>
-                <p className="text-[13px] text-gray-500 dark:text-gray-400 mt-0.5">
-                  Analyze academic literature to identify unexplored frontiers, benchmark deficits, and methodology voids.
+                <p className="text-[13px] text-gray-500 dark:text-slate-400 mt-0.5">
+                  Corpus-scoped identification of author-reported limitations and underexplored methodological/dataset combinations grounded in ChromaDB &amp; Neo4j.
                 </p>
               </div>
             </div>
 
-            {proposalGapIds.length > 0 && (
-              <button
-                onClick={() => setIsProposalModalOpen(true)}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-[12px] rounded-xl shadow-sm transition-all flex items-center gap-2 shrink-0"
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Active workspace scope"
+                value={activeWorkspace.id}
+                onChange={e => {
+                  setActiveWorkspaceId(e.target.value);
+                  setSelectedPaperIds([]);
+                }}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 outline-none"
               >
-                <FileText className="w-4 h-4" />
-                <span>Proposal Outline ({proposalGapIds.length})</span>
-              </button>
-            )}
+                {workspaces.map(ws => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name} ({ws.paperIds.length})
+                  </option>
+                ))}
+              </select>
+
+              {savedDeliverables.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowDeliverables(!showDeliverables)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <FolderKanban className="w-3.5 h-3.5 text-blue-600" />
+                  Saved ({savedDeliverables.length})
+                </button>
+              )}
+
+              {workflowResult && (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveDeliverable()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+                >
+                  <Bookmark className="w-3.5 h-3.5" />
+                  Save Deliverable
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Input & Analyze */}
-          <form onSubmit={handleAnalyze} className="relative flex items-center gap-2 pt-1">
+          {savedNotice && (
+            <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300">{savedNotice}</p>
+          )}
+
+          {/* EPISTEMIC SCOPE NOTICE */}
+          <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <span className="font-bold">Epistemic Boundary (Global Novelty Not Verified): </span>
+              Absence of an entity or dataset link in the selected workspace ({targetPaperIds.length} paper(s)) does not prove a research problem has never been studied globally. Every candidate below requires external literature verification.
+            </div>
+          </div>
+
+          {/* SAVED DELIVERABLES DRAWER */}
+          {showDeliverables && savedDeliverables.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 p-3 space-y-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Reopen Saved Gap Analysis</span>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {savedDeliverables.map(deliv => (
+                  <button
+                    key={deliv.id}
+                    type="button"
+                    onClick={() => {
+                      const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
+                      if (restored && Array.isArray(restored.gap_candidates)) {
+                        setWorkflowResult(restored);
+                        setTopicInput(deliv.question || deliv.title);
+                        setShowDeliverables(false);
+                      }
+                    }}
+                    className="text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111D35] p-2.5 text-xs hover:border-blue-400"
+                  >
+                    <p className="font-bold text-slate-800 dark:text-slate-100 truncate">{deliv.title}</p>
+                    <p className="text-[10.5px] text-slate-400">{deliv.scoped_paper_ids.length} papers · {deliv.status}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* QUERY + SCOPED PAPER CHIPS */}
+          <form
+            onSubmit={e => {
+              e.preventDefault();
+              void executeGapAnalysis();
+            }}
+            className="flex flex-col sm:flex-row gap-2.5"
+          >
             <div className="relative flex-1">
-              <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={topicInput}
-                onChange={(e) => setTopicInput(e.target.value)}
-                placeholder="Enter a research topic (e.g. Graph Neural Networks in Drug Discovery)..."
-                className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-gray-200 dark:border-white/[0.06] bg-gray-50 dark:bg-white/[0.04] text-[14px] text-gray-900 dark:text-white focus:outline-none focus:border-blue-500 focus:bg-white dark:bg-[#111D35] transition-colors"
+                onChange={e => setTopicInput(e.target.value)}
+                placeholder="Ask about open research problems, uncompared baselines, or dataset gaps..."
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-sm text-gray-900 dark:text-white outline-none focus:border-blue-500"
               />
             </div>
             <button
               type="submit"
-              disabled={isAnalyzing}
-              className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-[13px] rounded-xl shadow-sm transition-all flex items-center gap-1.5 shrink-0"
+              disabled={isAnalyzing || targetPaperIds.length === 0}
+              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-sm"
             >
-              <Sparkles className="w-4 h-4" />
-              <span>{isAnalyzing ? 'Analyzing...' : 'Analyze'}</span>
+              {isAnalyzing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+              <span>{isAnalyzing ? 'Analyzing Corpus...' : `Analyze ${targetPaperIds.length} Paper(s)`}</span>
             </button>
           </form>
 
-          {/* Quick Suggestions */}
-          <div className="flex items-center gap-2 flex-wrap text-[11px] pt-1 border-t border-gray-100 dark:border-white/[0.04]">
-            <span className="text-gray-400 font-bold uppercase">Popular Topics:</span>
-            {[
-              'Vision Transformers in Plant Pathology',
-              'Test-Time Compute in Mathematical Reasoning',
-              'Graph Neural Networks in Multi-Hop RAG',
-              'Parameter-Efficient Fine-Tuning in Low-Resource NLP'
-            ].map((t, idx) => (
-              <button
-                key={idx}
-                onClick={() => setTopicInput(t)}
-                className="px-2.5 py-1 rounded-lg bg-gray-50 dark:bg-white/[0.04] hover:bg-blue-50 text-gray-600 dark:text-gray-300 hover:text-blue-700 transition-colors"
+          {activeWorkspacePapers.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+              <span className="font-bold uppercase tracking-wider text-slate-400 mr-1">
+                Scope ({selectedPaperIds.length === 0 ? 'All Workspace Papers' : `${selectedPaperIds.length} Selected`}):
+              </span>
+              {activeWorkspacePapers.slice(0, 12).map(paper => {
+                const isSelected = selectedPaperIds.includes(paper.id);
+                return (
+                  <button
+                    key={paper.id}
+                    type="button"
+                    onClick={() => handleTogglePaper(paper.id)}
+                    className={`rounded-lg border px-2.5 py-1 font-medium transition ${
+                      isSelected
+                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-300'
+                    }`}
+                  >
+                    {isSelected ? <Check className="inline w-3 h-3 mr-1" /> : null}
+                    {paper.title.slice(0, 34)}{paper.title.length > 34 ? '...' : ''}
+                  </button>
+                );
+              })}
+              {selectedPaperIds.length > 0 && (
+                <button type="button" onClick={() => setSelectedPaperIds([])} className="text-blue-600 dark:text-blue-400 font-semibold hover:underline ml-1">
+                  Reset to all
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* FILTER & COVERAGE BAR */}
+        {workflowResult && (
+          <div className="rg-glass rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-slate-800 dark:text-slate-100">
+                Status: {workflowResult.status.replace(/_/g, ' ').toUpperCase()}
+              </span>
+              <span className="text-slate-500 dark:text-slate-400">
+                · Contributing papers: {workflowResult.scope_coverage.contributing_paper_count}/{workflowResult.scope_coverage.selected_paper_count}
+                {' · '}Evidence items: {workflowResult.scope_coverage.evidence_item_count}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={filterStatus}
+                onChange={e => setFilterStatus(e.target.value as typeof filterStatus)}
+                aria-label="Filter by gap status"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1 text-xs outline-none"
               >
-                {t}
+                <option value="all">All gap classifications</option>
+                <option value="author_reported_open_problem">Author-Reported Open Problem</option>
+                <option value="corpus_observed_underexplored_combination">Corpus-Observed Asymmetry</option>
+                <option value="requires_external_literature_validation">Requires External Validation</option>
+                <option value="insufficient_corpus_evidence">Insufficient Evidence</option>
+              </select>
+
+              <select
+                value={filterStrength}
+                onChange={e => setFilterStrength(e.target.value as typeof filterStrength)}
+                aria-label="Filter by evidence strength"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1 text-xs outline-none"
+              >
+                <option value="all">All evidence strengths</option>
+                <option value="strong">Strong evidence</option>
+                <option value="moderate">Moderate evidence</option>
+                <option value="limited">Limited evidence</option>
+              </select>
+            </div>
+          </div>
+        )}
+
+        {/* ERROR / EMPTY STATE */}
+        {analysisError && (
+          <div className="rounded-2xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/30 p-5 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between gap-3">
+            <span>{analysisError}</span>
+            <button type="button" onClick={() => void executeGapAnalysis()} className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white">
+              <RefreshCw className="w-3 h-3" /> Retry
+            </button>
+          </div>
+        )}
+
+        {!workflowResult && !isAnalyzing && !analysisError && (
+          <div className="rg-glass rounded-2xl p-10 text-center space-y-3">
+            <Activity className="w-8 h-8 mx-auto text-blue-600 dark:text-blue-400" />
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+              {activeWorkspacePapers.length === 0
+                ? 'Add or upload papers to your active workspace first'
+                : 'Ready to analyze your workspace corpus'}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
+              Select papers above and run Gap Analysis to extract author-reported limitations, cross-study dataset asymmetries, and recommended literature verification queries backed by ChromaDB and Neo4j.
+            </p>
+            {activeWorkspacePapers.length === 0 && (
+              <button type="button" onClick={() => setActivePage('workspace')} className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">
+                Open Workspace
               </button>
-            ))}
-          </div>
-        </div>
-
-        {/* ── COLLAPSIBLE & DISMISSIBLE EPISTEMIC NOTICE ── */}
-        {!isNoticeDismissed && (
-          <div className="rounded-2xl bg-amber-50/80 border border-amber-200 p-4 transition-all">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5 text-amber-900">
-                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-bold text-[13px]">Epistemic Notice: Academic Void Synthesis</span>
-                  {!isNoticeCollapsed && (
-                    <p className="text-[12px] text-amber-800/90 mt-1 leading-relaxed">
-                      These identified gaps represent potential opportunities derived from automated contrastive analysis of published benchmark metrics, empirical limitations, and author disclosures. They require rigorous domain verification, pilot experimentation, and primary literature corroboration prior to grant submission.
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  onClick={() => setIsNoticeCollapsed(!isNoticeCollapsed)}
-                  className="p-1 rounded-lg hover:bg-amber-100/60 text-amber-700 transition-colors"
-                  title={isNoticeCollapsed ? 'Expand notice' : 'Collapse notice'}
-                >
-                  {isNoticeCollapsed ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-                </button>
-                <button
-                  onClick={() => setIsNoticeDismissed(true)}
-                  className="p-1 rounded-lg hover:bg-amber-100/60 text-amber-700 transition-colors"
-                  title="Dismiss notice"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+            )}
           </div>
         )}
 
-        {/* ── FILTERS & SORT CONTROLS ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-4 border border-gray-200 dark:border-white/[0.06] shadow-sm flex flex-wrap items-center justify-between gap-3 text-[12px]">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider text-[11px]">Filter by:</span>
-            
-            {/* Confidence filter */}
-            <div className="flex items-center p-0.5 bg-gray-100 rounded-xl">
-              {(['All', 'High', 'Medium'] as const).map(conf => (
-                <button
-                  key={conf}
-                  onClick={() => setFilterConfidence(conf)}
-                  className={`px-3 py-1 rounded-lg font-semibold transition-all ${
-                    filterConfidence === conf ? 'bg-white dark:bg-[#111D35] text-blue-700 shadow-xs' : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:text-white'
-                  }`}
-                >
-                  {conf === 'All' ? 'All Confidence' : `${conf} Conf`}
-                </button>
-              ))}
-            </div>
-
-            {/* Impact filter */}
-            <div className="flex items-center p-0.5 bg-gray-100 rounded-xl">
-              {(['All', 'Breakthrough', 'High Impact', 'Incremental'] as const).map(imp => (
-                <button
-                  key={imp}
-                  onClick={() => setFilterImpact(imp)}
-                  className={`px-3 py-1 rounded-lg font-semibold transition-all ${
-                    filterImpact === imp ? 'bg-white dark:bg-[#111D35] text-blue-700 shadow-xs' : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:text-white'
-                  }`}
-                >
-                  {imp}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Sort */}
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider text-[11px]">Sort:</span>
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as any)}
-              className="px-3 py-1.5 rounded-xl border border-gray-200 dark:border-white/[0.06] bg-white dark:bg-[#111D35] font-semibold text-gray-700 dark:text-gray-200 focus:outline-none focus:border-blue-500"
-            >
-              <option value="confidence">Highest Confidence</option>
-              <option value="impact">Highest Impact</option>
-              <option value="title">Title A-Z</option>
-            </select>
-          </div>
-        </div>
-
-        {/* Toast confirmation */}
-        {savedToast && (
-          <div className="fixed bottom-6 right-6 z-50 bg-gray-900 text-white px-4 py-2.5 rounded-2xl shadow-xl text-[12px] flex items-center gap-2">
-            <Check className="w-4 h-4 text-emerald-400" />
-            <span>{savedToast}</span>
-          </div>
-        )}
-
-        {/* ── POTENTIAL GAPS LIST ── */}
-        <div className="space-y-4">
-          {filteredGaps.map((gap, idx) => {
-            const isSaved = savedGapIds.includes(gap.id);
-            const isInProposal = proposalGapIds.includes(gap.id);
-
-            return (
-              <div
-                key={gap.id}
-                className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm hover:border-blue-300 transition-all space-y-4"
-              >
-                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold font-mono tracking-wider bg-rose-50 text-rose-700 border border-rose-200">
-                        POTENTIAL RESEARCH GAP #{idx + 1}
-                      </span>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                        {gap.field}
-                      </span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                        gap.impactLevel === 'Breakthrough' 
-                          ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                          : gap.impactLevel === 'High Impact'
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-gray-100 text-gray-700 dark:text-gray-200'
-                      }`}>
-                        {gap.impactLevel}
-                      </span>
+        {/* GAP CANDIDATE CARDS */}
+        {visibleCandidates.length > 0 && (
+          <div className="space-y-4">
+            {visibleCandidates.map(gap => {
+              const badge = STATUS_BADGE_MAP[gap.gap_status] || STATUS_BADGE_MAP.requires_external_literature_validation;
+              const isOpen = expandedGapId === gap.gap_id;
+              return (
+                <div key={gap.gap_id} className="rg-glass rg-glass-interactive rounded-2xl p-5 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-bold ${badge.badgeClass}`}>
+                          {badge.label}
+                        </span>
+                        <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 uppercase">
+                          Strength: {gap.evidence_strength}
+                        </span>
+                        <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                          Global novelty verified: {gap.verified_global_novelty ? 'Yes' : 'No'}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-bold text-gray-900 dark:text-white pt-1">{gap.title}</h3>
                     </div>
 
-                    <h3 className="text-[16px] font-bold text-gray-900 dark:text-white leading-snug">
-                      {gap.title}
-                    </h3>
-                  </div>
-
-                  {/* Actions */}
-                  <div className="flex items-center gap-2 flex-wrap shrink-0">
                     <button
-                      onClick={() => toggleSaveGap(gap.id)}
-                      className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1.5 transition-colors ${
-                        isSaved ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-gray-50 dark:bg-white/[0.04] hover:bg-gray-100 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-white/[0.06]'
-                      }`}
-                      title={isSaved ? 'Remove from saved' : 'Save gap'}
+                      type="button"
+                      onClick={() => setExpandedGapId(isOpen ? null : gap.gap_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:text-slate-300"
                     >
-                      <Bookmark className="w-3.5 h-3.5" fill={isSaved ? 'currentColor' : 'none'} />
-                      <span>{isSaved ? 'Saved' : 'Save'}</span>
-                    </button>
-
-                    <button
-                      onClick={() => toggleAddToProposal(gap.id)}
-                      className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1.5 transition-colors ${
-                        isInProposal ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-gray-50 dark:bg-white/[0.04] hover:bg-gray-100 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-white/[0.06]'
-                      }`}
-                    >
-                      {isInProposal ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Plus className="w-3.5 h-3.5" />}
-                      <span>{isInProposal ? 'In Proposal' : '+ Proposal'}</span>
-                    </button>
-
-                    <button
-                      onClick={() => handleExploreInChat(gap.title)}
-                      className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-[11px] shadow-xs transition-all flex items-center gap-1.5"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      <span>Draft Proposal</span>
+                      {isOpen ? 'Less' : 'Evidence & Details'}
+                      {isOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                     </button>
                   </div>
-                </div>
 
-                <p className="text-[13px] text-gray-600 dark:text-gray-300 leading-relaxed font-sans">
-                  {gap.desc}
-                </p>
-
-                {/* ── CONFIDENCE METER WITH EXPLANATION ── */}
-                <div className="p-3.5 rounded-xl bg-gray-50 dark:bg-white/[0.04] border border-gray-200 dark:border-white/[0.06] space-y-2">
-                  <div className="flex items-center justify-between text-[12px]">
-                    <span className="font-bold text-gray-700 dark:text-gray-200">Synthesized Confidence Rating:</span>
-                    <span className="font-mono font-extrabold text-blue-600">{gap.confidenceScore}% ({gap.confidenceLabel})</span>
-                  </div>
-
-                  {/* Progress bar */}
-                  <div className="w-full h-2 rounded-full bg-gray-200 overflow-hidden">
-                    <div 
-                      className={`h-full rounded-full transition-all ${
-                        gap.confidenceScore >= 85 ? 'bg-emerald-500' : gap.confidenceScore >= 75 ? 'bg-blue-500' : 'bg-amber-500'
-                      }`}
-                      style={{ width: `${gap.confidenceScore}%` }}
-                    />
-                  </div>
-
-                  <p className="text-[11px] text-gray-500 dark:text-gray-400 italic">
-                    {gap.confidenceReason}
+                  <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">{gap.description}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    <strong>Corpus coverage:</strong> {gap.observed_corpus_coverage}
                   </p>
-                </div>
 
-                {/* ── SUPPORTING ACADEMIC EVIDENCE (CLICKABLE LINKS) ── */}
-                <div className="p-3.5 rounded-xl bg-blue-50/40 border border-blue-100 text-[12px] space-y-2">
-                  <span className="font-bold text-gray-700 dark:text-gray-200 block uppercase text-[10px] tracking-wider">
-                    Supporting Academic Evidence &amp; Literature Sources:
-                  </span>
-                  <div className="space-y-1.5">
-                    {gap.evidence.map((ev, i) => (
-                      <div key={i} className="flex items-center justify-between gap-3 text-[12px]">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
-                          <span className="font-medium text-gray-800 truncate">{ev.title}</span>
-                          <span className="text-gray-400 shrink-0">({ev.authors}, {ev.year})</span>
+                  {isOpen && (
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3 text-xs">
+                      <div className="grid gap-3 md:grid-cols-2">
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 p-3">
+                          <span className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Why Investigate</span>
+                          <p className="text-slate-700 dark:text-slate-300">{gap.reason_to_investigate}</p>
                         </div>
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 p-3">
+                          <span className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Alternative Explanations</span>
+                          <p className="text-slate-700 dark:text-slate-300">{gap.alternative_explanations}</p>
+                        </div>
+                      </div>
+
+                      {gap.citation_ids.length > 0 && (
+                        <div className="space-y-2">
+                          <span className="block text-[10px] font-bold uppercase text-slate-400">Supporting Citations &amp; Passages</span>
+                          {gap.citation_ids.map(cid => {
+                            const cit = citationsById.get(cid);
+                            if (!cit) return null;
+                            return (
+                              <div key={cid} className="rounded-xl border border-blue-100 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/30 p-3 space-y-1">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-blue-800 dark:text-blue-300">[{cid}] {cit.title}</span>
+                                  <div className="flex items-center gap-2 text-[10.5px]">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedPaperId(cit.paper_id);
+                                        setActivePage('details');
+                                      }}
+                                      className="font-semibold text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                                    >
+                                      <FileText className="w-3 h-3" /> Open Paper
+                                    </button>
+                                    {(cit.doi_url || cit.url) && (
+                                      <a href={cit.doi_url || cit.url || undefined} target="_blank" rel="noreferrer" className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1">
+                                        <ExternalLink className="w-3 h-3" /> Source
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                                <p className="text-slate-700 dark:text-slate-200 leading-relaxed">&ldquo;{cit.supporting_passage}&rdquo;</p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {gap.recommended_searches.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-bold uppercase text-slate-400">Recommended External Literature Checks:</span>
+                          {gap.recommended_searches.map((q, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                setSearchQuery(q);
+                                setActivePage('search');
+                              }}
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800"
+                            >
+                              {q}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex justify-end">
                         <button
-                          onClick={() => handleOpenPaper(ev.paperId)}
-                          className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:text-blue-800 shrink-0 hover:underline"
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery(`Explore candidate research direction grounded in this corpus: "${gap.title}". Separate corpus evidence from open hypotheses requiring external verification.`);
+                            setActivePage('chat');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-2 text-xs font-bold text-white"
                         >
-                          <span>Open paper</span>
-                          <ExternalLink className="w-3 h-3" />
+                          <MessageSquare className="w-3.5 h-3.5" /> Investigate in Research Chat
                         </button>
                       </div>
-                    ))}
-                  </div>
+                    </div>
+                  )}
                 </div>
-
-                {/* Recommended Direction */}
-                <div className="text-[12px] text-blue-900 bg-blue-50/70 p-3 rounded-xl border border-blue-200">
-                  <span className="font-bold">Suggested Empirical Direction: </span>
-                  {gap.recommendation}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-      </div>
-
-      {/* ── PROPOSAL OUTLINE EDITOR MODAL ── */}
-      {isProposalModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#111D35] rounded-3xl max-w-2xl w-full border border-gray-200 dark:border-white/[0.06] shadow-2xl p-6 sm:p-8 space-y-5">
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100 dark:border-white/[0.04]">
-              <div>
-                <h3 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                  <FileText className="w-5 h-5 text-blue-600" />
-                  Grant Proposal Outline Editor
-                </h3>
-                <p className="text-[12px] text-gray-500 dark:text-gray-400 mt-0.5">
-                  Structured draft synthesizing {selectedProposalGaps.length} selected research gaps.
-                </p>
-              </div>
-              <button
-                onClick={() => setIsProposalModalOpen(false)}
-                className="p-1 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-700 dark:text-gray-200"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-4 max-h-[420px] overflow-y-auto scrollbar-thin">
-              <pre className="p-4 rounded-xl bg-gray-900 text-cyan-300 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
-                {proposalMarkdown}
-              </pre>
-            </div>
-
-            <div className="flex items-center justify-between pt-3 border-t border-gray-100 dark:border-white/[0.04]">
-              <span className="text-[11px] text-gray-400">
-                Ready for import into LaTeX / Word grant templates
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={handleDownloadProposal}
-                  className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 dark:text-gray-200 text-[12px] font-semibold transition-colors flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download .md</span>
-                </button>
-                <button
-                  onClick={handleCopyProposal}
-                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-[12px] font-semibold transition-colors shadow-sm flex items-center gap-1.5"
-                >
-                  {copiedProposal ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedProposal ? 'Copied!' : 'Copy to Clipboard'}</span>
-                </button>
-              </div>
-            </div>
+              );
+            })}
           </div>
-        </div>
-      )}
-
+        )}
+      </div>
     </div>
   );
 };

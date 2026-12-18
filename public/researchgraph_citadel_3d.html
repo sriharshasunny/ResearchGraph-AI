@@ -3,6 +3,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>ResearchGraph AI – Research, Connected.</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://cdnjs.cloudflare.com"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
 <style>
 :root{color-scheme:dark;--bg:#02040e;--mu:#94a3b8;--cy:#38bdf8;--pu:#a855f7;--bd:rgba(56,189,248,.18)}
@@ -340,9 +341,11 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 (function(){
 const T=THREE,$=id=>document.getElementById(id),D2R=Math.PI/180;
 const rnd=(a,b)=>a+Math.random()*(b-a),V=(x,y,z)=>new T.Vector3(x,y,z),cl=(v,a,b)=>Math.max(a,Math.min(b,v)),lerp=(a,b,t)=>a+(b-a)*t,sm=(a,b,x)=>{x=cl((x-a)/(b-a),0,1);return x*x*(3-2*x)};
-const mkc=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c},tex=c=>{const t=new T.CanvasTexture(c);t.anisotropy=4;return t};
+const mkc=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};let textureAnisotropy=4;const tex=c=>{const t=new T.CanvasTexture(c);t.anisotropy=textureAnisotropy;return t};
 let R;try{R=new T.WebGLRenderer({canvas:$('c'),antialias:true,powerPreference:'high-performance',alpha:false})}catch(e){document.body.classList.add('nogl');return}
-R.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5));
+const deviceMemoryGB=navigator.deviceMemory||8;
+R.setPixelRatio(Math.min(window.devicePixelRatio||1,deviceMemoryGB<=4?1.25:1.5));
+textureAnisotropy=Math.min(8,R.capabilities.getMaxAnisotropy());
 const S=new T.Scene(),FOV=38,TH=Math.tan(FOV*D2R/2),C=new T.PerspectiveCamera(FOV,1,1,2500),SUN=V(-.62,.38,.69).normalize();
 const glowT=(()=>{const c=mkc(128,128),x=c.getContext('2d'),g=x.createRadialGradient(64,64,0,64,64,64);g.addColorStop(0,'rgba(255,255,255,1)');g.addColorStop(.25,'rgba(255,255,255,.5)');g.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=g;x.fillRect(0,0,128,128);return tex(c)})();
 const ringT=(()=>{const c=mkc(128,128),x=c.getContext('2d');x.strokeStyle='#fff';x.lineWidth=4;x.beginPath();x.arc(64,64,58,0,7);x.stroke();return tex(c)})();
@@ -937,7 +940,7 @@ function tagUpd(e,v,txt,off){
   e.style.transform=`translate3d(${(tmp.x+1)/2*innerWidth}px,${(1-tmp.y)/2*innerHeight-off}px,0) translate(-50%,-100%)`;
   if(e._t!==txt){e.textContent=txt;e._t=txt}
 }
-let last=performance.now()/1000,tt=0;
+let last=performance.now()/1000,tt=0,animationFrameId=0,loopActive=document.visibilityState==='visible';
 let targetScroll=window.scrollY||0,ss=targetScroll;
 let lastE=-1,lastUiOp=-1,lastFeedOp=-1,wasSparkActive=false;
 const cGold=new T.Color(0xffd36a),cCy=new T.Color(0x6fd8ff);
@@ -945,7 +948,8 @@ const cGold=new T.Color(0xffd36a),cCy=new T.Color(0x6fd8ff);
 window.addEventListener('scroll',()=>{targetScroll=window.scrollY||0;},{passive:true});
 
 function loop(){
-  requestAnimationFrame(loop);
+  if(!loopActive)return;
+  animationFrameId=requestAnimationFrame(loop);
   const n=performance.now()/1000,dt=Math.min(0.05,n-last);
   last=n;tt+=dt;const t=tt;
 
@@ -1153,6 +1157,13 @@ try{
 }
 
 addEventListener('resize',layout);
+document.addEventListener('visibilitychange',()=>{
+  const shouldRun=document.visibilityState==='visible';
+  if(shouldRun===loopActive)return;
+  loopActive=shouldRun;
+  if(loopActive){last=performance.now()/1000;animationFrameId=requestAnimationFrame(loop)}
+  else cancelAnimationFrame(animationFrameId);
+});
 layout();
 S.traverse(o=>{
   const m=o.material;

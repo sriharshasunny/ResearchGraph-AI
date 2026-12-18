@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { getPaperIngestionStatus, ingestPaper, searchPapers } from '../../services/api';
+import { useFeedback } from '../../context/feedbackStore';
+import { getPaperIngestionStatus, ingestPaper, searchPapers, recordActivityEvent } from '../../services/api';
 import type { IngestionStatus } from '../../services/api';
 import type { Paper } from '../../types';
 import {
@@ -29,6 +30,7 @@ export const SearchPage: React.FC = () => {
     toggleComparisonPaper, clearComparison, addSearchResults,
     activeWorkspace, addPaperToWorkspaceState,
   } = useApp();
+  const { notify } = useFeedback();
 
   const [query, setQuery] = useState(searchQuery);
   const [submittedQuery, setSubmittedQuery] = useState(searchQuery.trim());
@@ -48,6 +50,9 @@ export const SearchPage: React.FC = () => {
   const [ingestingId, setIngestingId] = useState<string | null>(null);
   const [ingestionError, setIngestionError] = useState<string | null>(null);
   const pollCount = useRef(0);
+  const ingestionNoticeKeys = useRef(new Set<string>());
+  const searchIntentKey = useRef(`search-${crypto.randomUUID()}`);
+  const recordedSearchIntent = useRef(false);
 
   const startIngestion = async (paper: Paper) => {
     setIngestingId(paper.id);
@@ -55,8 +60,19 @@ export const SearchPage: React.FC = () => {
     try {
       const status = await ingestPaper(paper.id);
       setIngestion(previous => ({ ...previous, [paper.id]: status }));
+      if (status.status === 'ready') {
+        notify({ type: 'success', title: 'Paper indexing complete', description: `“${paper.title}” is ready for research.` });
+      } else if (status.status === 'abstract_only') {
+        notify({ type: 'warning', title: 'Paper partially indexed', description: 'Full text was unavailable; abstract metadata remains searchable.' });
+      } else if (status.status === 'failed') {
+        notify({ type: 'error', title: 'Paper indexing failed', description: status.error || 'The paper could not be indexed.' });
+      } else {
+        notify({ type: 'info', title: 'Paper indexing started', description: 'ResearchGraph is preparing this paper for search.' });
+      }
     } catch (error) {
-      setIngestionError(error instanceof Error ? error.message : 'Paper indexing could not be started.');
+      const message = error instanceof Error ? error.message : 'Paper indexing could not be started.';
+      setIngestionError(message);
+      notify({ type: 'error', title: 'Could not start paper indexing', description: message });
     } finally {
       setIngestingId(null);
     }
@@ -73,15 +89,31 @@ export const SearchPage: React.FC = () => {
         try {
           const next = await getPaperIngestionStatus(current.canonical_paper_id || id);
           setIngestion(previous => ({ ...previous, [id]: next }));
+          if (['ready', 'abstract_only', 'failed'].includes(next.status)) {
+            const noticeKey = `${next.canonical_paper_id || id}:${next.status}`;
+            if (!ingestionNoticeKeys.current.has(noticeKey)) {
+              ingestionNoticeKeys.current.add(noticeKey);
+              const title = papers.find(paper => paper.id === id)?.title || 'This paper';
+              if (next.status === 'ready') {
+                notify({ type: 'success', title: 'Paper indexing complete', description: `“${title}” is ready for research.` });
+              } else if (next.status === 'abstract_only') {
+                notify({ type: 'warning', title: 'Paper partially indexed', description: 'Full text was unavailable; abstract metadata remains searchable.' });
+              } else {
+                notify({ type: 'error', title: 'Paper indexing failed', description: next.error || `“${title}” could not be indexed.` });
+              }
+            }
+          }
         } catch { /* Keep the last known state. */ }
       }));
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [ingestion]);
+  }, [ingestion, notify, papers]);
 
   // Home and navbar searches arrive through the existing shared query state.
   useEffect(() => {
     if (searchQuery.trim() && searchQuery.trim() !== submittedQuery) {
+      searchIntentKey.current = `search-${crypto.randomUUID()}`;
+      recordedSearchIntent.current = false;
       setQuery(searchQuery);
       setSubmittedQuery(searchQuery.trim());
       setHasSearched(true);
@@ -109,6 +141,10 @@ export const SearchPage: React.FC = () => {
           : [...previous, ...results.filter(result => !previous.some(paper => paper.id === result.id))]);
         setTotalCount(count);
         addSearchResults(results);
+        if (currentPage === 1 && !recordedSearchIntent.current) {
+          recordedSearchIntent.current = true;
+          void recordActivityEvent({ event_type: 'paper_search_performed', title: 'Searched research papers', metadata: { query: submittedQuery }, idempotency_key: searchIntentKey.current }).catch(() => undefined);
+        }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
@@ -133,6 +169,8 @@ export const SearchPage: React.FC = () => {
   const submitSearch = (event?: React.FormEvent) => {
     event?.preventDefault();
     const nextQuery = query.trim();
+    searchIntentKey.current = `search-${crypto.randomUUID()}`;
+    recordedSearchIntent.current = false;
     setHasSearched(Boolean(nextQuery));
     setSearchQuery(nextQuery);
     setSubmittedQuery(nextQuery);
@@ -140,6 +178,8 @@ export const SearchPage: React.FC = () => {
   };
 
   const runSuggestion = (suggestion: string) => {
+    searchIntentKey.current = `search-${crypto.randomUUID()}`;
+    recordedSearchIntent.current = false;
     setQuery(suggestion);
     setSearchQuery(suggestion);
     setSubmittedQuery(suggestion);
@@ -191,23 +231,23 @@ export const SearchPage: React.FC = () => {
   const hasFilters = Boolean(year || author || venue || openAccessOnly || sort !== 'relevance');
 
   return (
-    <div className="min-h-full overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8 lg:py-8 transition-colors duration-200">
-      <div className="mx-auto max-w-[1240px] space-y-6">
-        <header className="flex flex-wrap items-end justify-between gap-4">
+    <div className="min-h-full overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8 lg:py-8 bg-transparent transition-colors duration-200">
+      <div className="mx-auto max-w-[1620px] space-y-6">
+        <header className="rg-glass-elevated rounded-2xl px-6 py-5 flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="mb-2 inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-blue-700 dark:text-blue-400">
               <FileSearch className="h-4 w-4" /> Research library
             </div>
             <h1 className="text-[26px] font-bold tracking-tight text-slate-950 dark:text-white sm:text-[30px]">Research Search</h1>
-            <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-400">Discover academic papers, explore research methods and find connections across published studies.</p>
+            <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-300">Discover academic papers, explore research methods and find connections across published studies.</p>
           </div>
-          <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+          <div className="rg-glass-subtle inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
             <span className="h-2 w-2 rounded-full bg-blue-500" /> Indexed by OpenAlex
           </div>
         </header>
 
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] p-4 shadow-[0_6px_22px_-18px_rgba(15,23,42,.3)] sm:p-5 transition-colors duration-200">
-          <form role="search" onSubmit={submitSearch} className="flex min-h-[54px] items-center gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#080E1A] px-3 focus-within:border-blue-400 dark:focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-[#080E1A] focus-within:ring-4 focus-within:ring-blue-100 dark:focus-within:ring-blue-500/20 sm:px-4 transition-all">
+        <section className="rg-glass-elevated rounded-2xl p-4 sm:p-5 transition-colors duration-200">
+          <form role="search" onSubmit={submitSearch} className="rg-glass-subtle flex min-h-[54px] items-center gap-3 rounded-xl px-3 focus-within:border-blue-400 dark:focus-within:border-blue-500 focus-within:ring-4 focus-within:ring-blue-100/80 dark:focus-within:ring-blue-500/20 sm:px-4 transition-all">
             <Search aria-hidden="true" className="h-[18px] w-[18px] shrink-0 text-slate-400 dark:text-slate-500" />
             <input
               aria-label="Search papers, topics, authors, methods or datasets"
@@ -233,7 +273,7 @@ export const SearchPage: React.FC = () => {
           </div>
         </section>
 
-        {hasSearched && <section aria-label="Search filters" className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] p-4 sm:p-5 transition-colors duration-200">
+        {hasSearched && <section aria-label="Search filters" className="rg-glass rounded-2xl p-4 sm:p-5 transition-colors duration-200">
           <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-white"><SlidersHorizontal className="h-4 w-4 text-blue-600 dark:text-blue-400" /> Refine results</div>
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex min-w-[130px] flex-col gap-1 text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -268,10 +308,10 @@ export const SearchPage: React.FC = () => {
         </section>}
 
         {!hasSearched ? (
-          <section className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-[#0E172A]/80 px-5 py-12 text-center sm:py-16 transition-colors duration-200">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400"><Sparkles className="h-6 w-6" /></div>
+          <section className="rg-glass rounded-2xl border-dashed px-5 py-12 text-center sm:py-16 transition-colors duration-200">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-500/10 text-blue-700 dark:text-blue-300"><Sparkles className="h-6 w-6" /></div>
             <h2 className="mt-4 text-xl font-semibold tracking-tight text-slate-900 dark:text-white">Find your next research breakthrough.</h2>
-            <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-400">Search published studies to explore methods, datasets and discoveries in your field.</p>
+            <p className="mx-auto mt-2 max-w-xl text-sm leading-6 text-slate-600 dark:text-slate-300">Search published studies to explore methods, datasets and discoveries in your field.</p>
           </section>
         ) : <section aria-live="polite" className="space-y-3">
           <div className="flex flex-wrap items-end justify-between gap-3 px-1">
@@ -299,7 +339,7 @@ export const SearchPage: React.FC = () => {
             const inWorkspace = activeWorkspace.paperIds.includes(paper.id);
             const paperStatus = ingestion[paper.id]?.status;
             const paperIsProcessing = Boolean(paperStatus && ['metadata_available', 'downloading', 'extracting', 'indexing'].includes(paperStatus));
-            return <article key={paper.id} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E172A] p-4 transition hover:border-blue-200 dark:hover:border-slate-700 hover:shadow-[0_8px_28px_-22px_rgba(37,99,235,.55)] sm:p-5">
+            return <article key={paper.id} className="rg-glass rg-glass-interactive rounded-2xl p-4 sm:p-5">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                 <div className="min-w-0 flex-1">
                   <button type="button" onClick={() => openPaper(paper)} className="text-left text-[15px] font-semibold leading-6 text-slate-900 dark:text-white hover:text-blue-700 dark:hover:text-blue-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">{paper.title}</button>
@@ -316,7 +356,7 @@ export const SearchPage: React.FC = () => {
                   <button type="button" onClick={() => openPaper(paper)} className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"><BookOpen className="h-3.5 w-3.5" /> Open paper</button>
                   <button type="button" onClick={() => void startIngestion(paper)} title="Indexes this publicly available scholarly paper for AI research." disabled={ingestingId === paper.id || paperIsProcessing || ['ready', 'abstract_only'].includes(paperStatus || '')} className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/50 px-3 text-xs font-semibold text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:cursor-not-allowed disabled:opacity-65"><Database className="h-3.5 w-3.5" />{ingestingId === paper.id ? 'Starting…' : paperIsProcessing ? 'Processing…' : ['ready', 'abstract_only'].includes(paperStatus || '') ? 'Indexed' : 'Index paper'}</button>
                   <button type="button" onClick={() => toggleSavedPaper(paper.id)} aria-label={saved ? 'Remove from saved papers' : 'Save paper'} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${saved ? 'border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}>{saved ? <Check className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}{saved ? 'Saved' : 'Save'}</button>
-                  <button type="button" onClick={() => void addPaperToWorkspaceState(paper)} disabled={inWorkspace} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${inWorkspace ? 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}>{inWorkspace ? 'In Workspace' : '+ Workspace'}</button>
+                  <button type="button" onClick={() => void addPaperToWorkspaceState(paper).catch(() => undefined)} disabled={inWorkspace} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${inWorkspace ? 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}>{inWorkspace ? 'In Workspace' : '+ Workspace'}</button>
                   <button type="button" onClick={() => toggleComparisonPaper(paper.id)} disabled={!compared && comparisonPaperIds.length >= 10} aria-pressed={compared} title={!compared && comparisonPaperIds.length >= 10 ? 'Remove a paper from the current comparison first (maximum 10)' : undefined} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45 ${compared ? 'border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}><GitCompare className="h-3.5 w-3.5" />{compared ? 'Selected' : 'Compare'}</button>
                   <button type="button" onClick={() => askAboutPaper(paper)} className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"><MessageSquareText className="h-3.5 w-3.5" /> Ask AI</button>
                   {paper.url && <a href={paper.url} target="_blank" rel="noreferrer" className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400" aria-label="Open original source"><ExternalLink className="h-3.5 w-3.5" /> Source</a>}

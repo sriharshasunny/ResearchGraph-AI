@@ -6,11 +6,13 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
+import { useFeedback } from '../context/feedbackStore';
 import { clearUserWorkspaceStorage, normalizeAuthenticatedUserId } from '../lib/userStorage';
 
 export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isOpen, onClose }) => {
   const { uiMode, resetPrivateState } = useApp();
   const { user } = useAuth();
+  const { confirm, notify } = useFeedback();
   const authenticatedUserId = normalizeAuthenticatedUserId(user?.id);
   const [activeTab, setActiveTab] = useState<'preferences' | 'integrations' | 'account' | 'privacy' | 'shortcuts'>('preferences');
   const [workspaceClearedMessage, setWorkspaceClearedMessage] = useState<string | null>(null);
@@ -316,11 +318,18 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
                     disabled={!authenticatedUserId}
                     onClick={() => {
                       if (!authenticatedUserId) return;
-                      if (window.confirm('Clear all local workspace data for your account? This action cannot be undone.')) {
+                      void confirm({
+                        title: 'Clear local workspace data?',
+                        description: 'This permanently clears this account’s locally stored papers, workspace notes, scratchpad, and review drafts. Your sign-in and theme settings stay in place.',
+                        confirmLabel: 'Clear local data',
+                        variant: 'destructive',
+                        onConfirm: () => {
                         clearUserWorkspaceStorage(authenticatedUserId);
                         resetPrivateState();
                         setWorkspaceClearedMessage('Local workspace data for your account has been cleared.');
-                      }
+                          notify({ type: 'success', title: 'Local workspace data cleared', description: 'Your local workspace data was removed.' });
+                        },
+                      });
                     }}
                     className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-50 text-white font-semibold text-xs transition-colors shadow-xs flex items-center gap-1.5"
                   >

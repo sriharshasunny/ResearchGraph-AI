@@ -17,7 +17,7 @@ class _MockChromaForReconciler:
         self.records: dict[str, dict] = {}
         self.metadata = {
             "hnsw:space": "cosine",
-            "rg:embedding_model": "text-embedding-3-small",
+            "rg:embedding_model": "gemini-embedding-001",
             "rg:embedding_dimension": 4,
             "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
         }
@@ -145,8 +145,19 @@ def test_reconciler_enumerates_targets_survives_restart_and_reclaims_without_ing
 def test_reconciler_visible_error_telemetry_and_fault_isolation(monkeypatch, tmp_path, caplog):
     _reset_telemetry()
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("RG_RECONCILE_ALERT_THRESHOLD", "2")
     monkeypatch.delenv("NEO4J_URI", raising=False)
+    monkeypatch.setattr(
+        pipeline,
+        "_collect_dependency_health",
+        lambda _cfg: {
+            "ready": True,
+            "reconciler": pipeline.get_reconciler_telemetry(),
+            "services": {},
+            "private_uploads": False,
+        },
+    )
 
     paper_fail = "33333333-3333-4333-8333-333333333331"
     paper_ok = "33333333-3333-4333-8333-333333333332"

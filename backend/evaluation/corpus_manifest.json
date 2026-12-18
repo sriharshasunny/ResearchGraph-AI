@@ -1,0 +1,49 @@
+{
+  "dataset_version": "10a.v1",
+  "purpose": "Real-world open-access academic evaluation manifest for ResearchGraph AI",
+  "notes": "Populate local_pdf_path and pdf_sha256 after downloading open-access PDFs locally in a staging/offline evaluation run. Do not commit copyrighted PDF binaries.",
+  "papers": [
+    {
+      "paper_key": "vaswani_2017_attention",
+      "title": "Attention Is All You Need",
+      "arxiv_id": "1706.03762",
+      "doi": "10.48550/arXiv.1706.03762",
+      "source_url": "https://arxiv.org/abs/1706.03762",
+      "pdf_url": "https://arxiv.org/pdf/1706.03762",
+      "year": 2017,
+      "category": "Neural Architectures",
+      "license_or_access": "arXiv open-access preprint",
+      "local_pdf_path": null,
+      "pdf_sha256": null,
+      "annotation_status": "gold_schema_ready_pdf_not_staged"
+    },
+    {
+      "paper_key": "lewis_2020_rag",
+      "title": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks",
+      "arxiv_id": "2005.11401",
+      "doi": "10.48550/arXiv.2005.11401",
+      "source_url": "https://arxiv.org/abs/2005.11401",
+      "pdf_url": "https://arxiv.org/pdf/2005.11401",
+      "year": 2020,
+      "category": "Retrieval-Augmented Generation",
+      "license_or_access": "arXiv open-access preprint",
+      "local_pdf_path": null,
+      "pdf_sha256": null,
+      "annotation_status": "gold_schema_ready_pdf_not_staged"
+    },
+    {
+      "paper_key": "edge_2024_graphrag",
+      "title": "From Local to Global: A Graph RAG Approach to Query-Focused Summarization",
+      "arxiv_id": "2404.16130",
+      "doi": "10.48550/arXiv.2404.16130",
+      "source_url": "https://arxiv.org/abs/2404.16130",
+      "pdf_url": "https://arxiv.org/pdf/2404.16130",
+      "year": 2024,
+      "category": "Graph-Assisted Retrieval",
+      "license_or_access": "arXiv open-access preprint",
+      "local_pdf_path": null,
+      "pdf_sha256": null,
+      "annotation_status": "gold_schema_ready_pdf_not_staged"
+    }
+  ]
+}

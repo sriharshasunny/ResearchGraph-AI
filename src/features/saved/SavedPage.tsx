@@ -51,12 +51,12 @@ export const SavedPage: React.FC = () => {
   };
 
   return (
-    <div className="relative w-full min-h-[calc(100vh-60px)] overflow-x-hidden p-4 sm:p-6 lg:p-8 pb-24 bg-transparent">
-      <div className="max-w-[1240px] mx-auto space-y-6">
+    <div className="relative w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24 bg-transparent">
+      <div className="max-w-[1620px] mx-auto space-y-6">
 
         {/* ── TOP HEADER ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
-          <div className="flex items-center justify-between gap-4">
+        <div className="rg-glass-elevated rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <button
                 onClick={() => setActivePage('dashboard')}
@@ -78,7 +78,7 @@ export const SavedPage: React.FC = () => {
 
             <button
               onClick={handleCreateCollection}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-[12px] font-bold rounded-xl shadow-sm transition-all flex items-center gap-1.5"
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-[12px] font-bold rounded-xl shadow-sm transition-all flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70"
             >
               <Plus className="w-4 h-4" />
               <span>New Collection</span>
@@ -124,11 +124,11 @@ export const SavedPage: React.FC = () => {
 
         {/* ── CONTENT TABS ── */}
         {activeTab === 'collections' ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {collections.map(col => (
               <div
                 key={col.id}
-                className="bg-white dark:bg-[#111D35] rounded-2xl p-5 border border-gray-200 dark:border-white/[0.06] shadow-sm hover:border-blue-300 transition-all flex flex-col justify-between h-36"
+                className="rg-glass rg-glass-interactive rounded-2xl p-5 flex flex-col justify-between h-36"
               >
                 <div>
                   <div className="flex items-center justify-between">
@@ -148,8 +148,8 @@ export const SavedPage: React.FC = () => {
         ) : (
           <div className="space-y-3">
             {filteredPapers.length === 0 ? (
-              <div className="bg-white dark:bg-[#111D35] rounded-2xl border border-gray-200 dark:border-white/[0.06] p-12 text-center flex flex-col items-center">
-                <Bookmark className="w-10 h-10 text-gray-300 mb-3" />
+              <div className="rg-glass rounded-2xl p-12 text-center flex flex-col items-center">
+                <Bookmark className="w-10 h-10 text-gray-300 dark:text-gray-600 mb-3" />
                 <h3 className="text-[16px] font-bold text-gray-900 dark:text-white">Your research library is empty</h3>
                 <p className="text-[13px] text-gray-500 dark:text-gray-400 mt-1 max-w-sm">
                   Search across academic research to begin exploring and saving foundational papers.
@@ -168,7 +168,7 @@ export const SavedPage: React.FC = () => {
                 return (
                   <div
                     key={paper.id}
-                    className="bg-white dark:bg-[#111D35] rounded-2xl border border-gray-200 dark:border-white/[0.06] p-5 hover:border-blue-300 hover:shadow-sm transition-all"
+                    className="rg-glass rg-glass-interactive rounded-2xl p-5"
                   >
                     <div className="flex items-start justify-between gap-4">
                       <div className="flex items-start gap-3.5 flex-1 min-w-0">
@@ -222,8 +222,8 @@ export const SavedPage: React.FC = () => {
                           onClick={() => toggleComparisonPaper(paper.id)}
                           className={`flex items-center gap-1 px-3 py-1.5 rounded-xl font-semibold text-[11px] border transition-all ${
                             isCompared
-                              ? 'bg-purple-50 border-purple-200 text-purple-700'
-                              : 'bg-white dark:bg-[#111D35] hover:bg-gray-50 dark:bg-white/[0.04] border-gray-200 dark:border-white/[0.06] text-gray-700 dark:text-gray-200'
+                              ? 'bg-purple-50 dark:bg-purple-500/15 border-purple-200 dark:border-purple-400/30 text-purple-700 dark:text-purple-200'
+                              : 'rg-glass-subtle hover:bg-white/70 dark:hover:bg-white/[0.08] border-slate-200/70 dark:border-white/[0.1] text-gray-700 dark:text-gray-200'
                           }`}
                         >
                           <GitCompare className="w-3.5 h-3.5" />

@@ -46,7 +46,18 @@ PaperIdentifier = NormalizedIdentifier
 
 ALLOWED_ACCESS_TYPES = {"open_access_pdf", "abstract_only", "metadata_only", "private_upload", "unknown"}
 _LOOKUP_BATCH_SIZE = 20
-_WORKSPACES_SELECT_COLUMNS = "id,owner_id,name,description,archived_at,created_at,updated_at"
+_WORKSPACES_SELECT_COLUMNS = (
+    "id,owner_id,name,description,color,pinned,notes,preferences,archived_at,created_at,updated_at"
+)
+WORKSPACE_ALLOWED_COLORS = {"blue", "violet", "emerald", "amber", "rose", "cyan"}
+WORKSPACE_ALLOWED_READING_STATUSES = {"to_read", "reading", "completed"}
+WORKSPACE_ALLOWED_CHAT_SCOPE_MODES = {"workspace", "folder", "selected"}
+DEFAULT_WORKSPACE_FOLDER_NAMES: tuple[str, ...] = (
+    "Core Literature",
+    "Methods & Baselines",
+    "Datasets & Evaluation",
+)
+_VIRTUAL_FOLDER_NAMES = {"all papers", "unfiled"}
 
 
 class PaperIdentityError(RuntimeError):
@@ -79,6 +90,14 @@ class IdentityServiceUnavailable(PaperIdentityError):
 
 class WorkspaceNotFoundError(PaperIdentityError):
     """Requested workspace does not exist or is not owned by the caller."""
+
+
+class WorkspaceResourceNotFoundError(PaperIdentityError):
+    """Requested workspace folder, paper membership, milestone, or chat session was not found."""
+
+
+class WorkspaceConflictError(PaperIdentityError):
+    """Workspace resource violates uniqueness or state invariants."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +155,77 @@ class WorkspaceRecord:
     archived_at: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+    color: str = "blue"
+    pinned: bool = False
+    notes: str = ""
+    preferences: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceFolderRecord:
+    folder_id: uuid.UUID
+    workspace_id: uuid.UUID
+    owner_id: uuid.UUID
+    name: str
+    is_default: bool = False
+    sort_order: int = 0
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspacePaperStateRecord:
+    workspace_id: uuid.UUID
+    paper_id: uuid.UUID
+    owner_id: uuid.UUID
+    folder_id: uuid.UUID | None = None
+    reading_status: str = "to_read"
+    notes: str = ""
+    added_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceMilestoneRecord:
+    milestone_id: uuid.UUID
+    workspace_id: uuid.UUID
+    owner_id: uuid.UUID
+    title: str
+    description: str = ""
+    target_date: str | None = None
+    completed: bool = False
+    completed_at: str | None = None
+    sort_order: int = 0
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceChatSessionRecord:
+    session_id: uuid.UUID
+    workspace_id: uuid.UUID
+    owner_id: uuid.UUID
+    title: str
+    scope_mode: str = "workspace"
+    scoped_paper_ids: tuple[str, ...] = ()
+    pinned: bool = False
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceChatMessageRecord:
+    message_id: uuid.UUID
+    session_id: uuid.UUID
+    workspace_id: uuid.UUID
+    owner_id: uuid.UUID
+    role: str
+    content: str
+    answer_type: str | None = None
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    related_concepts: list[str] = field(default_factory=list)
+    scoped_paper_ids: tuple[str, ...] = ()
+    created_at: str | None = None
 
 
 def _supabase_rpc_config() -> tuple[str, str]:
@@ -534,6 +624,7 @@ def list_owned_papers(
     caller: AuthenticatedCaller,
     *,
     limit: int = 100,
+    offset: int = 0,
 ) -> list[StoredPaperRecord]:
     """List owner-scoped papers from Supabase under caller RLS."""
     caller_uuid, token = _validate_caller(caller)
@@ -548,6 +639,7 @@ def list_owned_papers(
             "owner_id": f"eq.{caller_uuid}",
             "order": "updated_at.desc",
             "limit": str(max(1, min(500, int(limit)))),
+            "offset": str(max(0, int(offset))),
         },
     )
     records: list[StoredPaperRecord] = []
@@ -556,6 +648,117 @@ def list_owned_papers(
         if parsed is not None:
             records.append(parsed)
     return records
+
+
+def list_research_chat_sessions(caller: AuthenticatedCaller) -> list[dict[str, Any]]:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_sessions", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
+        "order": "pinned.desc,updated_at.desc,id.desc", "limit": "500"})
+
+
+def get_research_chat_session(caller: AuthenticatedCaller, session_id: str) -> dict[str, Any] | None:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    rows = _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_sessions", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
+        "id": f"eq.{normalize_uuid(session_id)}", "limit": "1"})
+    return rows[0] if rows else None
+
+
+def mutate_research_chat_session(caller: AuthenticatedCaller, *, session_id: str | None,
+        values: dict[str, Any] | None = None, delete: bool = False) -> dict[str, Any] | None:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    values = dict(values or {})
+    if session_id is None:
+        values["owner_id"] = caller_uuid
+        rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=token,
+            resource="research_chat_sessions", params={"select": "*"}, json_body=values, prefer="return=representation")
+    else:
+        params = {"owner_id": f"eq.{caller_uuid}", "id": f"eq.{normalize_uuid(session_id)}", "select": "*"}
+        rows = _postgrest_request("DELETE" if delete else "PATCH", project_url=project_url,
+            publishable_key=key, access_token=token, resource="research_chat_sessions", params=params,
+            json_body=None if delete else values, prefer="return=representation")
+    return rows[0] if rows else None
+
+
+def list_research_chat_messages(caller: AuthenticatedCaller, session_id: str) -> list[dict[str, Any]]:
+    session = get_research_chat_session(caller, session_id)
+    if not session:
+        raise WorkspaceResourceNotFoundError("Research session was not found.")
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_messages", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
+        "session_id": f"eq.{session['id']}", "order": "created_at.asc,id.asc", "limit": "1000"})
+
+
+def append_research_chat_message(caller: AuthenticatedCaller, session_id: str,
+        values: dict[str, Any]) -> dict[str, Any]:
+    session = get_research_chat_session(caller, session_id)
+    if not session:
+        raise WorkspaceResourceNotFoundError("Research session was not found.")
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    payload = {**values, "owner_id": caller_uuid, "session_id": session["id"]}
+    rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_messages", params={"select": "*"}, json_body=payload, prefer="return=representation")
+    if not rows:
+        raise PaperIdentityError("Research message was not saved.")
+    return rows[0]
+
+
+def list_research_activity(caller: AuthenticatedCaller, *, limit: int = 50,
+        cursor_created_at: str | None = None, cursor_id: str | None = None,
+        category: str | None = None, event_type: str | None = None,
+        workspace_id: str | None = None, paper_id: str | None = None,
+        search: str | None = None, date_from: str | None = None,
+        date_to: str | None = None) -> list[dict[str, Any]]:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    params = {"select": "*", "owner_id": f"eq.{caller_uuid}", "order": "created_at.desc,id.desc",
+        "limit": str(max(1, min(101, int(limit))))}
+    if category: params["category"] = f"eq.{category}"
+    if event_type: params["event_type"] = f"eq.{event_type}"
+    if workspace_id: params["workspace_id"] = f"eq.{normalize_uuid(workspace_id)}"
+    if paper_id: params["paper_id"] = f"eq.{normalize_uuid(paper_id)}"
+    filters: list[str] = []
+    if date_from: filters.append(f"created_at.gte.{date_from}T00:00:00Z")
+    if date_to: filters.append(f"created_at.lte.{date_to}T23:59:59.999999Z")
+    if cursor_created_at and cursor_id:
+        filters.append(f"or(created_at.lt.{cursor_created_at},and(created_at.eq.{cursor_created_at},id.lt.{normalize_uuid(cursor_id)}))")
+    if search:
+        safe_search = re.sub(r"[^\w\s.-]", "", search, flags=re.UNICODE)[:100].strip()
+        if safe_search:
+            filters.append(f"or(title.ilike.*{safe_search}*,description.ilike.*{safe_search}*)")
+    if filters: params["and"] = f"({','.join(filters)})"
+    return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_activity_events", params=params)
+
+
+def record_research_activity(caller: AuthenticatedCaller, values: dict[str, Any]) -> dict[str, Any] | None:
+    caller_uuid, _caller_token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    server_token = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not server_token:
+        raise IdentityConfigurationError("SUPABASE_SERVICE_ROLE_KEY is required for trusted activity writes.")
+    payload = {**values, "owner_id": caller_uuid}
+    rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=server_token,
+        resource="research_activity_events", params={"select": "*"}, json_body=payload,
+        prefer="return=representation,resolution=ignore-duplicates")
+    return rows[0] if rows else None
+
+
+def delete_research_activity(caller: AuthenticatedCaller, event_id: str | None = None) -> int:
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    params = {"owner_id": f"eq.{caller_uuid}", "select": "id"}
+    if event_id: params["id"] = f"eq.{normalize_uuid(event_id)}"
+    rows = _postgrest_request("DELETE", project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_activity_events", params=params, prefer="return=representation")
+    return len(rows)
 
 
 def lookup_paper_ids_by_identifiers(
@@ -907,7 +1110,22 @@ def stored_paper_to_metadata_dict(
         "manual_upload": "Manual Upload",
     }.get(stored.source_provider, stored.source_provider or "other")
 
-    return {
+    raw_abstract_provenance = meta.get("abstract_provenance")
+    abstract_provenance: dict[str, Any] | None = None
+    if isinstance(raw_abstract_provenance, dict):
+        raw_page = raw_abstract_provenance.get("page")
+        raw_section = raw_abstract_provenance.get("section")
+        if (
+            isinstance(raw_page, int)
+            and not isinstance(raw_page, bool)
+            and raw_page > 0
+            and isinstance(raw_section, str)
+            and raw_section.strip()
+            and raw_abstract_provenance.get("source") == "pdf_text"
+        ):
+            abstract_provenance = {"page": raw_page, "section": raw_section[:80], "source": "pdf_text"}
+
+    result = {
         "id": ext_id,
         "external_id": ext_id,
         "internal_paper_id": str(stored.paper_id),
@@ -927,6 +1145,9 @@ def stored_paper_to_metadata_dict(
         "ids": preserved_ids,
         "identifiers": serialize_identifier_records(identifiers, default_provider=stored.source_provider),
     }
+    if abstract_provenance:
+        result["abstract_provenance"] = abstract_provenance
+    return result
 
 
 def _parse_workspace_row(
@@ -948,6 +1169,10 @@ def _parse_workspace_row(
     name = row.get("name")
     if not isinstance(name, str) or not name.strip():
         raise PaperIdentityError("Supabase workspaces query returned a record without a valid name.")
+    raw_color = str(row.get("color") or "blue").strip().lower()
+    color = raw_color if raw_color in WORKSPACE_ALLOWED_COLORS else "blue"
+    raw_prefs = row.get("preferences")
+    preferences = dict(raw_prefs) if isinstance(raw_prefs, dict) else {}
     return WorkspaceRecord(
         workspace_id=uuid.UUID(row_ws_uuid),
         owner_id=uuid.UUID(row_owner_uuid),
@@ -956,6 +1181,10 @@ def _parse_workspace_row(
         archived_at=row.get("archived_at") if isinstance(row.get("archived_at"), str) else None,
         created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
         updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+        color=color,
+        pinned=bool(row.get("pinned", False)),
+        notes=str(row.get("notes") or "") if isinstance(row.get("notes"), str) else "",
+        preferences=preferences,
     )
 
 
@@ -1018,12 +1247,21 @@ def create_owned_workspace(
     *,
     name: str,
     description: str = "",
+    color: str = "blue",
+    pinned: bool = False,
+    notes: str = "",
+    preferences: dict[str, Any] | None = None,
 ) -> WorkspaceRecord:
     caller_uuid, token = _validate_caller(caller)
     cleaned_name = name.strip() if isinstance(name, str) else ""
     if not cleaned_name or len(cleaned_name) > 120:
         raise IdentityValidationError("Workspace name must be between 1 and 120 characters.")
     cleaned_desc = description.strip() if isinstance(description, str) else ""
+    cleaned_color = color.strip().lower() if isinstance(color, str) else "blue"
+    if cleaned_color not in WORKSPACE_ALLOWED_COLORS:
+        raise IdentityValidationError("Invalid workspace color.")
+    cleaned_notes = notes if isinstance(notes, str) else ""
+    cleaned_prefs = dict(preferences) if isinstance(preferences, dict) else {}
     project_url, publishable_key = _supabase_rpc_config()
     rows = _postgrest_request(
         "POST",
@@ -1035,6 +1273,10 @@ def create_owned_workspace(
             "owner_id": caller_uuid,
             "name": cleaned_name,
             "description": cleaned_desc,
+            "color": cleaned_color,
+            "pinned": bool(pinned),
+            "notes": cleaned_notes,
+            "preferences": cleaned_prefs,
         },
         prefer="return=representation",
     )
@@ -1043,7 +1285,94 @@ def create_owned_workspace(
     parsed = _parse_workspace_row(rows[0], caller_uuid=caller_uuid)
     if parsed is None:
         raise PaperIdentityError("Supabase returned an unauthorized workspace record.")
+    try:
+        ensure_default_workspace_folders(caller, parsed.workspace_id, mark_initialized=True)
+        refreshed = get_owned_workspace(caller, parsed.workspace_id)
+        if refreshed is not None:
+            parsed = refreshed
+    except PaperIdentityError:
+        pass
     return parsed
+
+
+def update_owned_workspace(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    color: str | None = None,
+    pinned: bool | None = None,
+    notes: str | None = None,
+    preferences: dict[str, Any] | None = None,
+) -> WorkspaceRecord:
+    caller_uuid, token = _validate_caller(caller)
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    patch: dict[str, Any] = {}
+    if name is not None:
+        cleaned_name = name.strip()
+        if not cleaned_name or len(cleaned_name) > 120:
+            raise IdentityValidationError("Workspace name must be between 1 and 120 characters.")
+        patch["name"] = cleaned_name
+    if description is not None:
+        patch["description"] = description.strip()[:1000]
+    if color is not None:
+        cleaned_color = color.strip().lower()
+        if cleaned_color not in WORKSPACE_ALLOWED_COLORS:
+            raise IdentityValidationError("Invalid workspace color.")
+        patch["color"] = cleaned_color
+    if pinned is not None:
+        patch["pinned"] = bool(pinned)
+    if notes is not None:
+        patch["notes"] = notes[:100_000]
+    if preferences is not None:
+        if not isinstance(preferences, dict):
+            raise IdentityValidationError("preferences must be a JSON object.")
+        merged_prefs = {**ws.preferences, **preferences}
+        patch["preferences"] = merged_prefs
+    if not patch:
+        return ws
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspaces",
+        params={"id": f"eq.{ws.workspace_id}", "owner_id": f"eq.{caller_uuid}"},
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    parsed = _parse_workspace_row(rows[0], caller_uuid=caller_uuid, expected_workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    return parsed
+
+
+def delete_owned_workspace(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> None:
+    """Delete an owned workspace and its workspace-scoped data without deleting canonical papers."""
+    caller_uuid, token = _validate_caller(caller)
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    project_url, publishable_key = _supabase_rpc_config()
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspaces",
+        params={"id": f"eq.{ws.workspace_id}", "owner_id": f"eq.{caller_uuid}"},
+        prefer="return=minimal",
+    )
 
 
 def list_workspace_paper_uuids(
@@ -1090,6 +1419,8 @@ def add_paper_to_workspace(
     *,
     workspace_id: uuid.UUID | str,
     paper_id: uuid.UUID | str,
+    folder_id: uuid.UUID | str | None = None,
+    reading_status: str = "to_read",
 ) -> str:
     caller_uuid, token = _validate_caller(caller)
     ws = get_owned_workspace(caller, workspace_id)
@@ -1098,6 +1429,20 @@ def add_paper_to_workspace(
     stored = get_owned_paper(caller, paper_id)
     if stored is None:
         raise PaperIdentityError("Paper not found.")
+    cleaned_status = reading_status.strip().lower() if isinstance(reading_status, str) else "to_read"
+    if cleaned_status not in WORKSPACE_ALLOWED_READING_STATUSES:
+        raise IdentityValidationError("reading_status must be 'to_read', 'reading', or 'completed'.")
+    payload: dict[str, Any] = {
+        "owner_id": caller_uuid,
+        "workspace_id": str(ws.workspace_id),
+        "paper_id": str(stored.paper_id),
+        "reading_status": cleaned_status,
+    }
+    if folder_id is not None and str(folder_id).strip():
+        folder = get_workspace_folder(caller, ws.workspace_id, folder_id)
+        if folder is None:
+            raise WorkspaceResourceNotFoundError("Folder not found in this workspace.")
+        payload["folder_id"] = str(folder.folder_id)
     project_url, publishable_key = _supabase_rpc_config()
     _postgrest_request(
         "POST",
@@ -1106,11 +1451,7 @@ def add_paper_to_workspace(
         access_token=token,
         resource="workspace_papers",
         params={"on_conflict": "workspace_id,paper_id"},
-        json_body={
-            "owner_id": caller_uuid,
-            "workspace_id": str(ws.workspace_id),
-            "paper_id": str(stored.paper_id),
-        },
+        json_body=payload,
         prefer="resolution=merge-duplicates,return=minimal",
     )
     return str(stored.paper_id)
@@ -1159,6 +1500,19 @@ def resolve_authorized_paper_uuids(
         ws_papers = list(list_workspace_paper_uuids(caller, workspace_id))
         if not ws_papers:
             return ()
+        # A workspace_papers relationship is necessary but never sufficient by itself:
+        # ensure every linked UUID is also present in this caller's RLS-visible papers set.
+        owned_ids: set[str] = set()
+        offset = 0
+        while True:
+            owned_batch = list_owned_papers(caller, limit=500, offset=offset)
+            owned_ids.update(str(record.paper_id) for record in owned_batch)
+            if len(owned_batch) < 500:
+                break
+            offset += len(owned_batch)
+        ws_papers = [paper_id for paper_id in ws_papers if paper_id in owned_ids]
+        if not ws_papers:
+            return ()
 
     explicit_list = [
         pid.strip()
@@ -1192,3 +1546,1158 @@ def resolve_authorized_paper_uuids(
         ws_set = set(ws_papers)
         return tuple(pid for pid in deduped if pid in ws_set)
     return tuple(deduped)
+
+
+def _require_owned_workspace(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> tuple[str, str, WorkspaceRecord]:
+    caller_uuid, token = _validate_caller(caller)
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    return caller_uuid, token, ws
+
+
+def _normalize_target_uuid(value: uuid.UUID | str, field_name: str) -> str:
+    if isinstance(value, bool) or not isinstance(value, (uuid.UUID, str)):
+        raise IdentityValidationError(f"{field_name} must be a valid canonical UUID.")
+    try:
+        return normalize_uuid(str(value))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError(f"{field_name} must be a valid canonical UUID.") from exc
+
+
+def _validate_folder_name(name: str) -> str:
+    cleaned = " ".join(name.split()) if isinstance(name, str) else ""
+    if not cleaned or len(cleaned) > 80:
+        raise IdentityValidationError("Folder name must be between 1 and 80 characters.")
+    if cleaned.casefold() in _VIRTUAL_FOLDER_NAMES:
+        raise IdentityValidationError("'All Papers' and 'Unfiled' are reserved views, not folder names.")
+    return cleaned
+
+
+def _parse_folder_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    workspace_uuid: str,
+) -> WorkspaceFolderRecord | None:
+    try:
+        fid = normalize_uuid(str(row.get("id") or ""))
+        oid = normalize_uuid(str(row.get("owner_id") or ""))
+        wid = normalize_uuid(str(row.get("workspace_id") or ""))
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase workspace_folders query returned an invalid UUID.") from exc
+    if oid != caller_uuid or wid != workspace_uuid:
+        return None
+    name = row.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise PaperIdentityError("Supabase workspace_folders query returned an invalid folder name.")
+    return WorkspaceFolderRecord(
+        folder_id=uuid.UUID(fid),
+        workspace_id=uuid.UUID(wid),
+        owner_id=uuid.UUID(oid),
+        name=name.strip(),
+        is_default=bool(row.get("is_default", False)),
+        sort_order=int(row.get("sort_order") or 0),
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def list_workspace_folders(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> list[WorkspaceFolderRecord]:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_folders",
+        params={
+            "select": "id,owner_id,workspace_id,name,is_default,sort_order,created_at,updated_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "order": "sort_order.asc,created_at.asc",
+        },
+    )
+    results: list[WorkspaceFolderRecord] = []
+    for row in rows:
+        parsed = _parse_folder_row(row, caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def get_workspace_folder(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    folder_id: uuid.UUID | str,
+) -> WorkspaceFolderRecord | None:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    folder_uuid = _normalize_target_uuid(folder_id, "folder_id")
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_folders",
+        params={
+            "select": "id,owner_id,workspace_id,name,is_default,sort_order,created_at,updated_at",
+            "id": f"eq.{folder_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        return None
+    return _parse_folder_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+
+
+def ensure_default_workspace_folders(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    *,
+    mark_initialized: bool = True,
+) -> list[WorkspaceFolderRecord]:
+    """Ensure standard folders exist once per workspace without creating duplicates."""
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    existing = list_workspace_folders(caller, ws.workspace_id)
+    if existing or ws.preferences.get("folders_initialized") is True:
+        return existing
+
+    project_url, publishable_key = _supabase_rpc_config()
+    existing_names = {f.name.casefold() for f in existing}
+    to_insert = [
+        {
+            "owner_id": caller_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "name": fname,
+            "is_default": True,
+            "sort_order": idx,
+        }
+        for idx, fname in enumerate(DEFAULT_WORKSPACE_FOLDER_NAMES)
+        if fname.casefold() not in existing_names
+    ]
+    if to_insert:
+        _postgrest_request(
+            "POST",
+            project_url=project_url,
+            publishable_key=publishable_key,
+            access_token=token,
+            resource="workspace_folders",
+            json_body=to_insert,
+            prefer="resolution=ignore-duplicates,return=minimal",
+        )
+    if mark_initialized:
+        try:
+            update_owned_workspace(caller, ws.workspace_id, preferences={"folders_initialized": True})
+        except PaperIdentityError:
+            pass
+    return list_workspace_folders(caller, ws.workspace_id)
+
+
+def create_workspace_folder(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    *,
+    name: str,
+) -> WorkspaceFolderRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    cleaned_name = _validate_folder_name(name)
+    existing = list_workspace_folders(caller, ws.workspace_id)
+    if any(f.name.casefold() == cleaned_name.casefold() for f in existing):
+        raise WorkspaceConflictError(f"Folder '{cleaned_name}' already exists in this workspace.")
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_folders",
+        json_body={
+            "owner_id": caller_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "name": cleaned_name,
+            "is_default": False,
+            "sort_order": len(existing),
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to return created folder.")
+    parsed = _parse_folder_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized folder record.")
+    return parsed
+
+
+def rename_workspace_folder(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    folder_id: uuid.UUID | str,
+    *,
+    name: str,
+) -> WorkspaceFolderRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    folder_uuid = _normalize_target_uuid(folder_id, "folder_id")
+    cleaned_name = _validate_folder_name(name)
+    existing = list_workspace_folders(caller, ws.workspace_id)
+    target = next((f for f in existing if str(f.folder_id) == folder_uuid), None)
+    if target is None:
+        raise WorkspaceResourceNotFoundError("Folder not found.")
+    if any(str(f.folder_id) != folder_uuid and f.name.casefold() == cleaned_name.casefold() for f in existing):
+        raise WorkspaceConflictError(f"Folder '{cleaned_name}' already exists in this workspace.")
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_folders",
+        params={"id": f"eq.{folder_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}"},
+        json_body={"name": cleaned_name},
+        prefer="return=representation",
+    )
+    if not rows:
+        raise WorkspaceResourceNotFoundError("Folder not found.")
+    parsed = _parse_folder_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise WorkspaceResourceNotFoundError("Folder not found.")
+    return parsed
+
+
+def delete_workspace_folder(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    folder_id: uuid.UUID | str,
+) -> None:
+    """Safely delete a folder by moving its workspace papers to Unfiled (folder_id = NULL)."""
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    folder_uuid = _normalize_target_uuid(folder_id, "folder_id")
+    existing = get_workspace_folder(caller, ws.workspace_id, folder_uuid)
+    if existing is None:
+        raise WorkspaceResourceNotFoundError("Folder not found.")
+
+    project_url, publishable_key = _supabase_rpc_config()
+    # Explicitly clear folder_id on attached papers before deleting folder
+    _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_papers",
+        params={
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "folder_id": f"eq.{folder_uuid}",
+        },
+        json_body={"folder_id": None},
+        prefer="return=minimal",
+    )
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_folders",
+        params={"id": f"eq.{folder_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}"},
+        prefer="return=minimal",
+    )
+
+
+def _parse_workspace_paper_state_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    workspace_uuid: str,
+) -> WorkspacePaperStateRecord | None:
+    try:
+        oid = normalize_uuid(str(row.get("owner_id") or ""))
+        wid = normalize_uuid(str(row.get("workspace_id") or ""))
+        pid = normalize_uuid(str(row.get("paper_id") or ""))
+        raw_fid = row.get("folder_id")
+        fid = uuid.UUID(normalize_uuid(str(raw_fid))) if raw_fid else None
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase workspace_papers query returned an invalid UUID.") from exc
+    if oid != caller_uuid or wid != workspace_uuid:
+        return None
+    raw_status = str(row.get("reading_status") or "to_read").strip().lower()
+    reading_status = raw_status if raw_status in WORKSPACE_ALLOWED_READING_STATUSES else "to_read"
+    return WorkspacePaperStateRecord(
+        workspace_id=uuid.UUID(wid),
+        paper_id=uuid.UUID(pid),
+        owner_id=uuid.UUID(oid),
+        folder_id=fid,
+        reading_status=reading_status,
+        notes=str(row.get("notes") or "") if isinstance(row.get("notes"), str) else "",
+        added_at=row.get("added_at") if isinstance(row.get("added_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def list_workspace_paper_states(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> list[WorkspacePaperStateRecord]:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_papers",
+        params={
+            "select": "owner_id,workspace_id,paper_id,folder_id,reading_status,notes,added_at,updated_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "order": "added_at.desc",
+        },
+    )
+    results: list[WorkspacePaperStateRecord] = []
+    for row in rows:
+        parsed = _parse_workspace_paper_state_row(row, caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def update_workspace_paper_state(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    paper_id: uuid.UUID | str,
+    *,
+    folder_id: uuid.UUID | str | None = None,
+    clear_folder: bool = False,
+    reading_status: str | None = None,
+    notes: str | None = None,
+) -> WorkspacePaperStateRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    paper_uuid = _normalize_target_uuid(paper_id, "paper_id")
+    owned_paper = get_owned_paper(caller, paper_uuid)
+    if owned_paper is None:
+        raise WorkspaceResourceNotFoundError("Paper not found.")
+
+    patch: dict[str, Any] = {}
+    if clear_folder:
+        patch["folder_id"] = None
+    elif folder_id is not None and str(folder_id).strip():
+        folder = get_workspace_folder(caller, ws.workspace_id, folder_id)
+        if folder is None:
+            raise WorkspaceResourceNotFoundError("Folder not found in this workspace.")
+        patch["folder_id"] = str(folder.folder_id)
+
+    if reading_status is not None:
+        cleaned_status = reading_status.strip().lower()
+        if cleaned_status not in WORKSPACE_ALLOWED_READING_STATUSES:
+            raise IdentityValidationError("reading_status must be 'to_read', 'reading', or 'completed'.")
+        patch["reading_status"] = cleaned_status
+
+    if notes is not None:
+        patch["notes"] = notes[:50_000]
+
+    if not patch:
+        states = list_workspace_paper_states(caller, ws.workspace_id)
+        existing = next((s for s in states if str(s.paper_id) == paper_uuid), None)
+        if existing is None:
+            raise WorkspaceResourceNotFoundError("Paper is not in this workspace.")
+        return existing
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_papers",
+        params={
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "paper_id": f"eq.{paper_uuid}",
+        },
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise WorkspaceResourceNotFoundError("Paper is not in this workspace.")
+    parsed = _parse_workspace_paper_state_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise WorkspaceResourceNotFoundError("Paper is not in this workspace.")
+    return parsed
+
+
+def _parse_milestone_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    workspace_uuid: str,
+) -> WorkspaceMilestoneRecord | None:
+    try:
+        mid = normalize_uuid(str(row.get("id") or ""))
+        oid = normalize_uuid(str(row.get("owner_id") or ""))
+        wid = normalize_uuid(str(row.get("workspace_id") or ""))
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase workspace_milestones query returned an invalid UUID.") from exc
+    if oid != caller_uuid or wid != workspace_uuid:
+        return None
+    title = row.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise PaperIdentityError("Supabase workspace_milestones query returned an invalid title.")
+    return WorkspaceMilestoneRecord(
+        milestone_id=uuid.UUID(mid),
+        workspace_id=uuid.UUID(wid),
+        owner_id=uuid.UUID(oid),
+        title=title.strip(),
+        description=str(row.get("description") or "") if isinstance(row.get("description"), str) else "",
+        target_date=row.get("target_date") if isinstance(row.get("target_date"), str) else None,
+        completed=bool(row.get("completed", False)),
+        completed_at=row.get("completed_at") if isinstance(row.get("completed_at"), str) else None,
+        sort_order=int(row.get("sort_order") or 0),
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def list_workspace_milestones(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> list[WorkspaceMilestoneRecord]:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_milestones",
+        params={
+            "select": "id,owner_id,workspace_id,title,description,target_date,completed,completed_at,sort_order,created_at,updated_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "order": "completed.asc,sort_order.asc,created_at.asc",
+        },
+    )
+    results: list[WorkspaceMilestoneRecord] = []
+    for row in rows:
+        parsed = _parse_milestone_row(row, caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def create_workspace_milestone(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    *,
+    title: str,
+    description: str = "",
+    target_date: str | None = None,
+) -> WorkspaceMilestoneRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    cleaned_title = title.strip() if isinstance(title, str) else ""
+    if not cleaned_title or len(cleaned_title) > 200:
+        raise IdentityValidationError("Milestone title must be between 1 and 200 characters.")
+    cleaned_desc = description.strip()[:2000] if isinstance(description, str) else ""
+    cleaned_date: str | None = None
+    if target_date is not None and str(target_date).strip():
+        raw_date = str(target_date).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+            raise IdentityValidationError("target_date must use YYYY-MM-DD format.")
+        cleaned_date = raw_date
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_milestones",
+        json_body={
+            "owner_id": caller_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "title": cleaned_title,
+            "description": cleaned_desc,
+            "target_date": cleaned_date,
+            "completed": False,
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to return created milestone.")
+    parsed = _parse_milestone_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized milestone record.")
+    return parsed
+
+
+def update_workspace_milestone(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    milestone_id: uuid.UUID | str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    target_date: str | None = None,
+    clear_target_date: bool = False,
+    completed: bool | None = None,
+) -> WorkspaceMilestoneRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    milestone_uuid = _normalize_target_uuid(milestone_id, "milestone_id")
+    patch: dict[str, Any] = {}
+    if title is not None:
+        cleaned_title = title.strip()
+        if not cleaned_title or len(cleaned_title) > 200:
+            raise IdentityValidationError("Milestone title must be between 1 and 200 characters.")
+        patch["title"] = cleaned_title
+    if description is not None:
+        patch["description"] = description.strip()[:2000]
+    if clear_target_date:
+        patch["target_date"] = None
+    elif target_date is not None:
+        raw_date = target_date.strip()
+        if raw_date:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+                raise IdentityValidationError("target_date must use YYYY-MM-DD format.")
+            patch["target_date"] = raw_date
+        else:
+            patch["target_date"] = None
+    if completed is not None:
+        patch["completed"] = bool(completed)
+        if completed:
+            from datetime import datetime, timezone
+
+            patch["completed_at"] = datetime.now(timezone.utc).isoformat()
+        else:
+            patch["completed_at"] = None
+
+    if not patch:
+        items = list_workspace_milestones(caller, ws.workspace_id)
+        existing = next((m for m in items if str(m.milestone_id) == milestone_uuid), None)
+        if existing is None:
+            raise WorkspaceResourceNotFoundError("Milestone not found.")
+        return existing
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_milestones",
+        params={"id": f"eq.{milestone_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}"},
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise WorkspaceResourceNotFoundError("Milestone not found.")
+    parsed = _parse_milestone_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise WorkspaceResourceNotFoundError("Milestone not found.")
+    return parsed
+
+
+def delete_workspace_milestone(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    milestone_id: uuid.UUID | str,
+) -> None:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    milestone_uuid = _normalize_target_uuid(milestone_id, "milestone_id")
+    project_url, publishable_key = _supabase_rpc_config()
+    existing = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_milestones",
+        params={"select": "id", "id": f"eq.{milestone_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}", "limit": "1"},
+    )
+    if not existing:
+        raise WorkspaceResourceNotFoundError("Milestone not found.")
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_milestones",
+        params={"id": f"eq.{milestone_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}"},
+        prefer="return=minimal",
+    )
+
+
+def _normalize_scoped_paper_uuids(
+    caller: AuthenticatedCaller,
+    paper_ids: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if not paper_ids:
+        return ()
+    cleaned: list[str] = []
+    for raw_pid in paper_ids:
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
+            continue
+        pid_uuid = _normalize_target_uuid(raw_pid.strip(), "scoped_paper_ids entry")
+        if get_owned_paper(caller, pid_uuid) is None:
+            raise WorkspaceResourceNotFoundError("Scoped paper not found.")
+        if pid_uuid not in cleaned:
+            cleaned.append(pid_uuid)
+    return tuple(cleaned)
+
+
+def _parse_chat_session_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    workspace_uuid: str,
+) -> WorkspaceChatSessionRecord | None:
+    try:
+        sid = normalize_uuid(str(row.get("id") or ""))
+        oid = normalize_uuid(str(row.get("owner_id") or ""))
+        wid = normalize_uuid(str(row.get("workspace_id") or ""))
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase workspace_chat_sessions query returned an invalid UUID.") from exc
+    if oid != caller_uuid or wid != workspace_uuid:
+        return None
+    title = row.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise PaperIdentityError("Supabase workspace_chat_sessions query returned an invalid title.")
+    raw_scope = str(row.get("scope_mode") or "workspace").strip().lower()
+    scope_mode = raw_scope if raw_scope in WORKSPACE_ALLOWED_CHAT_SCOPE_MODES else "workspace"
+    raw_pids = row.get("scoped_paper_ids") or []
+    scoped_pids = tuple(str(x) for x in raw_pids if isinstance(x, str) and is_valid_uuid(x))
+    return WorkspaceChatSessionRecord(
+        session_id=uuid.UUID(sid),
+        workspace_id=uuid.UUID(wid),
+        owner_id=uuid.UUID(oid),
+        title=title.strip(),
+        scope_mode=scope_mode,
+        scoped_paper_ids=scoped_pids,
+        pinned=bool(row.get("pinned", False)),
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def list_workspace_chat_sessions(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> list[WorkspaceChatSessionRecord]:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_sessions",
+        params={
+            "select": "id,owner_id,workspace_id,title,scope_mode,scoped_paper_ids,pinned,created_at,updated_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "order": "pinned.desc,updated_at.desc",
+        },
+    )
+    results: list[WorkspaceChatSessionRecord] = []
+    for row in rows:
+        parsed = _parse_chat_session_row(row, caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def get_workspace_chat_session(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    session_id: uuid.UUID | str,
+) -> WorkspaceChatSessionRecord | None:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    session_uuid = _normalize_target_uuid(session_id, "session_id")
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_sessions",
+        params={
+            "select": "id,owner_id,workspace_id,title,scope_mode,scoped_paper_ids,pinned,created_at,updated_at",
+            "id": f"eq.{session_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        return None
+    return _parse_chat_session_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+
+
+def create_workspace_chat_session(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    *,
+    title: str = "New Research Session",
+    scope_mode: str = "workspace",
+    scoped_paper_ids: Sequence[str] = (),
+) -> WorkspaceChatSessionRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    cleaned_title = title.strip() if isinstance(title, str) else "New Research Session"
+    if not cleaned_title or len(cleaned_title) > 200:
+        raise IdentityValidationError("Session title must be between 1 and 200 characters.")
+    cleaned_scope = scope_mode.strip().lower() if isinstance(scope_mode, str) else "workspace"
+    if cleaned_scope not in WORKSPACE_ALLOWED_CHAT_SCOPE_MODES:
+        raise IdentityValidationError("scope_mode must be 'workspace', 'folder', or 'selected'.")
+    verified_paper_ids = list(_normalize_scoped_paper_uuids(caller, scoped_paper_ids))
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_sessions",
+        json_body={
+            "owner_id": caller_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "title": cleaned_title,
+            "scope_mode": cleaned_scope,
+            "scoped_paper_ids": verified_paper_ids,
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to return created chat session.")
+    parsed = _parse_chat_session_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized chat session record.")
+    return parsed
+
+
+def update_workspace_chat_session(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    session_id: uuid.UUID | str,
+    *,
+    title: str | None = None,
+    pinned: bool | None = None,
+    scope_mode: str | None = None,
+    scoped_paper_ids: Sequence[str] | None = None,
+) -> WorkspaceChatSessionRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    session_uuid = _normalize_target_uuid(session_id, "session_id")
+    patch: dict[str, Any] = {}
+    if title is not None:
+        cleaned_title = title.strip()
+        if not cleaned_title or len(cleaned_title) > 200:
+            raise IdentityValidationError("Session title must be between 1 and 200 characters.")
+        patch["title"] = cleaned_title
+    if pinned is not None:
+        patch["pinned"] = bool(pinned)
+    if scope_mode is not None:
+        cleaned_scope = scope_mode.strip().lower()
+        if cleaned_scope not in WORKSPACE_ALLOWED_CHAT_SCOPE_MODES:
+            raise IdentityValidationError("scope_mode must be 'workspace', 'folder', or 'selected'.")
+        patch["scope_mode"] = cleaned_scope
+    if scoped_paper_ids is not None:
+        patch["scoped_paper_ids"] = list(_normalize_scoped_paper_uuids(caller, scoped_paper_ids))
+
+    if not patch:
+        existing = get_workspace_chat_session(caller, ws.workspace_id, session_uuid)
+        if existing is None:
+            raise WorkspaceResourceNotFoundError("Chat session not found.")
+        return existing
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_sessions",
+        params={"id": f"eq.{session_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}"},
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise WorkspaceResourceNotFoundError("Chat session not found.")
+    parsed = _parse_chat_session_row(rows[0], caller_uuid=caller_uuid, workspace_uuid=str(ws.workspace_id))
+    if parsed is None:
+        raise WorkspaceResourceNotFoundError("Chat session not found.")
+    return parsed
+
+
+def delete_workspace_chat_session(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    session_id: uuid.UUID | str,
+) -> None:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    session_uuid = _normalize_target_uuid(session_id, "session_id")
+    existing = get_workspace_chat_session(caller, ws.workspace_id, session_uuid)
+    if existing is None:
+        raise WorkspaceResourceNotFoundError("Chat session not found.")
+    project_url, publishable_key = _supabase_rpc_config()
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_sessions",
+        params={"id": f"eq.{session_uuid}", "owner_id": f"eq.{caller_uuid}", "workspace_id": f"eq.{ws.workspace_id}"},
+        prefer="return=minimal",
+    )
+
+
+def _parse_chat_message_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+    workspace_uuid: str,
+    session_uuid: str,
+) -> WorkspaceChatMessageRecord | None:
+    try:
+        mid = normalize_uuid(str(row.get("id") or ""))
+        sid = normalize_uuid(str(row.get("session_id") or ""))
+        oid = normalize_uuid(str(row.get("owner_id") or ""))
+        wid = normalize_uuid(str(row.get("workspace_id") or ""))
+    except InvalidIdentifierError as exc:
+        raise PaperIdentityError("Supabase workspace_chat_messages query returned an invalid UUID.") from exc
+    if oid != caller_uuid or wid != workspace_uuid or sid != session_uuid:
+        return None
+    role = str(row.get("role") or "")
+    if role not in {"user", "assistant"}:
+        raise PaperIdentityError("Supabase workspace_chat_messages query returned an invalid role.")
+    content = str(row.get("content") or "")
+    raw_cits = row.get("citations")
+    citations = [dict(c) for c in raw_cits if isinstance(c, dict)] if isinstance(raw_cits, list) else []
+    raw_concepts = row.get("related_concepts")
+    related_concepts = [str(c) for c in raw_concepts if isinstance(c, str)] if isinstance(raw_concepts, list) else []
+    raw_pids = row.get("scoped_paper_ids") or []
+    scoped_pids = tuple(str(x) for x in raw_pids if isinstance(x, str) and is_valid_uuid(x))
+    return WorkspaceChatMessageRecord(
+        message_id=uuid.UUID(mid),
+        session_id=uuid.UUID(sid),
+        workspace_id=uuid.UUID(wid),
+        owner_id=uuid.UUID(oid),
+        role=role,
+        content=content,
+        answer_type=row.get("answer_type") if isinstance(row.get("answer_type"), str) else None,
+        citations=citations,
+        related_concepts=related_concepts,
+        scoped_paper_ids=scoped_pids,
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+    )
+
+
+def list_workspace_chat_messages(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    session_id: uuid.UUID | str,
+) -> list[WorkspaceChatMessageRecord]:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    session = get_workspace_chat_session(caller, ws.workspace_id, session_id)
+    if session is None:
+        raise WorkspaceResourceNotFoundError("Chat session not found.")
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_messages",
+        params={
+            "select": "id,owner_id,workspace_id,session_id,role,content,answer_type,citations,related_concepts,scoped_paper_ids,created_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workspace_id": f"eq.{ws.workspace_id}",
+            "session_id": f"eq.{session.session_id}",
+            "order": "created_at.asc",
+        },
+    )
+    results: list[WorkspaceChatMessageRecord] = []
+    for row in rows:
+        parsed = _parse_chat_message_row(
+            row,
+            caller_uuid=caller_uuid,
+            workspace_uuid=str(ws.workspace_id),
+            session_uuid=str(session.session_id),
+        )
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def append_workspace_chat_message(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+    session_id: uuid.UUID | str,
+    *,
+    role: str,
+    content: str,
+    answer_type: str | None = None,
+    citations: Sequence[dict[str, Any]] = (),
+    related_concepts: Sequence[str] = (),
+    scoped_paper_ids: Sequence[str] = (),
+) -> WorkspaceChatMessageRecord:
+    caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+    session = get_workspace_chat_session(caller, ws.workspace_id, session_id)
+    if session is None:
+        raise WorkspaceResourceNotFoundError("Chat session not found.")
+    cleaned_role = role.strip().lower()
+    if cleaned_role not in {"user", "assistant"}:
+        raise IdentityValidationError("role must be 'user' or 'assistant'.")
+    cleaned_content = content.strip()
+    if not cleaned_content:
+        raise IdentityValidationError("Message content cannot be empty.")
+    if answer_type is not None and answer_type not in {
+        "grounded_generation",
+        "retrieval_only",
+        "insufficient_context",
+        "error",
+    }:
+        raise IdentityValidationError("Invalid answer_type.")
+    verified_paper_ids = list(_normalize_scoped_paper_uuids(caller, scoped_paper_ids))
+    clean_citations = [dict(c) for c in citations if isinstance(c, dict)][:50]
+    clean_concepts = [str(c) for c in related_concepts if isinstance(c, str) and c.strip()][:30]
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="workspace_chat_messages",
+        json_body={
+            "owner_id": caller_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "session_id": str(session.session_id),
+            "role": cleaned_role,
+            "content": cleaned_content,
+            "answer_type": answer_type,
+            "citations": clean_citations,
+            "related_concepts": clean_concepts,
+            "scoped_paper_ids": verified_paper_ids,
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to return persisted chat message.")
+    parsed = _parse_chat_message_row(
+        rows[0],
+        caller_uuid=caller_uuid,
+        workspace_uuid=str(ws.workspace_id),
+        session_uuid=str(session.session_id),
+    )
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized chat message record.")
+    return parsed
+
+
+def get_workspace_organizer_bundle(
+    caller: AuthenticatedCaller,
+    workspace_id: uuid.UUID | str,
+) -> dict[str, Any]:
+    """Load full authorized workspace organizer state in one request."""
+    ws = get_owned_workspace(caller, workspace_id)
+    if ws is None:
+        raise WorkspaceNotFoundError("Workspace not found.")
+    folders = ensure_default_workspace_folders(caller, ws.workspace_id)
+    paper_states = list_workspace_paper_states(caller, ws.workspace_id)
+    milestones = list_workspace_milestones(caller, ws.workspace_id)
+    chat_sessions = list_workspace_chat_sessions(caller, ws.workspace_id)
+    return {
+        "workspace": ws,
+        "folders": folders,
+        "paper_states": paper_states,
+        "milestones": milestones,
+        "chat_sessions": chat_sessions,
+    }
+
+
+_WORKFLOW_DELIVERABLE_TYPES = {
+    "literature_review",
+    "paper_comparison",
+    "research_gap_analysis",
+    "research_question_analysis",
+    "methodology_discovery",
+    "dataset_discovery",
+    "model_analysis",
+}
+
+_WORKFLOW_DELIVERABLE_STATUSES = {
+    "completed",
+    "partial",
+    "insufficient_evidence",
+    "failed",
+}
+
+
+def _parse_workflow_deliverable_row(
+    row: dict[str, Any],
+    *,
+    caller_uuid: str,
+) -> dict[str, Any] | None:
+    if not isinstance(row, dict):
+        return None
+    row_owner = str(row.get("owner_id") or "").strip().lower()
+    if row_owner != caller_uuid:
+        return None
+    return {
+        "id": str(row.get("id") or ""),
+        "owner_id": row_owner,
+        "workspace_id": row.get("workspace_id"),
+        "workflow_type": row.get("workflow_type"),
+        "title": row.get("title") or "",
+        "question": row.get("question") or "",
+        "status": row.get("status") or "completed",
+        "scoped_paper_ids": list(row.get("scoped_paper_ids") or []),
+        "output_payload": row.get("output_payload") if isinstance(row.get("output_payload"), dict) else {},
+        "citations": list(row.get("citations") or []),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+def create_workflow_deliverable(
+    caller: AuthenticatedCaller,
+    *,
+    workflow_type: str,
+    title: str,
+    question: str = "",
+    status: str = "completed",
+    workspace_id: uuid.UUID | str | None = None,
+    scoped_paper_ids: Sequence[str] = (),
+    output_payload: dict[str, Any] | None = None,
+    citations: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    if workflow_type not in _WORKFLOW_DELIVERABLE_TYPES:
+        raise IdentityValidationError(f"Unsupported workflow_type '{workflow_type}'.")
+    if status not in _WORKFLOW_DELIVERABLE_STATUSES:
+        raise IdentityValidationError(f"Unsupported status '{status}'.")
+    clean_title = " ".join(str(title or "").split())[:240]
+    if not clean_title:
+        raise IdentityValidationError("Deliverable title cannot be empty.")
+
+    ws_uuid: str | None = None
+    if workspace_id is not None and str(workspace_id).strip():
+        caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+        ws_uuid = str(ws.workspace_id)
+    else:
+        caller_uuid, token = _validate_caller(caller)
+
+    verified_papers = list(_normalize_scoped_paper_uuids(caller, scoped_paper_ids))
+    clean_payload = dict(output_payload) if isinstance(output_payload, dict) else {}
+    clean_citations = [dict(c) for c in citations if isinstance(c, dict)][:50]
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="research_workflow_deliverables",
+        json_body={
+            "owner_id": caller_uuid,
+            "workspace_id": ws_uuid,
+            "workflow_type": workflow_type,
+            "title": clean_title,
+            "question": str(question or "")[:2000],
+            "status": status,
+            "scoped_paper_ids": verified_papers,
+            "output_payload": clean_payload,
+            "citations": clean_citations,
+        },
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperIdentityError("Supabase failed to return saved deliverable record.")
+    parsed = _parse_workflow_deliverable_row(rows[0], caller_uuid=caller_uuid)
+    if parsed is None:
+        raise PaperIdentityError("Supabase returned an unauthorized deliverable record.")
+    return parsed
+
+
+def list_workflow_deliverables(
+    caller: AuthenticatedCaller,
+    *,
+    workspace_id: uuid.UUID | str | None = None,
+    workflow_type: str | None = None,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    ws_uuid: str | None = None
+    if workspace_id is not None and str(workspace_id).strip():
+        caller_uuid, token, ws = _require_owned_workspace(caller, workspace_id)
+        ws_uuid = str(ws.workspace_id)
+    else:
+        caller_uuid, token = _validate_caller(caller)
+
+    params: dict[str, str] = {
+        "select": "id,owner_id,workspace_id,workflow_type,title,question,status,scoped_paper_ids,output_payload,citations,created_at,updated_at",
+        "owner_id": f"eq.{caller_uuid}",
+        "order": "updated_at.desc",
+        "limit": str(max(1, min(int(limit), 100))),
+    }
+    if ws_uuid:
+        params["workspace_id"] = f"eq.{ws_uuid}"
+    if workflow_type and workflow_type in _WORKFLOW_DELIVERABLE_TYPES:
+        params["workflow_type"] = f"eq.{workflow_type}"
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="research_workflow_deliverables",
+        params=params,
+    )
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        parsed = _parse_workflow_deliverable_row(row, caller_uuid=caller_uuid)
+        if parsed is not None:
+            results.append(parsed)
+    return results
+
+
+def get_workflow_deliverable(
+    caller: AuthenticatedCaller,
+    deliverable_id: uuid.UUID | str,
+) -> dict[str, Any]:
+    caller_uuid, token = _validate_caller(caller)
+    target_uuid = _normalize_target_uuid(deliverable_id, "deliverable_id")
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="research_workflow_deliverables",
+        params={
+            "select": "id,owner_id,workspace_id,workflow_type,title,question,status,scoped_paper_ids,output_payload,citations,created_at,updated_at",
+            "id": f"eq.{target_uuid}",
+            "owner_id": f"eq.{caller_uuid}",
+            "limit": "1",
+        },
+    )
+    if not rows:
+        raise WorkspaceResourceNotFoundError("Workflow deliverable not found.")
+    parsed = _parse_workflow_deliverable_row(rows[0], caller_uuid=caller_uuid)
+    if parsed is None:
+        raise WorkspaceResourceNotFoundError("Workflow deliverable not found.")
+    return parsed
+
+
+def delete_workflow_deliverable(
+    caller: AuthenticatedCaller,
+    deliverable_id: uuid.UUID | str,
+) -> None:
+    caller_uuid, token = _validate_caller(caller)
+    target_uuid = _normalize_target_uuid(deliverable_id, "deliverable_id")
+    _ = get_workflow_deliverable(caller, target_uuid)
+    project_url, publishable_key = _supabase_rpc_config()
+    _postgrest_request(
+        "DELETE",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="research_workflow_deliverables",
+        params={"id": f"eq.{target_uuid}", "owner_id": f"eq.{caller_uuid}"},
+        prefer="return=minimal",
+    )

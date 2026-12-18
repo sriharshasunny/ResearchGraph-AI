@@ -1,0 +1,136 @@
+"""Psycopg 3 pooled adapter for pipeline's status-store SQL surface."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import os
+import re
+from threading import Lock
+from typing import Any, Iterator
+
+_POOL: Any | None = None
+_POOL_DSN: str | None = None
+_POOL_LOCK = Lock()
+
+
+def _pool():
+    global _POOL, _POOL_DSN
+    dsn = os.getenv("SUPABASE_DB_URL", "").strip()
+    if not dsn:
+        raise RuntimeError("SUPABASE_DB_URL is required for PostgreSQL ingestion state.")
+    with _POOL_LOCK:
+        if _POOL is not None and _POOL_DSN != dsn:
+            _POOL.close()
+            _POOL = None
+        if _POOL is None:
+            try:
+                from psycopg_pool import ConnectionPool
+                from psycopg.rows import dict_row
+            except ImportError as exc:
+                raise RuntimeError("psycopg 3 with its pool extra is required for PostgreSQL ingestion state.") from exc
+            _POOL = ConnectionPool(
+                conninfo=dsn,
+                min_size=1,
+                max_size=max(1, int(os.getenv("RG_STATUS_DB_POOL_SIZE", "8"))),
+                kwargs={"prepare_threshold": None, "row_factory": dict_row},
+                open=True,
+            )
+            _POOL_DSN = dsn
+    return _POOL
+
+
+def initialize_pool() -> None:
+    pool = _pool()
+    pool.wait(timeout=10)
+    with pool.connection() as conn:
+        relations = conn.execute(
+            "SELECT "
+            "to_regclass('app_private.paper_ingestion_runtime_state') AS runtime_state, "
+            "to_regclass('app_private.paper_ingestion_runtime_aliases') AS runtime_aliases"
+        ).fetchone()
+        missing = [
+            name
+            for name, relation in (
+                ("app_private.paper_ingestion_runtime_state", relations["runtime_state"]),
+                ("app_private.paper_ingestion_runtime_aliases", relations["runtime_aliases"]),
+            )
+            if relation is None
+        ]
+        if missing:
+            raise RuntimeError(
+                "Required PostgreSQL ingestion migration relation(s) are missing: "
+                + ", ".join(missing)
+                + ". Apply the matching migrations before starting the backend."
+            )
+
+
+class _CompatConnection:
+    """Translate the existing parameterized status SQL to the JSONB Postgres table."""
+
+    def __init__(self, connection: Any, *, write: bool = False):
+        self._connection = connection
+        self._write = write
+
+    @staticmethod
+    def _sql(sql: str) -> str:
+        uses_status_table = re.search(r"\bpaper_statuses\b", sql, flags=re.I) is not None
+        sql = re.sub(r"\bpaper_statuses\b", "app_private.paper_ingestion_runtime_state", sql, flags=re.I)
+        sql = re.sub(r"\bpaper_status_aliases\b", "app_private.paper_ingestion_runtime_aliases", sql, flags=re.I)
+        if uses_status_table:
+            # Only translate the legacy `data` column in status-table statements.
+            sql = re.sub(r"\bdata\b", "state", sql, flags=re.I)
+            sql = re.sub(
+                r"SELECT\s+state\s+FROM\s+app_private\.paper_ingestion_runtime_state",
+                "SELECT state::text AS data FROM app_private.paper_ingestion_runtime_state",
+                sql,
+                flags=re.I,
+            )
+            sql = re.sub(
+                r"SELECT\s+paper_id\s*,\s*state\s+FROM\s+app_private\.paper_ingestion_runtime_state",
+                "SELECT paper_id, state::text AS data FROM app_private.paper_ingestion_runtime_state",
+                sql,
+                flags=re.I,
+            )
+            sql = re.sub(
+                r"VALUES\s*\(\s*\?\s*,\s*\?\s*,\s*\?\s*,\s*CURRENT_TIMESTAMP\s*\)",
+                "VALUES(%s,%s,%s::jsonb,CURRENT_TIMESTAMP)",
+                sql,
+                flags=re.I,
+            )
+        return sql.replace("?", "%s")
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()):
+        translated = self._sql(sql)
+        if self._write and re.match(r"\s*SELECT\b", translated, re.I) and "app_private.paper_ingestion_runtime_state" in translated:
+            if not re.search(r"\bFOR\s+UPDATE\b", translated, re.I):
+                translated = translated.rstrip().rstrip(";") + " FOR UPDATE"
+        return self._connection.execute(translated, params)
+
+    def lock_keys(self, owner_id: str, paper_ids: list[str]) -> None:
+        for paper_id in sorted(set(paper_ids)):
+            key = f"{owner_id}:{paper_id}"
+            self._connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (key,),
+            )
+
+
+@contextmanager
+def readonly_connection() -> Iterator[_CompatConnection]:
+    with _pool().connection() as conn:
+        yield _CompatConnection(conn)
+
+
+@contextmanager
+def write_transaction() -> Iterator[_CompatConnection]:
+    with _pool().connection() as conn:
+        with conn.transaction():
+            yield _CompatConnection(conn, write=True)
+
+
+def close_pool() -> None:
+    global _POOL, _POOL_DSN
+    with _POOL_LOCK:
+        if _POOL is not None:
+            _POOL.close()
+            _POOL = None
+            _POOL_DSN = None

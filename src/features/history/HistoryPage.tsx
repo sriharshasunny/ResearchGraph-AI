@@ -1,390 +1,123 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, ArrowLeft, BookOpen, Clock, FileText, GitCompare, MessageSquare, Search, Trash2, Layers3 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { 
-  Clock, ArrowLeft, Search, FileText, 
-  MessageSquare, GitCompare, BookOpen, ArrowRight, Trash2,
-  RotateCcw, Activity
-} from 'lucide-react';
+import { useFeedback } from '../../context/feedbackStore';
+import { clearActivityEvents, deleteActivityEvent, listActivityEvents, type ResearchActivityEvent } from '../../services/api';
 
-interface HistoryItem {
-  id: string;
-  time: string;
-  dateGroup: 'Today' | 'Yesterday' | 'Last 7 Days' | 'Older';
-  title: string;
-  desc: string;
-  category: 'Searches' | 'Papers' | 'Chats' | 'Comparisons' | 'Reviews';
-  target: 'compare' | 'details' | 'chat' | 'search' | 'literature' | 'gaps';
-  paperId?: string;
-  query?: string;
-}
+const categories = ['All', 'workspace', 'paper', 'search', 'chat', 'research', 'organization'] as const;
+const categoryTitle: Record<string, string> = { workspace: 'Workspaces', paper: 'Papers', search: 'Searches', chat: 'Chat', research: 'Research', organization: 'Organization' };
+const iconFor = (category: string) => {
+  const cls = 'h-4 w-4';
+  if (category === 'paper') return <FileText className={`${cls} text-blue-600`} />;
+  if (category === 'chat') return <MessageSquare className={`${cls} text-emerald-600`} />;
+  if (category === 'research') return <GitCompare className={`${cls} text-violet-600`} />;
+  if (category === 'search') return <Search className={`${cls} text-cyan-600`} />;
+  if (category === 'workspace') return <Layers3 className={`${cls} text-amber-600`} />;
+  return <BookOpen className={`${cls} text-gray-500`} />;
+};
 
 export const HistoryPage: React.FC = () => {
-  const { setActivePage, setSearchQuery, setSelectedPaperId } = useApp();
-  const [filterCategory, setFilterCategory] = useState<'All' | 'Searches' | 'Papers' | 'Chats' | 'Comparisons' | 'Reviews'>('All');
-  const [searchQueryLocal, setSearchQueryLocal] = useState('');
+  const { setActivePage, setSearchQuery, setSelectedPaperId, setActiveWorkspaceId } = useApp();
+  const { confirm, notify } = useFeedback();
+  const [events, setEvents] = useState<ResearchActivityEvent[]>([]);
+  const [category, setCategory] = useState<string>('All');
+  const [search, setSearch] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const cursor = useRef<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
-  // Initial timeline data
-  const initialHistory: HistoryItem[] = [
-    {
-      id: 'h1',
-      time: '21:42',
-      dateGroup: 'Today',
-      title: 'Compared DINOv2 and MAE',
-      desc: 'Evaluated linear probe accuracy vs fine-tuning benchmarks across Vision Transformers.',
-      category: 'Comparisons',
-      target: 'compare'
-    },
-    {
-      id: 'h2',
-      time: '21:30',
-      dateGroup: 'Today',
-      title: 'Opened DINOv2 paper',
-      desc: 'Inspected empirical findings, SwiGLU FFN architecture, and KoLeo regularizer formulation.',
-      category: 'Papers',
-      target: 'details',
-      paperId: 'p3'
-    },
-    {
-      id: 'h3',
-      time: '21:12',
-      dateGroup: 'Today',
-      title: 'Asked AI about Vision Transformers',
-      desc: 'Inquired about patch projection equations and inductive bias comparisons against ConvNeXt.',
-      category: 'Chats',
-      target: 'chat'
-    },
-    {
-      id: 'h4',
-      time: '18:05',
-      dateGroup: 'Today',
-      title: 'Searched for "Self-supervised learning for plant disease detection"',
-      desc: 'Matched 14 open-access publications across arXiv and CVPR.',
-      category: 'Searches',
-      target: 'search',
-      query: 'Self-supervised learning'
-    },
-    {
-      id: 'h5',
-      time: '14:20',
-      dateGroup: 'Yesterday',
-      title: 'Generated Literature Review on RAG & Vector Retrieval',
-      desc: 'Constructed comprehensive taxonomy comparing dense retrieval with GraphRAG community summaries.',
-      category: 'Reviews',
-      target: 'literature'
-    },
-    {
-      id: 'h6',
-      time: '11:45',
-      dateGroup: 'Yesterday',
-      title: 'Opened Attention Is All You Need',
-      desc: 'Copied BibTeX citation and reviewed scaled dot-product attention equations.',
-      category: 'Papers',
-      target: 'details',
-      paperId: 'p1'
-    },
-    {
-      id: 'h7',
-      time: '09:10',
-      dateGroup: 'Last 7 Days',
-      title: 'Analyzed Research Gaps in Graph Neural Networks',
-      desc: 'Identified oversmoothing bottlenecks in deep graph message-passing layers.',
-      category: 'Reviews',
-      target: 'gaps'
-    },
-    {
-      id: 'h8',
-      time: '16:50',
-      dateGroup: 'Last 7 Days',
-      title: 'Compared DeepSeek-R1 vs OpenAI o1',
-      desc: 'Benchmarked test-time compute reinforcement learning on AIME and MATH-500.',
-      category: 'Comparisons',
-      target: 'compare'
-    },
-    {
-      id: 'h9',
-      time: '10:15',
-      dateGroup: 'Older',
-      title: 'Searched for "LoRA low-rank adaptation matrix rank r"',
-      desc: 'Explored parameter-efficient fine-tuning papers and memory complexity.',
-      category: 'Searches',
-      target: 'search',
-      query: 'LoRA low-rank adaptation'
-    }
-  ];
+  const load = useCallback(async (append = false) => {
+    setLoading(true); setError('');
+    try {
+      const result = await listActivityEvents({ limit: 50, cursor: append ? cursor.current || undefined : undefined,
+        category: category === 'All' ? undefined : category, search: search.trim() || undefined,
+        from: dateFrom || undefined, to: dateTo || undefined });
+      setEvents(previous => append ? [...previous, ...result.events] : result.events);
+      cursor.current = result.next_cursor; setHasMore(result.has_more);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load research activity.'); }
+    finally { setLoading(false); }
+  }, [category, search, dateFrom, dateTo]);
 
-  const [historyItems, setHistoryItems] = useState<HistoryItem[]>(initialHistory);
+  useEffect(() => { cursor.current = null; const timer = window.setTimeout(() => { void load(false); }, search ? 250 : 0); return () => window.clearTimeout(timer); }, [category, search, dateFrom, dateTo, load]);
 
-  // Undo Delete State
-  const [deletedItem, setDeletedItem] = useState<{ item: HistoryItem; index: number } | null>(null);
-  const [undoTimeoutId, setUndoTimeoutId] = useState<ReturnType<typeof setTimeout> | null>(null);
-
-  // Clear all confirmation modal
-  const [isClearModalOpen, setIsClearModalOpen] = useState(false);
-
-  const getCategoryIcon = (category: string) => {
-    switch (category) {
-      case 'Comparisons': return <GitCompare className="w-4 h-4 text-purple-600" />;
-      case 'Papers': return <FileText className="w-4 h-4 text-blue-600" />;
-      case 'Chats': return <MessageSquare className="w-4 h-4 text-emerald-600" />;
-      case 'Searches': return <Search className="w-4 h-4 text-cyan-600" />;
-      case 'Reviews': return <BookOpen className="w-4 h-4 text-amber-600" />;
-      default: return <Activity className="w-4 h-4 text-gray-600 dark:text-gray-300" />;
-    }
-  };
-
-  const handleDeleteItem = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const index = historyItems.findIndex(i => i.id === id);
-    if (index === -1) return;
-
-    const item = historyItems[index];
-    setHistoryItems(prev => prev.filter(i => i.id !== id));
-    setDeletedItem({ item, index });
-
-    if (undoTimeoutId) clearTimeout(undoTimeoutId);
-    const timeout = setTimeout(() => {
-      setDeletedItem(null);
-    }, 5000);
-    setUndoTimeoutId(timeout);
-  };
-
-  const handleUndoDelete = () => {
-    if (!deletedItem) return;
-    setHistoryItems(prev => {
-      const copy = [...prev];
-      copy.splice(deletedItem.index, 0, deletedItem.item);
-      return copy;
+  const groups = useMemo(() => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const yesterday = new Date(today); yesterday.setDate(today.getDate() - 1);
+    const week = new Date(today); week.setDate(today.getDate() - 7);
+    const grouped = new Map<string, ResearchActivityEvent[]>();
+    events.forEach(event => {
+      const date = new Date(event.created_at); const day = new Date(date); day.setHours(0, 0, 0, 0);
+      const key = day >= today ? 'Today' : day >= yesterday ? 'Yesterday' : date >= week ? 'Last 7 days' : 'Older';
+      grouped.set(key, [...(grouped.get(key) || []), event]);
     });
-    setDeletedItem(null);
-    if (undoTimeoutId) clearTimeout(undoTimeoutId);
+    return [...grouped.entries()];
+  }, [events]);
+
+  const remove = async (id: string) => {
+    setBusy(true); setError('');
+    try { await deleteActivityEvent(id); setEvents(items => items.filter(item => item.id !== id)); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not remove activity.'); }
+    finally { setBusy(false); }
   };
-
-  const handleClearAll = () => {
-    setHistoryItems([]);
-    setIsClearModalOpen(false);
+  const clear = async () => {
+    await confirm({
+      title: 'Clear research activity history?',
+      description: 'This removes timeline events only. Your papers, workspaces, sessions, and messages will remain.',
+      confirmLabel: 'Clear history',
+      variant: 'destructive',
+      onConfirm: async () => {
+        setBusy(true); setError('');
+        try {
+          await clearActivityEvents();
+          setEvents([]); cursor.current = null; setHasMore(false);
+          notify({ type: 'success', title: 'Activity history cleared', description: 'Your research timeline is now empty.' });
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : 'Could not clear activity.';
+          setError(message);
+          throw cause;
+        } finally { setBusy(false); }
+      },
+    });
   };
-
-  const handleResume = (item: HistoryItem, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (item.paperId) setSelectedPaperId(item.paperId);
-    if (item.query) setSearchQuery(item.query);
-    setActivePage(item.target);
+  const navigate = (event: ResearchActivityEvent) => {
+    if (event.paper_id) { setSelectedPaperId(event.paper_id); setActivePage('details'); }
+    else if (event.workspace_id) { setActiveWorkspaceId(event.workspace_id); setActivePage('workspace'); }
+    else if (event.session_id) { sessionStorage.setItem('researchgraph.resumeSessionId', event.session_id); setActivePage('chat'); }
+    else if (event.event_type === 'paper_search_performed' && typeof event.metadata.query === 'string') { setSearchQuery(event.metadata.query); setActivePage('search'); }
   };
+  const summaries = useMemo(() => ({ total: events.length, papers: events.filter(e => e.category === 'paper' && ['paper_uploaded', 'paper_imported', 'paper_added_to_workspace'].includes(e.event_type)).length,
+    workspaces: events.filter(e => e.event_type === 'workspace_created').length,
+    sessions: events.filter(e => e.category === 'chat' && e.event_type === 'research_session_created').length }), [events]);
 
-  // Filter items
-  const filteredItems = historyItems.filter(item => {
-    if (filterCategory !== 'All' && item.category !== filterCategory) return false;
-    if (searchQueryLocal.trim()) {
-      const q = searchQueryLocal.toLowerCase();
-      const matchTitle = item.title.toLowerCase().includes(q);
-      const matchDesc = item.desc.toLowerCase().includes(q);
-      if (!matchTitle && !matchDesc) return false;
-    }
-    return true;
-  });
-
-  // Group by day
-  type DateGroupKey = 'Today' | 'Yesterday' | 'Last 7 Days' | 'Older';
-  const rawGroups: Array<{ key: DateGroupKey; label: string; items: HistoryItem[] }> = [
-    { key: 'Today', label: 'Today', items: filteredItems.filter(i => i.dateGroup === 'Today') },
-    { key: 'Yesterday', label: 'Yesterday', items: filteredItems.filter(i => i.dateGroup === 'Yesterday') },
-    { key: 'Last 7 Days', label: 'Last 7 Days', items: filteredItems.filter(i => i.dateGroup === 'Last 7 Days') },
-    { key: 'Older', label: 'Older Activity', items: filteredItems.filter(i => i.dateGroup === 'Older') },
-  ];
-  const groups = rawGroups.filter(g => g.items.length > 0);
-
-  return (
-    <div className="relative w-full min-h-[calc(100vh-60px)] overflow-x-hidden p-4 sm:p-6 lg:p-8 pb-24 bg-transparent">
-      <div className="max-w-[1040px] mx-auto space-y-6">
-
-        {/* ── HEADER ── */}
-        <div className="bg-white dark:bg-[#111D35] rounded-2xl p-6 border border-gray-200 dark:border-white/[0.06] shadow-sm space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <button
-                onClick={() => setActivePage('dashboard')}
-                className="p-2 rounded-xl text-gray-400 hover:text-gray-900 dark:text-white hover:bg-gray-100 transition-colors"
-                title="Return to Home"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-              <div>
-                <h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-white tracking-tight flex items-center gap-2">
-                  <Clock className="w-5 h-5 text-blue-600" />
-                  Research Activity History
-                </h1>
-                <p className="text-[13px] text-gray-500 dark:text-gray-400 mt-0.5">
-                  Daily timeline of your academic queries, opened papers, comparisons, and synthesized reviews.
-                </p>
-              </div>
-            </div>
-
-            {historyItems.length > 0 && (
-              <button
-                onClick={() => setIsClearModalOpen(true)}
-                className="text-gray-500 dark:text-gray-400 hover:text-red-600 px-3 py-1.5 rounded-xl hover:bg-red-50 text-[12px] font-semibold flex items-center gap-1.5 transition-colors border border-gray-200 dark:border-white/[0.06] hover:border-red-200"
-                title="Clear all activity history"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>Clear All</span>
-              </button>
-            )}
+  return <main className="w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24">
+    <div className="max-w-[1420px] mx-auto space-y-5">
+      <header className="rg-glass-elevated rounded-2xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3"><button onClick={() => setActivePage('dashboard')} className="p-2 rounded-xl hover:bg-gray-100 dark:hover:bg-white/10" aria-label="Back"><ArrowLeft className="w-4 h-4" /></button>
+            <div><h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-2"><Clock className="w-5 h-5 text-blue-600" />Research Activity</h1><p className="text-sm text-gray-500 dark:text-gray-400 mt-1">A timeline of actions recorded in your research workspace.</p></div>
           </div>
-
-          {/* Search & Categories Filter */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-gray-100 dark:border-white/[0.04]">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Search history by keyword or topic..."
-                value={searchQueryLocal}
-                onChange={(e) => setSearchQueryLocal(e.target.value)}
-                className="w-full pl-9 pr-3 py-1.5 text-[13px] bg-gray-50 dark:bg-white/[0.04] focus:bg-white dark:bg-[#111D35] border border-gray-200 dark:border-white/[0.06] rounded-xl focus:outline-none focus:border-blue-500 transition-colors"
-              />
-            </div>
-
-            <div className="flex items-center gap-1.5 flex-wrap text-[12px]">
-              {(['All', 'Searches', 'Papers', 'Chats', 'Comparisons', 'Reviews'] as const).map(cat => (
-                <button
-                  key={cat}
-                  onClick={() => setFilterCategory(cat)}
-                  className={`px-3 py-1 rounded-xl font-semibold transition-all ${
-                    filterCategory === cat
-                      ? 'bg-blue-50 text-blue-700 shadow-xs'
-                      : 'text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:text-white hover:bg-gray-100'
-                  }`}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-          </div>
+          {events.length > 0 && <button disabled={busy} onClick={() => void clear()} className="inline-flex items-center gap-2 rounded-xl border border-red-200 px-3 py-2 text-sm font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"><Trash2 className="w-4 h-4" />Clear history</button>}
         </div>
-
-        {/* ── DAILY GROUPED TIMELINE ── */}
-        {groups.length === 0 ? (
-          <div className="bg-white dark:bg-[#111D35] rounded-2xl p-12 border border-gray-200 dark:border-white/[0.06] text-center space-y-3">
-            <Clock className="w-8 h-8 text-gray-400 mx-auto" />
-            <h3 className="text-base font-bold text-gray-800">No activity history found</h3>
-            <p className="text-[13px] text-gray-500 dark:text-gray-400">
-              {searchQueryLocal ? 'No results matched your search term.' : 'Your research interactions will appear here.'}
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-6">
-            {groups.map((group) => (
-              <div key={group.key} className="space-y-2">
-                <div className="flex items-center gap-2 px-1">
-                  <span className="text-[12px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 font-mono">
-                    {group.label}
-                  </span>
-                  <div className="flex-1 h-px bg-gray-200" />
-                  <span className="text-[11px] font-semibold text-gray-400">
-                    {group.items.length} {group.items.length === 1 ? 'event' : 'events'}
-                  </span>
-                </div>
-
-                <div className="bg-white dark:bg-[#111D35] rounded-2xl border border-gray-200 dark:border-white/[0.06] shadow-sm divide-y divide-gray-100 overflow-hidden">
-                  {group.items.map((item) => (
-                    <div
-                      key={item.id}
-                      onClick={(e) => handleResume(item, e)}
-                      className="p-4 sm:p-5 hover:bg-gray-50 dark:bg-white/[0.04]/80 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-4 group"
-                    >
-                      <div className="flex items-start gap-3.5 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-gray-50 dark:bg-white/[0.04] border border-gray-100 dark:border-white/[0.04] flex items-center justify-center shrink-0 mt-0.5">
-                          {getCategoryIcon(item.category)}
-                        </div>
-
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-mono font-bold text-gray-400 bg-gray-100 px-2 py-0.5 rounded">
-                              {item.time}
-                            </span>
-                            <span className="text-[11px] font-bold text-blue-600">
-                              {item.category}
-                            </span>
-                          </div>
-
-                          <h3 className="text-[14px] sm:text-[15px] font-bold text-gray-900 dark:text-white group-hover:text-blue-600 transition-colors leading-snug">
-                            {item.title}
-                          </h3>
-
-                          <p className="text-[12px] sm:text-[13px] text-gray-500 dark:text-gray-400 leading-relaxed max-w-2xl">
-                            {item.desc}
-                          </p>
-                        </div>
-                      </div>
-
-                      {/* Prominent High-Contrast Resume Button & Delete on Hover */}
-                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                        <button
-                          onClick={(e) => handleDeleteItem(item.id, e)}
-                          className="opacity-0 group-hover:opacity-100 p-2 text-gray-400 hover:text-red-600 rounded-xl hover:bg-red-50 transition-all"
-                          title="Remove item from timeline"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-
-                        <button
-                          onClick={(e) => handleResume(item, e)}
-                          className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-[12px] flex items-center gap-1.5 shadow-xs transition-colors"
-                        >
-                          <span>Resume</span>
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-      </div>
-
-      {/* ── UNDO DELETE TOAST ── */}
-      {deletedItem && (
-        <div className="fixed bottom-6 right-6 z-50 bg-gray-900 text-white px-4 py-3 rounded-2xl shadow-2xl text-[13px] flex items-center gap-3">
-          <span>Activity removed from history.</span>
-          <button
-            onClick={handleUndoDelete}
-            className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-[12px] flex items-center gap-1 transition-colors"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Undo</span>
-          </button>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {[['Activities loaded', summaries.total], ['Papers loaded', summaries.papers], ['Workspaces loaded', summaries.workspaces], ['Sessions loaded', summaries.sessions]].map(([label, count]) => <div key={label} className="rounded-xl border border-gray-200/70 dark:border-white/10 p-3"><div className="text-xs text-gray-500">{label}</div><div className="text-xl font-bold text-gray-900 dark:text-white">{count}</div></div>)}
         </div>
-      )}
-
-      {/* ── CLEAR ALL CONFIRMATION MODAL ── */}
-      {isClearModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#111D35] rounded-3xl max-w-sm w-full border border-gray-200 dark:border-white/[0.06] shadow-2xl p-6 space-y-4">
-            <h3 className="text-[16px] font-bold text-gray-900 dark:text-white">Clear entire research timeline?</h3>
-            <p className="text-[13px] text-gray-500 dark:text-gray-400">
-              All history logs, search traces, comparison sessions, and review records will be permanently removed.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                onClick={() => setIsClearModalOpen(false)}
-                className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 dark:text-gray-200 text-[12px] font-semibold transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleClearAll}
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-[12px] font-semibold transition-colors shadow-sm"
-              >
-                Clear All
-              </button>
-            </div>
-          </div>
+        <div className="flex flex-col lg:flex-row gap-3 lg:items-center">
+          <label className="relative flex-1"><Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search activity" className="w-full pl-9 pr-3 py-2 rounded-xl bg-white/70 dark:bg-white/5 border border-gray-200 dark:border-white/10 text-sm" /></label>
+          <div className="flex items-center gap-2 text-xs text-gray-500"><input aria-label="From date" type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)} className="rounded-lg border border-gray-200 bg-white/70 px-2 py-2 dark:border-white/10 dark:bg-white/5" /><span>to</span><input aria-label="To date" type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} className="rounded-lg border border-gray-200 bg-white/70 px-2 py-2 dark:border-white/10 dark:bg-white/5" /></div>
+          <div className="flex gap-1 overflow-x-auto">{categories.map(item => <button key={item} onClick={() => setCategory(item)} className={`px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap ${category === item ? 'bg-blue-600 text-white' : 'hover:bg-gray-100 dark:hover:bg-white/10 text-gray-600 dark:text-gray-300'}`}>{item === 'All' ? item : categoryTitle[item]}</button>)}</div>
         </div>
-      )}
-
+      </header>
+      {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
+      {loading && events.length === 0 ? <div className="rg-glass rounded-2xl p-8 text-sm text-gray-500">Loading activity…</div> : groups.length === 0 ? <div className="rg-glass rounded-2xl p-12 text-center"><Activity className="w-8 h-8 text-gray-400 mx-auto mb-3" /><h2 className="font-semibold text-gray-900 dark:text-white">{search ? 'No matching activity' : 'No activity yet'}</h2><p className="mt-1 text-sm text-gray-500">Completed research actions will appear here.</p></div> : <div className="space-y-5">{groups.map(([group, rows]) => <section key={group}><h2 className="px-1 mb-2 text-xs font-bold uppercase tracking-wider text-gray-500">{group}</h2><div className="rg-glass rounded-2xl divide-y divide-gray-200/60 dark:divide-white/10 overflow-hidden">{rows.map(event => {
+        const deleted = event.event_type === 'research_session_deleted' || event.event_type === 'workspace_deleted' || event.event_type === 'paper_removed_from_workspace';
+        const canNavigate = !deleted && Boolean(event.paper_id || event.workspace_id || event.session_id || (event.event_type === 'paper_search_performed' && event.metadata.query));
+        return <article key={event.id} className="p-4 flex items-start gap-3"><div className="h-9 w-9 rounded-xl bg-gray-100 dark:bg-white/5 flex items-center justify-center shrink-0">{iconFor(event.category)}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold text-sm text-gray-900 dark:text-white">{event.title}</h3><span className="text-[11px] text-gray-500">{categoryTitle[event.category] || event.category}</span>{event.status && <span className="text-[11px] text-gray-500">{event.status}</span>}</div>{event.description && <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">{event.description}</p>}{deleted && <p className="mt-1 text-xs text-gray-400">This item is no longer available.</p>}<time className="block mt-1 text-xs text-gray-400" dateTime={event.created_at}>{new Date(event.created_at).toLocaleString()}</time></div><div className="flex gap-1 shrink-0">{canNavigate && <button onClick={() => navigate(event)} className="rounded-lg px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-500/10">Open</button>}<button disabled={busy} onClick={() => void remove(event.id)} className="p-2 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-50" title="Remove event" aria-label="Remove activity"><Trash2 className="w-4 h-4" /></button></div></article>;
+      })}</div></section>)}</div>}
+      {hasMore && <div className="text-center"><button disabled={loading} onClick={() => void load(true)} className="rounded-xl border border-gray-200 dark:border-white/10 px-4 py-2 text-sm font-semibold disabled:opacity-50">{loading ? 'Loading…' : 'Load more'}</button></div>}
     </div>
-  );
+  </main>;
 };
