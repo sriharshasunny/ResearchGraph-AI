@@ -80,7 +80,7 @@ def test_concurrent_missing_row_claim_and_stale_worker_fencing(postgres_status_t
             provider_metadata={"id": paper_id, "title": "Synthetic integration fixture"},
             legacy_keys=(f"legacy:{paper_id}",),
             lease_seconds=30.0,
-        )[0]
+        )
 
     try:
         with ThreadPoolExecutor(max_workers=6) as executor:
