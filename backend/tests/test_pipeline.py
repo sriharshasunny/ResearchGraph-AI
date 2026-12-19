@@ -444,8 +444,10 @@ def test_legacy_chroma_environment_does_not_control_vector_store(monkeypatch):
     monkeypatch.setenv("CHROMA_API_KEY", "stale-legacy-value")
     monkeypatch.delenv("CHROMA_TENANT", raising=False)
     monkeypatch.delenv("CHROMA_DATABASE", raising=False)
-    assert pipeline.load_settings().chroma_api_key_set is True
+    settings = pipeline.load_settings()
+    assert settings.gemini_embedding_dimension == 768
     assert pipeline.validate_runtime_configuration().app_env in {"test", "development"}
+    assert not hasattr(settings, "chroma_api_key_set")
 
 def test_neo4j_scoped_keys_and_write_provenance(monkeypatch):
     assert pipeline._scoped_graph_key(USER_A, "Author", "author-123") != pipeline._scoped_graph_key(USER_B, "Author", "author-123")
