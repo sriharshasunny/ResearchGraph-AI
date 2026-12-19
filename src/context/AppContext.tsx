@@ -101,6 +101,7 @@ interface AppContextType {
   setPaperNote: (id: string, note: string) => void;
   comparisonPaperIds: string[];
   toggleComparisonPaper: (id: string) => void;
+  setComparisonPaperIds: (ids: string[]) => void;
   clearComparison: () => void;
   activeProject: string;
   setActiveProject: (p: string) => void;
@@ -1393,6 +1394,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   }, [updateWorkspace]);
 
+  const setComparisonPaperIds = useCallback((ids: string[]) => {
+    updateWorkspace((prev) => ({ ...prev, comparisonPaperIds: Array.from(new Set(ids)).slice(0, 10) }));
+  }, [updateWorkspace]);
+
   const clearComparison = useCallback(() => {
     updateWorkspace((prev) => ({ ...prev, comparisonPaperIds: [] }));
   }, [updateWorkspace]);
@@ -1454,6 +1459,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setPaperNote,
         comparisonPaperIds: effectiveWorkspace.comparisonPaperIds,
         toggleComparisonPaper,
+        setComparisonPaperIds,
         clearComparison,
         activeProject: activeWorkspace.name || effectiveWorkspace.activeProject,
         setActiveProject,

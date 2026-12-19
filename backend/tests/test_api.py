@@ -1733,7 +1733,23 @@ def test_workspace_authorization_and_rag_graph_compare_endpoints(monkeypatch, si
             "graph_evidence": [],
         },
     )
-    cmp_res = client.post("/api/compare", json={"workspace_id": str(ws_uuid)})
+    monkeypatch.setattr(
+        main,
+        "get_owned_workspace",
+        lambda caller, wid: None if str(wid) == str(foreign_ws_uuid) else ws_rec,
+    )
+    monkeypatch.setattr(
+        main,
+        "list_workspace_paper_uuids",
+        lambda caller, wid: (str(p1_uuid), str(p2_uuid)),
+    )
+    # Empty paper_ids must NOT silently substitute all workspace papers
+    assert client.post("/api/compare", json={"workspace_id": str(ws_uuid)}).status_code == 422
+
+    cmp_res = client.post(
+        "/api/compare",
+        json={"workspace_id": str(ws_uuid), "paper_ids": [str(p1_uuid), str(p2_uuid)]},
+    )
     assert cmp_res.status_code == 200
     assert cmp_res.json()["paper_ids"] == [str(p1_uuid), str(p2_uuid)]
     assert cmp_res.json()["shared_connections"][0]["entity"] == "GraphRAG"
@@ -2180,3 +2196,112 @@ def test_paper_summary_and_graph_rebuild_enforce_ownership_and_return_results(si
         assert client.post(f"/api/papers/{paper_uuid}/graph/rebuild").status_code == 403
     finally:
         main.app.dependency_overrides.pop(main.get_authenticated_caller, None)
+def test_compare_explicit_selection_duplicates_and_workspace_isolation(monkeypatch, signed_in_user):
+    import uuid
+    from backend import paper_identity
+
+    ws_uuid = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    p1 = uuid.UUID("11111111-1111-4111-8111-111111111111")
+    p2 = uuid.UUID("22222222-2222-4222-8222-222222222222")
+    p3 = uuid.UUID("33333333-3333-4333-8333-333333333333")
+    outside_ws_paper = uuid.UUID("44444444-4444-4444-8444-444444444444")
+    foreign_paper = uuid.UUID("99999999-9999-4999-8999-999999999999")
+    owned_set = {str(p1), str(p2), str(p3), str(outside_ws_paper)}
+
+    ws_rec = paper_identity.WorkspaceRecord(
+        workspace_id=ws_uuid,
+        owner_id=uuid.UUID(TEST_USER_ID),
+        name="Compare Test WS",
+        description="",
+    )
+    monkeypatch.setattr(
+        main,
+        "get_owned_workspace",
+        lambda caller, wid: ws_rec if str(wid) == str(ws_uuid) else None,
+    )
+    monkeypatch.setattr(
+        main,
+        "list_workspace_paper_uuids",
+        lambda caller, wid: (str(p1), str(p2), str(p3)),
+    )
+    monkeypatch.setattr(
+        main,
+        "get_owned_paper",
+        lambda caller, pid: (
+            paper_identity.StoredPaperRecord(
+                paper_id=uuid.UUID(str(pid)),
+                owner_id=uuid.UUID(TEST_USER_ID),
+                title="Owned Paper",
+            )
+            if str(pid) in owned_set
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "lookup_paper_ids_by_identifiers",
+        lambda caller, identifiers: (
+            paper_identity.PaperLookupResult(paper_id=p1, identifiers=tuple(identifiers), matched_identifiers=tuple(identifiers))
+            if identifiers and identifiers[0].identifier_type == "doi" and identifiers[0].normalized_value == "10.1000/paper-one"
+            else None
+        ),
+    )
+    captured: list[list[str]] = []
+    monkeypatch.setattr(
+        main,
+        "run_compare_papers",
+        lambda owner_id, pids, focus_question=None, include_synthesis=True: (
+            captured.append(list(pids))
+            or {
+                "answer_type": "retrieval_only",
+                "paper_ids": list(pids),
+                "papers": [],
+                "matrix": {},
+                "summary": {"recommendation": "ok", "key_conflicts": "", "connections_narrative": ""},
+                "shared_connections": [],
+                "connections_graph": {"nodes": [], "edges": [], "indexed": False, "graph_consistent": True},
+                "citations": [],
+                "graph_evidence": [],
+            }
+        ),
+    )
+
+    # 1. Comparing two distinct authorized papers succeeds
+    ok = client.post("/api/compare", json={"paper_ids": [str(p1), str(p2)]})
+    assert ok.status_code == 200
+    assert ok.json()["paper_ids"] == [str(p1), str(p2)]
+
+    # 2. Duplicate canonical IDs return HTTP 409
+    dup_uuid = client.post("/api/compare", json={"paper_ids": [str(p1), str(p1)]})
+    assert dup_uuid.status_code == 409
+    assert "selected more than once" in dup_uuid.json()["detail"].lower()
+
+    # 3. Two different aliases resolving to the same canonical paper return HTTP 409
+    dup_alias = client.post("/api/compare", json={"paper_ids": [str(p1), "https://doi.org/10.1000/PAPER-ONE"]})
+    assert dup_alias.status_code == 409
+    assert "selected more than once" in dup_alias.json()["detail"].lower()
+
+    # 4. Workspace comparison uses ONLY explicitly selected IDs, NOT all 3 workspace papers
+    ws_ok = client.post(
+        "/api/compare",
+        json={"workspace_id": str(ws_uuid), "paper_ids": [str(p1), str(p3)]},
+    )
+    assert ws_ok.status_code == 200
+    assert ws_ok.json()["paper_ids"] == [str(p1), str(p3)]
+    assert captured[-1] == [str(p1), str(p3)]
+
+    # 5. Papers outside the specified workspace are rejected with HTTP 403
+    out_ws = client.post(
+        "/api/compare",
+        json={"workspace_id": str(ws_uuid), "paper_ids": [str(p1), str(outside_ws_paper)]},
+    )
+    assert out_ws.status_code == 403
+
+    # 6. Cross-user paper access remains rejected with HTTP 404
+    cross_user = client.post("/api/compare", json={"paper_ids": [str(p1), str(foreign_paper)]})
+    assert cross_user.status_code == 404
+
+    # 7. Ten-paper maximum remains enforced with HTTP 422
+    eleven = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(1, 12)]
+    too_many = client.post("/api/compare", json={"paper_ids": eleven})
+    assert too_many.status_code == 422

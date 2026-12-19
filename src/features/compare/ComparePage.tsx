@@ -7,15 +7,17 @@ import {
   MessageSquare, Network, Plus, RefreshCw, Search, Sparkles, X,
 } from 'lucide-react';
 import {
-  buildComparisonCacheKey, citationsForPaper, COMPARISON_ASPECTS, escapeMarkdownCell,
-  isObviousImageAsset,
+  areSamePaper, BACKEND_DUPLICATE_MESSAGE, buildComparisonCacheKey, citationsForPaper,
+  COMPARISON_ASPECTS, DUPLICATE_SELECTION_MESSAGE, escapeMarkdownCell,
+  formatCompareApiError, getInitialComparisonSelection, hasDuplicatePaperIdentities,
+  isObviousImageAsset, resolveExplicitComparisonSelection, SELECT_ONE_MORE_MESSAGE,
 } from './compareUtils';
 
 const comparisonCache = new Map<string, CompareResponse>();
 
 export const ComparePage: React.FC = () => {
   const {
-    comparisonPaperIds, toggleComparisonPaper, allPapers, activeWorkspace, activeWorkspacePapers,
+    comparisonPaperIds, setComparisonPaperIds, allPapers, activeWorkspace, activeWorkspacePapers,
     setActivePage, setSearchQuery, setSelectedPaperId,
   } = useApp();
   const { user } = useAuth();
@@ -33,19 +35,78 @@ export const ComparePage: React.FC = () => {
   const [synthesisError, setSynthesisError] = useState<string | null>(null);
   const [inspectedCitation, setInspectedCitation] = useState<RagCitation | null>(null);
   const [saveCmpNotice, setSaveCmpNotice] = useState<string | null>(null);
+  const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
+  const initializedWorkspaceRef = useRef<string | null>(null);
   const evidenceAbort = useRef<AbortController | null>(null);
   const evidenceRequestKey = useRef('');
   const synthesisAbort = useRef<AbortController | null>(null);
   const retrievalSequence = useRef(0);
 
-  const sourcePapers = comparisonPaperIds.length >= 2
-    ? allPapers.filter(paper => comparisonPaperIds.includes(paper.id))
-    : activeWorkspacePapers.length >= 2
-      ? activeWorkspacePapers
-      : allPapers.slice(0, Math.min(3, allPapers.length));
-  const selectedPapers = sourcePapers.filter(paper => !isObviousImageAsset(paper)).slice(0, 10);
-  const selectedIdsKey = selectedPapers.map(paper => paper.id).join('|');
   const workspaceKey = activeWorkspace.id || 'no-workspace';
+
+  // Initialize default selections once per workspace when entering Compare with no explicit selection.
+  // Never restore defaults after the user manually removes papers.
+  useEffect(() => {
+    if (initializedWorkspaceRef.current === workspaceKey) return;
+    initializedWorkspaceRef.current = workspaceKey;
+    if (comparisonPaperIds.length > 0) {
+      const { papers: deduped, duplicateCount } = resolveExplicitComparisonSelection(comparisonPaperIds, allPapers);
+      if (duplicateCount > 0) {
+        setComparisonPaperIds(deduped.map(paper => paper.id));
+        setSelectionNotice(DUPLICATE_SELECTION_MESSAGE);
+      }
+      return;
+    }
+    const defaults = getInitialComparisonSelection(activeWorkspacePapers, allPapers);
+    if (defaults.length > 0) {
+      setComparisonPaperIds(defaults);
+    }
+  }, [activeWorkspacePapers, allPapers, comparisonPaperIds, setComparisonPaperIds, workspaceKey]);
+
+  const { papers: selectedPapers, duplicateCount: staleDuplicateCount } = useMemo(
+    () => resolveExplicitComparisonSelection(comparisonPaperIds, allPapers),
+    [allPapers, comparisonPaperIds],
+  );
+  const hasDuplicateSelection = staleDuplicateCount > 0 || hasDuplicatePaperIdentities(selectedPapers);
+  const selectedIdsKey = selectedPapers.map(paper => paper.id).join('|');
+
+  // Safely normalize stale persisted duplicate selections without replacing distinct choices.
+  useEffect(() => {
+    if (staleDuplicateCount > 0) {
+      setComparisonPaperIds(selectedPapers.map(paper => paper.id));
+      setSelectionNotice(DUPLICATE_SELECTION_MESSAGE);
+    }
+  }, [selectedPapers, setComparisonPaperIds, staleDuplicateCount]);
+
+  const handleRemovePaper = useCallback((paperId: string) => {
+    const target = allPapers.find(paper => paper.id === paperId);
+    const nextIds = comparisonPaperIds.filter(id => {
+      if (id === paperId) return false;
+      if (!target) return true;
+      const item = allPapers.find(paper => paper.id === id);
+      return !(item && areSamePaper(item, target));
+    });
+    setComparisonPaperIds(nextIds);
+    setBaselineId(prev => (prev === paperId ? null : prev));
+    setSelectionNotice(null);
+    setRetrievalError(null);
+  }, [allPapers, comparisonPaperIds, setComparisonPaperIds]);
+
+  const handleAddPaper = useCallback((paperId: string) => {
+    const candidate = allPapers.find(paper => paper.id === paperId);
+    if (!candidate || isObviousImageAsset(candidate)) return;
+    if (selectedPapers.some(existing => areSamePaper(existing, candidate))) {
+      setSelectionNotice(DUPLICATE_SELECTION_MESSAGE);
+      return;
+    }
+    if (selectedPapers.length >= 10) {
+      setSelectionNotice('You can compare up to 10 unique papers at a time. Remove a paper to add another.');
+      return;
+    }
+    setComparisonPaperIds([...selectedPapers.map(paper => paper.id), candidate.id]);
+    setSelectionNotice(null);
+    setRetrievalError(null);
+  }, [allPapers, selectedPapers, setComparisonPaperIds]);
   const cacheKey = buildComparisonCacheKey(user?.id, workspaceKey, selectedPapers.map(paper => paper.id), appliedFocus);
   const activeWorkspaceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id)
     && activeWorkspace.isBackendSynced ? activeWorkspace.id : undefined;
@@ -53,6 +114,10 @@ export const ComparePage: React.FC = () => {
   const requestEvidence = useCallback(async (force = false) => {
     const paperIds = selectedIdsKey ? selectedIdsKey.split('|') : [];
     if (paperIds.length < 2) return;
+    if (hasDuplicateSelection) {
+      setRetrievalError(BACKEND_DUPLICATE_MESSAGE);
+      return;
+    }
     const requestKey = buildComparisonCacheKey(user?.id, workspaceKey, paperIds, appliedFocus);
     if (!force && evidenceRequestKey.current === requestKey && evidenceAbort.current && !evidenceAbort.current.signal.aborted) return;
     if (!force) {
@@ -91,7 +156,7 @@ export const ComparePage: React.FC = () => {
       }
     } catch (error) {
       if (!controller.signal.aborted && sequence === retrievalSequence.current) {
-        setRetrievalError(error instanceof Error ? error.message : 'Comparison evidence could not be loaded.');
+        setRetrievalError(formatCompareApiError(error));
       }
     } finally {
       if (!controller.signal.aborted && sequence === retrievalSequence.current) {
@@ -99,7 +164,7 @@ export const ComparePage: React.FC = () => {
         evidenceRequestKey.current = '';
       }
     }
-  }, [activeWorkspaceId, appliedFocus, selectedIdsKey, user?.id, workspaceKey]);
+  }, [activeWorkspaceId, appliedFocus, hasDuplicateSelection, selectedIdsKey, user?.id, workspaceKey]);
 
   useEffect(() => {
     if (selectedPapers.length < 2) {
@@ -152,7 +217,7 @@ export const ComparePage: React.FC = () => {
         if (result.synthesis_status !== 'complete') setSynthesisError('AI synthesis is unavailable. Retrieved evidence and the full comparison remain ready.');
       }
     } catch (error) {
-      if (!controller.signal.aborted) setSynthesisError(error instanceof Error ? error.message : 'AI synthesis could not be generated.');
+      if (!controller.signal.aborted) setSynthesisError(formatCompareApiError(error));
     } finally {
       if (!controller.signal.aborted) setSynthesisLoading(false);
     }
@@ -182,12 +247,22 @@ export const ComparePage: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const candidatePapersToAdd = allPapers.filter(paper => {
-    if (selectedPapers.some(selected => selected.id === paper.id) || isObviousImageAsset(paper)) return false;
-    if (!addSearchQuery.trim()) return true;
-    const query = addSearchQuery.toLowerCase();
-    return paper.title.toLowerCase().includes(query) || paper.authors.some(author => author.toLowerCase().includes(query));
-  });
+  const candidatePapersToAdd = allPapers
+    .filter(paper => {
+      if (isObviousImageAsset(paper)) return false;
+      if (!addSearchQuery.trim()) return true;
+      const query = addSearchQuery.toLowerCase();
+      return (
+        paper.title.toLowerCase().includes(query)
+        || paper.authors.some(author => author.toLowerCase().includes(query))
+        || (paper.doi || '').toLowerCase().includes(query)
+      );
+    })
+    .map(paper => ({
+      paper,
+      alreadySelected: selectedPapers.some(selected => areSamePaper(selected, paper)),
+      exactMatch: selectedPapers.some(selected => selected.id === paper.id),
+    }));
 
   const visibleAspects = COMPARISON_ASPECTS.filter(aspect => !showDiffOnly || hasDifferencesInRow(aspect.key));
   const synthesis = activeCompareResult?.synthesis;
@@ -240,19 +315,105 @@ export const ComparePage: React.FC = () => {
             <button type="submit" disabled={retrievalLoading || selectedPapers.length < 2} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Apply focus</button>
           </form>
 
+          {selectionNotice && (
+            <div role="alert" className="flex items-start justify-between gap-3 rounded-xl border border-amber-300/70 bg-amber-50/90 px-4 py-2.5 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200">
+              <span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4 shrink-0" />{selectionNotice}</span>
+              <button type="button" onClick={() => setSelectionNotice(null)} className="rounded p-0.5 hover:bg-amber-200/60 dark:hover:bg-amber-900/60" aria-label="Dismiss selection notice"><X className="h-3.5 w-3.5" /></button>
+            </div>
+          )}
+
+          {selectedPapers.length > 0 && (
+            <div className="space-y-2 border-t border-gray-200/70 pt-4 dark:border-white/10" aria-label="Selected papers for comparison">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                  Selected papers ({selectedPapers.length}/10 unique)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => { setComparisonPaperIds([]); setBaselineId(null); setSelectionNotice(null); setRetrievalError(null); }}
+                  className="text-xs font-medium text-gray-500 hover:text-rose-600 dark:text-gray-400 dark:hover:text-rose-400"
+                >
+                  Clear all
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {selectedPapers.map(paper => (
+                  <span
+                    key={paper.id}
+                    className="inline-flex max-w-full items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-3 py-1.5 text-xs font-medium text-blue-950 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-100"
+                  >
+                    <span className="truncate max-w-[320px]" title={paper.title}>{paper.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemovePaper(paper.id)}
+                      className="shrink-0 rounded-full p-0.5 text-blue-700 hover:bg-rose-100 hover:text-rose-700 dark:text-blue-300 dark:hover:bg-rose-900/50 dark:hover:text-rose-200"
+                      aria-label={`Remove ${paper.title} from comparison`}
+                      title="Remove paper from comparison"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {isAddOpen && (
             <div className="space-y-3 border-t border-gray-200/70 pt-4 dark:border-white/10">
               <div className="relative max-w-lg"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" /><input value={addSearchQuery} onChange={event => setAddSearchQuery(event.target.value)} placeholder="Filter workspace papers to add" className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-3 text-sm dark:border-white/10 dark:bg-white/[0.04]" /></div>
               <div className="flex flex-wrap gap-2">
-                {candidatePapersToAdd.map(paper => <button key={paper.id} onClick={() => toggleComparisonPaper(paper.id)} className="rounded-lg border border-gray-200 px-3 py-1.5 text-left text-xs hover:border-blue-400 dark:border-white/10">+ {paper.title}</button>)}
+                {candidatePapersToAdd.map(({ paper, alreadySelected, exactMatch }) => (
+                  <button
+                    key={paper.id}
+                    type="button"
+                    disabled={alreadySelected}
+                    onClick={() => handleAddPaper(paper.id)}
+                    title={alreadySelected ? DUPLICATE_SELECTION_MESSAGE : `Add ${paper.title} to comparison`}
+                    className={
+                      alreadySelected
+                        ? 'cursor-not-allowed rounded-lg border border-gray-200/70 bg-gray-100 px-3 py-1.5 text-left text-xs text-gray-400 dark:border-white/5 dark:bg-white/[0.03] dark:text-gray-500'
+                        : 'rounded-lg border border-gray-200 px-3 py-1.5 text-left text-xs hover:border-blue-400 dark:border-white/10'
+                    }
+                  >
+                    {alreadySelected ? `✓ ${paper.title} (${exactMatch ? 'already selected' : 'duplicate identifier'})` : `+ ${paper.title}`}
+                  </button>
+                ))}
                 {!candidatePapersToAdd.length && <span className="text-sm text-gray-500">No eligible papers found.</span>}
               </div>
             </div>
           )}
         </header>
 
-        {selectedPapers.length < 2 ? (
-          <div className="rg-glass rounded-2xl p-8 text-center text-gray-600 dark:text-gray-300">Select at least two research papers to compare. Standalone image assets are excluded.</div>
+        {selectedPapers.length === 0 ? (
+          <div className="rg-glass flex flex-col items-center justify-center gap-4 rounded-2xl p-10 text-center text-gray-600 dark:text-gray-300">
+            <GitCompare className="h-8 w-8 text-blue-500/70" />
+            <div>
+              <p className="font-semibold text-gray-900 dark:text-white">No papers selected for comparison.</p>
+              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">Add at least two unique research papers to compare using RAG and Knowledge Graph. Standalone image assets are excluded.</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsAddOpen(true)}
+              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+            >
+              <Plus className="h-4 w-4" />Add paper
+            </button>
+          </div>
+        ) : selectedPapers.length === 1 ? (
+          <div className="rg-glass flex flex-col items-center justify-center gap-4 rounded-2xl p-10 text-center text-gray-600 dark:text-gray-300">
+            <GitCompare className="h-8 w-8 text-blue-500/70" />
+            <div>
+              <p className="font-semibold text-gray-900 dark:text-white">{SELECT_ONE_MORE_MESSAGE}</p>
+              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">Choose a different research paper to run RAG and Knowledge Graph comparison.</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsAddOpen(true)}
+              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+            >
+              <Plus className="h-4 w-4" />Add paper
+            </button>
+          </div>
         ) : (
           <>
             <section className="rg-glass shrink-0 space-y-4 rounded-2xl p-5 sm:p-6">
@@ -332,7 +493,7 @@ export const ComparePage: React.FC = () => {
                           <div className="space-y-3">
                             <div className="flex items-start justify-between gap-3">
                               <button onClick={() => { setSelectedPaperId(paper.id); setActivePage('details'); }} className="break-words text-left text-base font-bold leading-snug text-gray-900 hover:text-blue-600 dark:text-white dark:hover:text-blue-300">{profile?.title || paper.title}</button>
-                              <button onClick={() => toggleComparisonPaper(paper.id)} className="shrink-0 rounded p-1 text-gray-400 hover:text-rose-600" title="Remove paper from comparison"><X className="h-4 w-4" /></button>
+                              <button onClick={() => handleRemovePaper(paper.id)} className="shrink-0 rounded p-1 text-gray-400 hover:text-rose-600" aria-label={`Remove ${profile?.title || paper.title} from comparison`} title="Remove paper from comparison"><X className="h-4 w-4" /></button>
                             </div>
                             <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-gray-600 dark:text-gray-300">{authors.length ? authors.join(', ') : 'Authors not reported'}</p>
                             <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-gray-600 dark:text-gray-300">
