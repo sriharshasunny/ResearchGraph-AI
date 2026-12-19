@@ -374,7 +374,7 @@ def test_live_staging_pgvector_roundtrip():
             (probe_id, vector),
         )
         row = connection.execute(
-            "SELECT probe_id, embedding <=> %s::extensions.vector(768) AS distance "
+            "SELECT probe_id, embedding OPERATOR(extensions.<=>) %s::extensions.vector(768) AS distance "
             "FROM rg_pgvector_roundtrip_probe WHERE probe_id = %s",
             (vector, probe_id),
         ).fetchone()

@@ -144,7 +144,9 @@ def test_query_is_parameterized_and_scoped_to_owner(monkeypatch):
     assert result["metadatas"][0][0]["owner_id"] == OWNER_A
     assert result["distances"] == [[0.12]]
     sql, params = calls[0]
-    assert "embedding <=> %s::extensions.vector(768)" in sql
+    assert "(embedding OPERATOR(extensions.<=>) %s::extensions.vector(768)) AS distance" in sql
+    assert "ORDER BY embedding OPERATOR(extensions.<=>) %s::extensions.vector(768)" in sql
+    assert " embedding <=> " not in sql
     assert "owner_id = %s::uuid" in sql
     assert OWNER_A in params
     assert OWNER_B not in params
