@@ -119,8 +119,8 @@ def test_public_endpoints_remain_accessible_without_authentication(monkeypatch, 
     assert health_res.status_code == 200
     assert health_res.json()["private_uploads"] is False
     assert health_res.json()["services"]["private_uploads"]["available"] is False
-    assert "chromadb" in health_res.json()["services"]
-    assert health_res.json()["services"]["chromadb"]["available"] is True
+    assert "pgvector" in health_res.json()["services"]
+    assert health_res.json()["services"]["pgvector"]["available"] is False
     assert "neo4j" in health_res.json()["services"]
 
     monkeypatch.setattr(main, "search_openalex", lambda query, limit: [{"id": "fixture:synthetic"}])
