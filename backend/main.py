@@ -637,6 +637,7 @@ class RagRequest(BaseModel):
     paper_ids: list[str] = Field(default_factory=list, max_length=50)
     workspace_id: str | None = Field(default=None, max_length=100)
     scope_mode: Literal["workspace", "folder", "library", "selected", "general"] | None = None
+    conversation_history: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
     folder_id: str | None = Field(default=None, max_length=100)
 
     @field_validator("question")
@@ -2779,8 +2780,32 @@ def research_session_ask(session_id: str, request: ResearchAskRequest, caller: A
         # Folder sessions persist their paper membership as canonical IDs. Intersect that
         # snapshot with the current owner-authorized workspace relationship set on every ask.
         rag_scope = "workspace" if session_scope == "folder" else session_scope
+        recent_history: list[dict[str, Any]] = []
+        try:
+            try:
+                sig = inspect.signature(list_research_chat_messages)
+                supports_window = "limit" in sig.parameters and "descending" in sig.parameters
+            except (TypeError, ValueError):
+                supports_window = False
+            if supports_window:
+                prior_rows = list_research_chat_messages(caller, session_id, limit=6, descending=True) or []
+                prior_rows = list(reversed(prior_rows))
+            else:
+                prior_rows = (list_research_chat_messages(caller, session_id) or [])[-6:]
+            user_msg_id = str(user_message.get("id") or "")
+            for row in prior_rows:
+                if user_msg_id and str(row.get("id") or "") == user_msg_id:
+                    continue
+                role = str(row.get("role") or "")
+                content = str(row.get("content") or "")
+                if role in {"user", "assistant"} and content and row.get("answer_type") != "error":
+                    recent_history.append({"role": role, "content": content[:500]})
+            recent_history = recent_history[-6:]
+        except Exception:
+            recent_history = []
         response = rag(RagRequest(question=request.question, paper_ids=session.get("scoped_paper_ids") or [],
-            workspace_id=session.get("workspace_id"), scope_mode=rag_scope), caller)
+            workspace_id=session.get("workspace_id"), scope_mode=rag_scope,
+            conversation_history=recent_history), caller)
     except HTTPException as exc:
         _persist_failed_research_assistant_message(
             caller, session_id, session, status_code=exc.status_code, detail=str(exc.detail or ""),
@@ -3198,15 +3223,28 @@ def _abstract_answer(
     }
 
 
-def _query_research_with_plan(owner_id: str, question: str, paper_ids: list[str], answer_plan: dict[str, Any]) -> dict[str, Any]:
-    """Pass the plan to the current pipeline while keeping compatible wrappers usable."""
+def _query_research_with_plan(
+    owner_id: str,
+    question: str,
+    paper_ids: list[str],
+    answer_plan: dict[str, Any],
+    *,
+    conversation_history: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Pass the plan and optional follow-up history to the pipeline while keeping compatible wrappers usable."""
     try:
-        supports_plan = "answer_plan" in inspect.signature(query_research).parameters
+        params = inspect.signature(query_research).parameters
+        supports_plan = "answer_plan" in params
+        supports_history = "conversation_history" in params
     except (TypeError, ValueError):
         supports_plan = False
+        supports_history = False
+    kwargs: dict[str, Any] = {}
     if supports_plan:
-        return query_research(owner_id, question, paper_ids, answer_plan=answer_plan)
-    return query_research(owner_id, question, paper_ids)
+        kwargs["answer_plan"] = answer_plan
+    if supports_history and conversation_history:
+        kwargs["conversation_history"] = conversation_history
+    return query_research(owner_id, question, paper_ids, **kwargs)
 
 
 def _structured_paper_information_response(
@@ -3376,16 +3414,32 @@ def rag(request: RagRequest, caller: AuthenticatedCaller = Depends(get_authentic
     if intent in {"workspace_metadata", "paper_metadata"}:
         metadata_scope = metadata_records
         if intent == "paper_metadata":
-            matched = [record for record in metadata_records if record["title"].casefold() in request.question.casefold()]
+            matched = [record for record in metadata_records if record.get("title") and record["title"].casefold() in request.question.casefold()]
             if matched:
                 metadata_scope = matched
             elif len(metadata_records) > 1:
-                intent = "workspace_metadata"
+                # Ambiguous singular question with multiple papers in scope -> ask which paper!
+                options = "\n".join(f"- {record.get('title') or 'Untitled paper'}" for record in metadata_records[:15])
+                return {
+                    "answer": f"There are {len(metadata_records)} papers in this {scope_label}. Which paper do you mean?\n{options}",
+                    "answer_type": "insufficient_context",
+                    "citations": [],
+                    "graph_evidence": [],
+                    "answer_plan": answer_plan,
+                    "scope_metadata": {
+                        "scope_mode": mode,
+                        "intent": "ambiguous_paper_selection",
+                        "authorized_paper_count": len(authorized_ids),
+                        "retrieved_paper_count": 0,
+                        "graph_evidence_count": 0,
+                        "citations_count": 0,
+                    },
+                }
         citations = _metadata_citations(metadata_scope)
         for index, record in enumerate(metadata_scope, start=1):
             record["citation_ref"] = f"[M{index}]"
         metadata_answer = answer_metadata_question(request.question, metadata_scope, scope_label="paper" if intent == "paper_metadata" else scope_label)
-        if citations:
+        if citations and not (intent == "paper_metadata" and len(metadata_scope) == 1 and re.search(r"\btitles?\b", request.question, re.I) and not re.search(r"\b(authors?|doi|year|published|identifiers?|pdf|status)\b", request.question, re.I)):
             metadata_answer += "\n\nVerified record sources: " + ", ".join(f"[M{index}]" for index in range(1, len(citations) + 1))
         return {"answer": metadata_answer,
                 "answer_type": "workspace_metadata", "citations": citations, "graph_evidence": [],
@@ -3397,7 +3451,7 @@ def rag(request: RagRequest, caller: AuthenticatedCaller = Depends(get_authentic
 
     started = time.perf_counter()
     try:
-        res = _query_research_with_plan(caller.user_id, request.question, authorized_ids, answer_plan)
+        res = _query_research_with_plan(caller.user_id, request.question, authorized_ids, answer_plan, conversation_history=request.conversation_history)
         if res.get("answer_type") == "insufficient_context" and not res.get("citations") and metadata_records:
             if any(paper.get("abstract") for paper in metadata_records):
                 named = [paper for paper in metadata_records if paper.get("title") and paper["title"].casefold() in request.question.casefold()]

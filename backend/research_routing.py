@@ -17,6 +17,9 @@ QUESTION_INTENTS = {
 _ALL_PAPERS = re.compile(r"\b(each|every|all)\s+(?:of\s+)?(?:the\s+)?papers?\b|\b(?:papers?|studies)\s+(?:in|across)\s+(?:the\s+)?(?:workspace|folder|selection)\b", re.I)
 _SUMMARY = re.compile(r"\b(summar(?:y|ize|ise)|explain|overview|key findings|contributions|problem statements?)\b", re.I)
 _METADATA = re.compile(r"\b(how many|count|number of|list|titles?|authors?|author|wrote|authored|written by|publication years?|published|doi|external ids?|identifiers?|paper ids?|canonical ids?|pdfs?|pdf availability|abstracts?|index(?:ed|ing)?|processing|failed|abstract.only|status|metadata)\b", re.I)
+_RESEARCH_CONTENT = re.compile(r"\b(problem|motivation|objective|challenge|method(?:ology)?|approach|algorithm|architecture|dataset|data set|corpus|experimental setup|results?|findings?|performance|evaluation|metrics?|baselines?|limitations?|weakness(?:es)?|future work|contributions?|explain|why|how does|trade.?offs?|ablation|hypothesis|conclusion|solve|solves|proposed)\b", re.I)
+_TITLE_ONLY = re.compile(r"\b(?:paper\s+)?titles?\b", re.I)
+_SINGULAR_PAPER_REF = re.compile(r"\b(?:this|that|the|selected)\s+paper\b|\bpaper\s+title\b|\btitle\s+of\s+the\s+paper\b", re.I)
 _CROSS = re.compile(r"\b(compare|comparison|contrast|common|shared|differences?|similarities|across|between|trade.?offs|connect(?:ions?)?)\b", re.I)
 _ABSTRACT_EXACT = re.compile(r"\b(show|display|give|quote|provide|what is|read)\b.{0,35}\b(original\s+)?abstract\b|\babstract\b.{0,25}\b(verbatim|exact|original)\b", re.I)
 _SIMPLE = re.compile(r"\b(simple|plain|beginner|layman|easy to understand|simply|non.?technical)\b", re.I)
@@ -131,20 +134,29 @@ def validate_source_references(answer: str, sources: Sequence[dict[str, Any]]) -
 
 
 def classify_question(question: str, *, paper_titles: Sequence[str] = (), scoped_paper_count: int | None = None) -> str:
-    """Choose deterministic routes first; default research questions stay in normal RAG."""
+    """Route pure metadata lookups deterministically; send research and multi-part questions to RAG + Gemini."""
     text = " ".join(str(question or "").split())
     lowered = text.casefold()
     matched_title = any(title and title.casefold() in lowered for title in paper_titles)
     all_scope = bool(_ALL_PAPERS.search(text))
+    has_research_content = bool(_RESEARCH_CONTENT.search(text))
+
     if _CROSS.search(text) and re.search(r"\b(compare|comparison|contrast|differences?|similarities|trade.?offs)\b", text, re.I):
         return "cross_paper_analysis"
-    if _SUMMARY.search(text) and (all_scope or (scoped_paper_count or 0) > 1 and not matched_title):
-        return "all_papers_summary"
-    if _METADATA.search(text):
-        if matched_title or (scoped_paper_count == 1 and re.search(r"\b(this|that|the)\s+paper\b", text, re.I)):
+    # Multi-part or mixed questions (e.g. "title and methodology", "authors and dataset")
+    # must go through RAG + Gemini so every requested part is answered with evidence.
+    if _METADATA.search(text) and not has_research_content:
+        if matched_title or (
+            scoped_paper_count == 1
+            and (_SINGULAR_PAPER_REF.search(text) or _TITLE_ONLY.search(text) or re.search(r"\bauthors?\b|\bwho\s+(?:wrote|authored)\b", text, re.I))
+        ):
+            return "paper_metadata"
+        if (scoped_paper_count or 0) > 1 and _SINGULAR_PAPER_REF.search(text) and not all_scope:
             return "paper_metadata"
         return "workspace_metadata"
-    if _CROSS.search(text) or (all_scope and not _SUMMARY.search(text)):
+    if _SUMMARY.search(text) and (all_scope or ((scoped_paper_count or 0) > 1 and not matched_title and not has_research_content)):
+        return "all_papers_summary"
+    if _CROSS.search(text) or (all_scope and not _SUMMARY.search(text) and not has_research_content):
         return "cross_paper_analysis"
     if matched_title or re.search(r"\b(this|that|selected)\s+paper\b", text, re.I):
         return "paper_specific_research"
@@ -183,7 +195,60 @@ def answer_metadata_question(question: str, papers: Sequence[dict[str, Any]], *,
                 names.append(raw_name)
         return ", ".join(names) or "Not reported"
 
+    requested_fields: list[str] = []
+    if re.search(r"\btitles?\b", text):
+        requested_fields.append("title")
     if re.search(r"\bauthor|\bwrote\b|\bauthored\b|\bwritten by\b", text):
+        requested_fields.append("authors")
+    if re.search(r"\b(year|published)\b", text):
+        requested_fields.append("year")
+    if re.search(r"\bdoi\b", text):
+        requested_fields.append("doi")
+    if re.search(r"\b(external ids?|identifiers?|paper ids?|canonical ids?)\b", text):
+        requested_fields.append("identifiers")
+    if re.search(r"\bpdf", text):
+        requested_fields.append("pdf")
+    if re.search(r"\b(index|processing|failed|abstract.only|status)\b", text):
+        requested_fields.append("status")
+
+    if len(requested_fields) >= 2 and not re.search(r"\b(how many|count|number of|total)\b", text):
+        wants_ids = "identifiers" in requested_fields
+        def _fmt_paper_fields(paper: dict[str, Any]) -> list[str]:
+            parts: list[str] = []
+            for field in requested_fields:
+                if field == "title":
+                    parts.append(f"Title: {paper.get('title') or 'Not reported'}")
+                elif field == "authors":
+                    parts.append(f"Authors: {authors_for(paper)}")
+                elif field == "year":
+                    parts.append(f"Publication year: {paper.get('year') or 'Not reported'}")
+                elif field == "doi":
+                    parts.append(f"DOI: {paper.get('doi') or 'Not reported'}")
+                elif field == "identifiers":
+                    parts.append(f"External ID: {paper.get('external_id') or 'Not reported'}")
+                    parts.append(f"Canonical paper ID: {paper.get('paper_id')}")
+                elif field == "pdf":
+                    parts.append(f"PDF: {'Available' if paper.get('pdf_available') else 'Not available'}")
+                elif field == "status":
+                    parts.append(f"Status: {paper.get('status_label') or paper.get('status') or 'Not indexed'}")
+            return parts
+
+        if count == 1:
+            return "\n".join(_fmt_paper_fields(papers[0]))
+        return f"Requested metadata for the {count} papers in this {scope_label}:\n" + "\n".join(
+            "- " + "; ".join(_fmt_paper_fields(paper))
+            + ("" if wants_ids else f" · canonical paper ID: {paper.get('paper_id')}")
+            for paper in papers
+        )
+
+    if re.search(r"\bauthor|\bwrote\b|\bauthored\b|\bwritten by\b", text):
+        if count == 1:
+            paper = papers[0]
+            auth_str = authors_for(paper)
+            title = paper.get('title') or 'Untitled paper'
+            if auth_str == "Not reported":
+                return f'Authors are not reported for "{title}".'
+            return f'The authors of "{title}" are: {auth_str}.'
         return "Authors recorded for the papers in this " + scope_label + ":\n" + "\n".join(
             f"- {paper.get('title') or 'Untitled paper'} — {authors_for(paper)} · canonical paper ID: {paper.get('paper_id')}" for paper in papers
         )
@@ -204,6 +269,17 @@ def answer_metadata_question(question: str, papers: Sequence[dict[str, Any]], *,
     if re.search(r"\b(index|processing|failed|abstract.only|status)\b", text):
         return f"This {scope_label} contains {count} papers: {indexed} indexed, {processing} processing or awaiting indexing, {failed} failed, and {abstract_only} abstract-only.\n" + "\n".join(
             f"- {paper.get('title') or 'Untitled paper'} — {paper.get('status_label') or paper.get('status') or 'Not indexed'}" for paper in papers
+        )
+    wants_explicit_ids = bool(re.search(r"\b(canonical|paper ids?|uuids?|identifiers?)\b", text))
+    if re.search(r"\btitles?\b", text) and not re.search(r"\b(list|all papers|what papers)\b", text):
+        if count == 1:
+            title = papers[0].get('title') or 'Untitled paper'
+            if wants_explicit_ids:
+                return f'The title of this paper is: "{title}" (canonical paper ID: {papers[0].get("paper_id")}).'
+            return f'The title of this paper is: "{title}".'
+        return (
+            f"There are {count} papers in this {scope_label}. Which paper do you mean?\n"
+            + "\n".join(f"- {paper.get('title') or 'Untitled paper'}" for paper in papers)
         )
     if re.search(r"\b(list|titles?|what papers)\b", text):
         return f"Papers in this {scope_label} ({count}):\n" + "\n".join(
