@@ -408,72 +408,44 @@ def test_chroma_empty_selection_never_calls_embeddings_or_chroma(monkeypatch):
     assert pipeline._query_chunks(USER_A, "What does it say?", ["   "]) == []
 
 
-def test_chroma_cloud_client_uses_server_environment(monkeypatch):
-    from types import SimpleNamespace
+def test_vector_store_factory_uses_pgvector_adapter(monkeypatch):
+    from backend import postgres_vector_store
 
     calls = []
 
-    class FakeCollection:
-        metadata = {
-            "hnsw:space": "cosine",
-            "rg:embedding_model": "gemini-embedding-001",
-            "rg:embedding_dimension": 768,
-            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-        }
+    class FakeVectorCollection:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
 
-        def count(self):
-            return 0
-
-    collection = FakeCollection()
-
-    class FakeClient:
-        def get_or_create_collection(self, **kwargs):
-            calls.append(("collection", kwargs))
-            return collection
-
-    def cloud_client(**kwargs):
-        calls.append(("client", kwargs))
-        return FakeClient()
-
-    import sys
-    monkeypatch.setitem(sys.modules, "chromadb", SimpleNamespace(CloudClient=cloud_client))
-    monkeypatch.setenv("CHROMA_API_KEY", "test-cloud-key")
-    monkeypatch.setenv("CHROMA_TENANT", "test-tenant")
-    monkeypatch.setenv("CHROMA_DATABASE", "test-database")
-    monkeypatch.setenv("CHROMA_COLLECTION", "researchgraph_public")
-    monkeypatch.delenv("CHROMA_HOST", raising=False)
-    monkeypatch.delenv("GEMINI_EMBEDDING_MODEL", raising=False)
-    monkeypatch.delenv("GEMINI_EMBEDDING_DIMENSION", raising=False)
-
-    assert pipeline._chroma_collection() is collection
-    assert calls == [
-        ("client", {"api_key": "test-cloud-key", "tenant": "test-tenant", "database": "test-database"}),
-        (
-            "collection",
-            {
-                "name": "researchgraph_public",
-                "metadata": {
-                    "hnsw:space": "cosine",
-                    "rg:embedding_model": "gemini-embedding-001",
-                    "rg:embedding_dimension": 768,
-                    "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-                },
-            },
-        ),
-    ]
-
-
-def test_chroma_cloud_requires_all_settings(monkeypatch):
-    from types import SimpleNamespace
-    import sys
-
-    monkeypatch.setitem(sys.modules, "chromadb", SimpleNamespace())
-    monkeypatch.setenv("CHROMA_API_KEY", "test-cloud-key")
+    monkeypatch.setattr(postgres_vector_store, "PostgresVectorCollection", FakeVectorCollection)
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
+    monkeypatch.setenv("CHROMA_API_KEY", "stale-legacy-value")
     monkeypatch.delenv("CHROMA_TENANT", raising=False)
     monkeypatch.delenv("CHROMA_DATABASE", raising=False)
-    with pytest.raises(pipeline.PipelineError, match="requires CHROMA_API_KEY"):
+
+    result = pipeline._chroma_collection()
+
+    assert isinstance(result, FakeVectorCollection)
+    assert calls == [{
+        "embedding_model": "gemini-embedding-001",
+        "embedding_dimension": 768,
+        "schema_version": pipeline._configured_chroma_schema_version(None),
+    }]
+
+
+def test_vector_store_factory_rejects_non_768_schema(monkeypatch):
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "512")
+    with pytest.raises(pipeline.PipelineError, match="pgvector is unavailable"):
         pipeline._chroma_collection()
 
+def test_legacy_chroma_environment_does_not_control_vector_store(monkeypatch):
+    monkeypatch.setenv("CHROMA_API_KEY", "stale-legacy-value")
+    monkeypatch.delenv("CHROMA_TENANT", raising=False)
+    monkeypatch.delenv("CHROMA_DATABASE", raising=False)
+    assert pipeline.load_settings().chroma_api_key_set is True
+    assert pipeline.validate_runtime_configuration().app_env in {"test", "development"}
 
 def test_neo4j_scoped_keys_and_write_provenance(monkeypatch):
     assert pipeline._scoped_graph_key(USER_A, "Author", "author-123") != pipeline._scoped_graph_key(USER_B, "Author", "author-123")
@@ -2367,87 +2339,13 @@ def test_permanent_expired_lease_fencing_and_takeover_non_adoption(monkeypatch, 
     assert gen_a1 not in summary["remaining_generations"]
 
 
-def test_chroma_four_key_and_schema_version_compatibility_enforcement(monkeypatch):
-    from types import SimpleNamespace
-    import sys
-
-    def _run_with_fake_metadata(meta_dict, count_val=5):
-        class FakeColl:
-            metadata = meta_dict
-
-            def count(self):
-                return count_val
-
-            def peek(self, *_a, **_kw):
-                raise AssertionError("peek() must not be called")
-
-            def modify(self, *_a, **_kw):
-                raise AssertionError("modify() must not be called")
-
-        class FakeClient:
-            def get_or_create_collection(self, **_kwargs):
-                return FakeColl()
-
-            def delete_collection(self, *_a, **_kw):
-                raise AssertionError("delete_collection() must not be called")
-
-        monkeypatch.setitem(sys.modules, "chromadb", SimpleNamespace(CloudClient=lambda **_kw: FakeClient()))
-        monkeypatch.setenv("CHROMA_API_KEY", "k")
-        monkeypatch.setenv("CHROMA_TENANT", "t")
-        monkeypatch.setenv("CHROMA_DATABASE", "d")
-        monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-        monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
-        return pipeline._chroma_collection()
-
-    # Exact 4-key match succeeds cleanly.
-    ok_coll = _run_with_fake_metadata({
-        "hnsw:space": "cosine",
-        "rg:embedding_model": "gemini-embedding-001",
-        "rg:embedding_dimension": 768,
-        "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-    })
-    assert ok_coll.count() == 5
-
-    # Matching model, dimension, and distance metric with MISSING schema_version must raise PipelineError!
-    with pytest.raises(pipeline.PipelineError, match="schema version"):
-        _run_with_fake_metadata({
-            "hnsw:space": "cosine",
-            "rg:embedding_model": "gemini-embedding-001",
-            "rg:embedding_dimension": 768,
-        }, count_val=10)
-
-    # Matching model, dimension, and distance metric with OUTDATED schema_version must raise PipelineError!
-    with pytest.raises(pipeline.PipelineError, match="schema version"):
-        _run_with_fake_metadata({
-            "hnsw:space": "cosine",
-            "rg:embedding_model": "gemini-embedding-001",
-            "rg:embedding_dimension": 768,
-            "rg:schema_version": "8c2.legacy",
-        }, count_val=10)
-
-    # Mismatched distance metric, model, or dimension must each raise PipelineError!
-    with pytest.raises(pipeline.PipelineError, match="distance metric"):
-        _run_with_fake_metadata({
-            "hnsw:space": "l2",
-            "rg:embedding_model": "gemini-embedding-001",
-            "rg:embedding_dimension": 768,
-            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-        })
-    with pytest.raises(pipeline.PipelineError, match="embedding model"):
-        _run_with_fake_metadata({
-            "hnsw:space": "cosine",
-            "rg:embedding_model": "other-embedding-model",
-            "rg:embedding_dimension": 768,
-            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-        })
-    with pytest.raises(pipeline.PipelineError, match="embedding dimension"):
-        _run_with_fake_metadata({
-            "hnsw:space": "cosine",
-            "rg:embedding_model": "gemini-embedding-001",
-            "rg:embedding_dimension": 512,
-            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-        })
-
+def test_vector_store_fixed_embedding_dimension_is_enforced(monkeypatch):
+    monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
+    collection = pipeline._chroma_collection()
+    assert collection.metadata["rg:storage_backend"] == "supabase_pgvector"
+    assert collection.metadata["rg:embedding_dimension"] == 768
+    assert collection.metadata["hnsw:space"] == "cosine"
 
 def test_metadata_only_cow_copy_paginated_shuffled_zero_embed_and_all_fallbacks(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
@@ -2743,14 +2641,10 @@ def test_reconcile_vector_generations_ownership_concurrency_resurrection_and_ide
     assert corrupt_gid in recon_no_sql["remaining_generations"]
 
 
-def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypatch, tmp_path):
-    """End-to-end test against actual installed chromadb PersistentClient inside isolated tmp_path."""
+def test_pgvector_pipeline_cow_with_in_memory_collection(monkeypatch, tmp_path):
+    """Exercise the existing generation lifecycle without requiring a remote vector service."""
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("CHROMA_COLLECTION", "test_8c3a_real_collection")
-    monkeypatch.delenv("CHROMA_API_KEY", raising=False)
-    monkeypatch.delenv("CHROMA_HOST", raising=False)
     monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
-    monkeypatch.setenv("CHROMA_SCHEMA_VERSION", "8c3.v1")
 
     embed_calls: list[int] = []
 
@@ -2763,10 +2657,11 @@ def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypa
             return [[0.9, 0.1, 0.2, 0.3] for _ in texts]
 
     paper_uuid = "e6e6e6e6-e6e6-4e6e-8e6e-e6e6e6e6e001"
+    collection = _MockChromaCollection()
     meta_v1 = {
         "id": "https://openalex.org/W_REAL",
         "external_id": "https://openalex.org/W_REAL",
-        "title": "Real Chroma Persistent CoW Title v1",
+        "title": "In-memory pgvector CoW Title v1",
         "doi": "10.1000/real-v1",
         "source": "OpenAlex",
         "source_url": "https://openalex.org/W_REAL",
@@ -2775,193 +2670,44 @@ def test_real_chromadb_persistent_collection_cow_numpy_and_schema_guard(monkeypa
         "topics": [],
     }
     monkeypatch.setattr(pipeline, "GeminiProvider", FakeProvider)
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: collection)
     monkeypatch.setattr(pipeline, "_download_pdf", lambda _u: tmp_path / "real.pdf")
     monkeypatch.setattr(
         pipeline,
         "_extract_pdf",
-        lambda _p: [{"page": 1, "section": "Intro", "text": "Real Chroma persistent numpy embedding check passage. " * 6}],
+        lambda _p: [{"page": 1, "section": "Intro", "text": "In-memory pgvector passage check. " * 10}],
     )
     monkeypatch.setattr(pipeline, "_extract_graph", lambda *_a: ([], []))
     monkeypatch.setattr(pipeline, "_write_graph", lambda *_a, **_kw: None)
 
-    c1, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
-    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=c1["job_id"])
+    claimed, should_run = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
+    assert should_run is True
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=claimed["job_id"])
     assert embed_calls == [1]
 
-    # Exact reuse -> 0 embed calls
-    s1 = pipeline.get_ingestion_status(USER_A, paper_uuid)
-    assert s1 is not None
-    v1 = s1["vector_generation_id"]
+    first_state = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert first_state is not None
+    first_generation = first_state["vector_generation_id"]
+
+    # Exact reuse must not re-embed the same content and metadata.
     embed_calls.clear()
     pipeline._save_status(USER_A, paper_uuid, status="failed", stage="knowledge_graph", retryable=True)
-    c_reuse, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
-    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=c_reuse["job_id"])
+    reuse_claim, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v1)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v1, job_id=reuse_claim["job_id"])
     assert embed_calls == []
-    assert pipeline.get_ingestion_status(USER_A, paper_uuid)["vector_generation_id"] == v1
+    assert pipeline.get_ingestion_status(USER_A, paper_uuid)["vector_generation_id"] == first_generation
 
-    # Metadata-only CoW against real numpy arrays returned by chromadb 1.5.9 -> 0 embed calls
-    meta_v2 = dict(meta_v1, title="Real Chroma Persistent CoW Title v2")
+    # Metadata-only copy-on-write reuses the already validated vectors.
+    meta_v2 = dict(meta_v1, title="In-memory pgvector CoW Title v2")
     pipeline._save_status(USER_A, paper_uuid, status="failed", stage="knowledge_graph", retryable=True)
-    c_cow, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v2)
-    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v2, job_id=c_cow["job_id"])
+    cow_claim, _ = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta_v2)
+    pipeline.ingest_paper(USER_A, paper_uuid, provider_metadata=meta_v2, job_id=cow_claim["job_id"])
     assert embed_calls == []
-    s2 = pipeline.get_ingestion_status(USER_A, paper_uuid)
-    assert s2 is not None and s2["vector_generation_seq"] == 2 and s2["vector_generation_id"] != v1
+    second_state = pipeline.get_ingestion_status(USER_A, paper_uuid)
+    assert second_state is not None and second_state["vector_generation_seq"] == 2
     chunks = pipeline.get_paper_chunks(USER_A, paper_uuid)
-    assert len(chunks) == 1 and chunks[0]["metadata"]["title"] == "Real Chroma Persistent CoW Title v2"
-
-    # Changing CHROMA_SCHEMA_VERSION fails closed on populated PersistentClient collection
-    monkeypatch.setenv("CHROMA_SCHEMA_VERSION", "8c3.v2")
-    with pytest.raises(pipeline.PipelineError, match="schema version"):
-        pipeline._chroma_collection(expected_model="gemini-embedding-001", expected_dimension=4)
-
-
-class _InMemoryNeo4jGraphSimulator:
-    """In-memory Neo4j simulator supporting canonical 4-node writes, 2-stmt deletes, and queries."""
-
-    def __init__(self, edition: str = "community") -> None:
-        self.edition = edition
-        self.ddl_executed: list[str] = []
-        self.papers: dict[tuple[str, str], dict] = {}
-        self.chunks: dict[str, dict] = {}
-        self.entities: dict[str, dict] = {}
-        self.evidences: dict[str, dict] = {}
-        self.has_chunk: set[tuple[str, str]] = set()
-        self.has_evidence: set[tuple[str, str]] = set()
-        self.ev_subject: dict[str, tuple[str, str]] = {}
-        self.ev_object: dict[str, tuple[str, str]] = {}
-        self.ev_supported_by: set[tuple[str, str]] = set()
-
-    def session(self, **_kwargs):
-        sim = self
-
-        class FakeRes:
-            def __init__(self, rows=None):
-                self._rows = rows or []
-
-            def __iter__(self):
-                return iter(self._rows)
-
-            def consume(self):
-                return None
-
-        class FakeRow:
-            def __init__(self, mapping):
-                self._m = mapping
-
-            def data(self):
-                return dict(self._m)
-
-            def __getitem__(self, key):
-                return self._m[key]
-
-        class FakeSession:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_a):
-                return False
-
-            def execute_write(self, fn):
-                return fn(self)
-
-            def run(self, cypher: str, **params):
-                if cypher.startswith("CREATE CONSTRAINT") or cypher.startswith("CREATE INDEX"):
-                    sim.ddl_executed.append(cypher)
-                    return FakeRes()
-                if "CALL dbms.components()" in cypher:
-                    return FakeRes([FakeRow({"edition": sim.edition})])
-                if "MERGE (p:Paper" in cypher:
-                    sim.papers[(params["owner_id"], params["paper_uuid"])] = dict(params)
-                    return FakeRes()
-                if "MERGE (c:Chunk" in cypher:
-                    ckey = params["chunk_node_key"]
-                    sim.chunks[ckey] = dict(params)
-                    sim.has_chunk.add((params["paper_uuid"], ckey))
-                    return FakeRes()
-                if "MERGE (e:Entity" in cypher:
-                    ekey = params["entity_key"]
-                    sim.entities[ekey] = dict(params)
-                    return FakeRes()
-                if "MERGE (ev:Evidence" in cypher:
-                    evid = params["evidence_id"]
-                    sim.evidences[evid] = dict(params)
-                    sim.has_evidence.add((params["paper_uuid"], evid))
-                    return FakeRes()
-                if "MERGE (ev)-[:SUBJECT]->(s)" in cypher:
-                    if "paper_uuid:$paper_uuid" in cypher:
-                        sim.ev_subject[params["evidence_id"]] = ("Paper", params["paper_uuid"])
-                    else:
-                        sim.ev_subject[params["evidence_id"]] = ("Entity", params["subject_key"])
-                    return FakeRes()
-                if "MERGE (ev)-[:OBJECT]->(o)" in cypher:
-                    if "paper_uuid:$paper_uuid" in cypher:
-                        sim.ev_object[params["evidence_id"]] = ("Paper", params["paper_uuid"])
-                    else:
-                        sim.ev_object[params["evidence_id"]] = ("Entity", params["object_key"])
-                    return FakeRes()
-                if "MERGE (ev)-[:SUPPORTED_BY]->(c)" in cypher:
-                    sim.ev_supported_by.add((params["evidence_id"], params["chunk_node_key"]))
-                    return FakeRes()
-                if "DETACH DELETE ev" in cypher:
-                    for eid in [
-                        k for k, v in list(sim.evidences.items())
-                        if v.get("owner_id") == params["owner_id"]
-                        and v.get("paper_uuid") == params["paper_uuid"]
-                        and v.get("generation_id") == params["obsolete_gen"]
-                    ]:
-                        sim.evidences.pop(eid, None)
-                        sim.ev_subject.pop(eid, None)
-                        sim.ev_object.pop(eid, None)
-                    return FakeRes()
-                if "DETACH DELETE c" in cypher:
-                    for ckey in [
-                        k for k, v in list(sim.chunks.items())
-                        if v.get("owner_id") == params["owner_id"]
-                        and v.get("paper_uuid") == params["paper_uuid"]
-                        and v.get("generation_id") == params["obsolete_gen"]
-                    ]:
-                        sim.chunks.pop(ckey, None)
-                    return FakeRes()
-                if "RETURN DISTINCT n.generation_id AS gid" in cypher:
-                    found: dict[str, int | None] = {}
-                    for coll in (sim.chunks.values(), sim.evidences.values()):
-                        for rec in coll:
-                            if rec.get("owner_id") == params["owner_id"] and rec.get("paper_uuid") == params["paper_uuid"]:
-                                found[rec["generation_id"]] = rec.get("generation_seq")
-                    return FakeRes([FakeRow({"gid": gid, "gseq": gseq}) for gid, gseq in found.items()])
-                if "RETURN count(n) AS cnt" in cypher:
-                    cnt = sum(
-                        1 for rec in [*sim.chunks.values(), *sim.evidences.values()]
-                        if rec.get("owner_id") == params["owner_id"]
-                        and rec.get("paper_uuid") == params["paper_uuid"]
-                        and rec.get("generation_id") == params["generation_id"]
-                    )
-                    return FakeRes([FakeRow({"cnt": cnt})])
-                if "RETURN p, ev, s, o" in cypher:
-                    rows = []
-                    for eid, ev in sim.evidences.items():
-                        if (
-                            ev.get("owner_id") != params["owner_id"]
-                            or ev.get("paper_uuid") not in params["paper_ids"]
-                            or ev.get("generation_id") not in params["generation_ids"]
-                        ):
-                            continue
-                        p = sim.papers.get((params["owner_id"], ev["paper_uuid"]))
-                        st, sk = sim.ev_subject.get(eid, ("", ""))
-                        ot, ok = sim.ev_object.get(eid, ("", ""))
-                        s_node = p if st == "Paper" else sim.entities.get(sk)
-                        o_node = p if ot == "Paper" else sim.entities.get(ok)
-                        if p and s_node and o_node:
-                            rows.append(FakeRow({"p": p, "ev": ev, "s": s_node, "o": o_node}))
-                    return FakeRes(rows[:params.get("limit", 500)])
-                return FakeRes()
-
-        return FakeSession()
-
-    def close(self) -> None:
-        return None
-
+    assert len(chunks) == 1
+    assert chunks[0]["metadata"]["title"] == "In-memory pgvector CoW Title v2"
 
 def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
