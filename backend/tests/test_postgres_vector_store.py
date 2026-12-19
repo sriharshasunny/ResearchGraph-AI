@@ -158,7 +158,7 @@ def test_query_rejects_unscoped_and_mixed_owner_filters():
             n_results=8,
             where={"paper_uuid": PAPER_A},
         )
-    with pytest.raises(store.PgVectorStoreError, match="conflicting owner"):
+    with pytest.raises(store.PgVectorStoreError, match="authenticated owner"):
         collection.query(
             query_embeddings=[[0.1] * 768],
             n_results=8,
