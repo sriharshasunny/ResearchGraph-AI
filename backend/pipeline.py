@@ -9258,7 +9258,7 @@ def _probe_pgvector_readiness(cfg: AppSettings | None = None) -> None:
 def _run_bounded_pgvector_readiness(cfg: AppSettings) -> tuple[bool, str | None]:
     """Run a bounded, coalesced PostgreSQL vector readiness probe."""
     global _VECTOR_INFLIGHT_PROBE
-    timeout = cfg.chroma_readiness_timeout_seconds
+    timeout = cfg.pgvector_readiness_timeout_seconds
     for attempt in range(2):
         with _VECTOR_PROBE_STATE_LOCK:
             state = _VECTOR_INFLIGHT_PROBE
