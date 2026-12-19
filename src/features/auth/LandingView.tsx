@@ -19,7 +19,7 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
       publisher: 'ResearchGraph Core Architecture',
       duration: '3:24',
       badge: 'Interactive Walkthrough',
-      description: 'See live 3D graph vectorization, 45+ repository ingestion, and multi-LLM consensus synthesis operating in real-time.'
+      description: 'See live 3D graph vectorization, connected scholarly source ingestion, and evidence-grounded synthesis.'
     },
     {
       id: 'neo4j',
@@ -37,7 +37,7 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
       publisher: 'IBM Technology',
       duration: '6:12',
       badge: 'AI & Context',
-      description: 'IBM Technology explains how connected information and ontological structures anchor LLMs to ground truth with zero hallucination.'
+      description: 'IBM Technology explains how connected information and ontological structures anchor language models with verified citations and source provenance.'
     },
     {
       id: 'stanford',
@@ -145,11 +145,10 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
                       <button
                         key={v.id}
                         onClick={() => setActiveVideoIdx(i)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
-                          activeVideoIdx === i
-                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/40'
-                            : 'bg-white/5 text-gray-400 hover:text-white'
-                        }`}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${activeVideoIdx === i
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/40'
+                          : 'bg-white/5 text-gray-400 hover:text-white'
+                          }`}
                       >
                         {v.title}
                       </button>
