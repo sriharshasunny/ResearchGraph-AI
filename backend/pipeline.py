@@ -6225,7 +6225,7 @@ def _query_chunks(
                 "distances": [[row[4] for row in triples]],
             }
     except Exception as exc:
-        raise PipelineError("Vector retrieval failed. Confirm ChromaDB is running and the selected papers are indexed.") from exc
+        raise PipelineError("Vector retrieval failed. Confirm Supabase PostgreSQL pgvector is available and the selected papers are indexed.") from exc
 
     def _is_authorized_row(text: Any, raw_id: Any, meta: Any) -> tuple[str, dict[str, Any]] | None:
         if not isinstance(text, str) or not text.strip() or not raw_id:
@@ -6949,7 +6949,7 @@ def get_paper_chunks(owner_id: str, paper_id: str, limit: int = 100) -> list[dic
             limit=limit, include=["documents", "metadatas"],
         )
     except Exception as exc:
-        raise PipelineError("ChromaDB could not load the paper's indexed passages.") from exc
+        raise PipelineError("Vector store (Supabase pgvector) could not load the paper's indexed passages.") from exc
     rows = []
     for item_id, text, meta in zip(result.get("ids", []), result.get("documents", []), result.get("metadatas", [])):
         if not item_id or not isinstance(meta, dict):

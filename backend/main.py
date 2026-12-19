@@ -2727,6 +2727,47 @@ def research_messages_create(session_id: str, request: ResearchMessageCreateRequ
     except PaperIdentityError as exc: _raise_identity_http_error(exc)
 
 
+def _safe_research_failure_message(status_code: int, detail: str) -> str:
+    lower = detail.lower()
+    if status_code in (401, 403):
+        return "Your question could not be answered because your session or access authorization could not be verified. Please sign in again and retry."
+    if status_code == 429 or any(k in lower for k in ("gemini", "ai provider", "quota", "rate limit")):
+        return "Your question has been saved, but the AI answer provider is temporarily unavailable. Your conversation is preserved. Please try again."
+    if any(k in lower for k in ("vector", "pgvector", "supabase", "neo4j", "graph", "retrieval", "indexed")):
+        return "Your question has been saved, but I couldn't retrieve the required research evidence. Your conversation is preserved. Please try again."
+    return "Your question has been saved, but I couldn't complete this response. Your conversation is preserved. Please try again."
+
+
+def _persist_failed_research_assistant_message(
+    caller: AuthenticatedCaller,
+    session_id: str,
+    session: dict[str, Any],
+    *,
+    status_code: int,
+    detail: str,
+) -> None:
+    try:
+        append_research_chat_message(
+            caller,
+            session_id,
+            {
+                "role": "assistant",
+                "content": _safe_research_failure_message(status_code, detail),
+                "answer_type": "error",
+                "citations": [],
+                "graph_evidence": [],
+                "related_concepts": [],
+                "scoped_paper_ids": session.get("scoped_paper_ids") or [],
+            },
+        )
+    except Exception as persist_exc:
+        logger.warning(
+            "event=research_answer_error_persist_failed session_id=%s exc=%s",
+            session_id,
+            type(persist_exc).__name__,
+        )
+
+
 @app.post("/api/research/sessions/{session_id}/ask")
 def research_session_ask(session_id: str, request: ResearchAskRequest, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
     session = get_research_chat_session(caller, session_id)
@@ -2740,9 +2781,26 @@ def research_session_ask(session_id: str, request: ResearchAskRequest, caller: A
         rag_scope = "workspace" if session_scope == "folder" else session_scope
         response = rag(RagRequest(question=request.question, paper_ids=session.get("scoped_paper_ids") or [],
             workspace_id=session.get("workspace_id"), scope_mode=rag_scope), caller)
-    except HTTPException:
+    except HTTPException as exc:
+        _persist_failed_research_assistant_message(
+            caller, session_id, session, status_code=exc.status_code, detail=str(exc.detail or ""),
+        )
         _record_activity_after_success(caller, {"event_type":"research_answer_failed", "category":"chat", "title":"Research answer failed", "entity_type":"session", "entity_id":session_id, "session_id":session_id, "workspace_id":session.get("workspace_id"), "status":"failed"})
         raise
+    except Exception as exc:
+        logger.error(
+            "event=research_answer_unexpected_error session_id=%s exc=%s",
+            session_id,
+            type(exc).__name__,
+        )
+        _persist_failed_research_assistant_message(
+            caller, session_id, session, status_code=503, detail="",
+        )
+        _record_activity_after_success(caller, {"event_type":"research_answer_failed", "category":"chat", "title":"Research answer failed", "entity_type":"session", "entity_id":session_id, "session_id":session_id, "workspace_id":session.get("workspace_id"), "status":"failed"})
+        raise HTTPException(
+            status_code=503,
+            detail="Your question has been saved, but an unexpected error occurred while generating the answer. Your conversation is preserved. Please try again.",
+        ) from exc
     assistant = append_research_chat_message(caller, session_id, {"role":"assistant", "content":response.get("answer", ""),
         "answer_type":response.get("answer_type"), "citations":response.get("citations", []),
         "graph_evidence":response.get("graph_evidence", []), "related_concepts":response.get("shared_entities", []),
