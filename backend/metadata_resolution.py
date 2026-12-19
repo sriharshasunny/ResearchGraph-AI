@@ -24,14 +24,24 @@ from urllib.parse import quote
 
 import requests
 
-from .identifiers import InvalidIdentifierError, normalize_doi
-from .private_assets import (
-    _normalize_title_tokens,
-    extract_authors_from_pdf_text,
-    extract_title_from_pdf_pages,
-    filter_verified_author_names,
-    is_suspicious_pdf_title,
-)
+try:
+    from .identifiers import InvalidIdentifierError, normalize_doi
+    from .private_assets import (
+        _normalize_title_tokens,
+        extract_authors_from_pdf_text,
+        extract_title_from_pdf_pages,
+        filter_verified_author_names,
+        is_suspicious_pdf_title,
+    )
+except ImportError:  # Supports Render's backend-root command: uvicorn main:app
+    from identifiers import InvalidIdentifierError, normalize_doi
+    from private_assets import (
+        _normalize_title_tokens,
+        extract_authors_from_pdf_text,
+        extract_title_from_pdf_pages,
+        filter_verified_author_names,
+        is_suspicious_pdf_title,
+    )
 
 logger = logging.getLogger("researchgraph.metadata_resolution")
 
