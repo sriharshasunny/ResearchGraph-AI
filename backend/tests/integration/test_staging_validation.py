@@ -415,6 +415,8 @@ def test_live_staging_external_ai_provider_smoke():
     assert emb.get("document_dimension") == 768
     assert emb.get("query_dimension") == 768
     assert llm.get("model") == expected_llm_model
+
+
 @pytest.mark.skipif(
     not (has_live_staging_supabase() and os.getenv("TEST_POSTGRES_DSN", "").strip())
     and not _strict_live_mode(),
@@ -451,6 +453,7 @@ def test_live_staging_pgvector_adapter_acceptance(monkeypatch):
     import requests
     from backend import postgres_status_store
     from backend.auth import verify_access_token
+    from backend.identifiers import normalize_doi
     from backend.postgres_vector_store import PgVectorStoreError, PostgresVectorCollection
 
     owner_a = str(verify_access_token(jwt_a))
@@ -473,7 +476,7 @@ def test_live_staging_pgvector_adapter_acceptance(monkeypatch):
     try:
         collection.heartbeat()
 
-        doi = paper_identity.normalize_doi(f"10.99999/rg-pgv-adapter-{run_tag}")
+        doi = normalize_doi(f"10.99999/rg-pgv-adapter-{run_tag}")
         created = paper_identity.resolve_or_create_paper(
             access_token=jwt_a,
             identifiers=[doi],
