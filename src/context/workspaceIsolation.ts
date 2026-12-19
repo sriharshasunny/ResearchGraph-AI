@@ -576,6 +576,9 @@ export function buildPrivateUploadFormData(input: {
   abstract?: string;
   externalId?: string;
   folderId?: string | null;
+  titleConfirmed?: boolean;
+  authorsConfirmed?: boolean;
+  yearConfirmed?: boolean;
 }): FormData {
   const formData = new FormData();
   const explicitName = input.fileName || (input.file as File).name || 'paper.pdf';
@@ -586,6 +589,9 @@ export function buildPrivateUploadFormData(input: {
   if (input.abstract?.trim()) formData.append('abstract', input.abstract.trim());
   if (input.externalId?.trim()) formData.append('external_id', input.externalId.trim());
   if (input.folderId?.trim()) formData.append('folder_id', input.folderId.trim());
+  if (input.titleConfirmed) formData.append('title_confirmed', 'true');
+  if (input.authorsConfirmed) formData.append('authors_confirmed', 'true');
+  if (input.yearConfirmed) formData.append('year_confirmed', 'true');
   return formData;
 }
 

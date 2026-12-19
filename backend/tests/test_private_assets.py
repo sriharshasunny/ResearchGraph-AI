@@ -256,7 +256,22 @@ class _FakePrivateBackend:
                         out.append(normalize_identifier(item["identifier_type"], item["original_value"]))
             return tuple(out)
 
-        def _mark_private(caller, paper_id, *, title=None, authors=None, publication_year=None, abstract=None, doi=None, existing_paper=None):
+        def _mark_private(
+            caller,
+            paper_id,
+            *,
+            title=None,
+            authors=None,
+            publication_year=None,
+            venue=None,
+            abstract=None,
+            doi=None,
+            metadata_status=None,
+            metadata_source=None,
+            metadata_provenance=None,
+            preserve_existing_valid=True,
+            existing_paper=None,
+        ):
             pid = str(paper_id)
             row = self.papers.get(pid)
             if not row or row["owner_id"] != caller.user_id:
@@ -268,6 +283,8 @@ class _FakePrivateBackend:
                 row["title"] = title
             if publication_year:
                 row["publication_year"] = publication_year
+            if venue:
+                row["venue"] = venue
             if abstract:
                 row["abstract"] = abstract
             meta = dict(row.get("metadata") or {})
@@ -275,6 +292,12 @@ class _FakePrivateBackend:
                 meta["authors"] = [{"name": a, "id": None} for a in authors]
             if doi:
                 meta["doi"] = doi
+            if metadata_status:
+                meta["metadata_status"] = metadata_status
+            if metadata_source:
+                meta["metadata_source"] = metadata_source
+            if isinstance(metadata_provenance, dict):
+                meta["metadata_provenance"] = dict(metadata_provenance)
             meta["private_upload"] = True
             row["metadata"] = meta
             return _get_owned_paper(caller, pid)

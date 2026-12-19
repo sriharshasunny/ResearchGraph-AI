@@ -1302,11 +1302,21 @@ def mark_paper_as_private_upload(
     title: str | None = None,
     authors: list[str] | None = None,
     publication_year: int | None = None,
+    venue: str | None = None,
     abstract: str | None = None,
     doi: str | None = None,
+    metadata_status: str | None = None,
+    metadata_source: str | None = None,
+    metadata_provenance: dict[str, Any] | None = None,
+    preserve_existing_valid: bool = True,
     existing_paper: StoredPaperRecord | None = None,
 ) -> StoredPaperRecord:
-    """Ensure owned paper row uses access_type='private_upload' and open_access=False even if DOI matched."""
+    """Ensure owned paper row uses access_type='private_upload' and open_access=False even if DOI matched.
+
+    When ``preserve_existing_valid`` is True, never overwrite a valid existing
+    canonical title with a suspicious PDF metadata value, and never clear an
+    existing valid publication year or venue.
+    """
     caller_uuid, token = _validate_caller(caller)
     try:
         paper_uuid = normalize_uuid(str(paper_id))
@@ -1314,10 +1324,28 @@ def mark_paper_as_private_upload(
         raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
 
     merged_meta = dict(existing_paper.metadata) if existing_paper and isinstance(existing_paper.metadata, dict) else {}
+    existing_authors = merged_meta.get("authors") if isinstance(merged_meta.get("authors"), list) else []
+    existing_status = merged_meta.get("metadata_status") if isinstance(merged_meta.get("metadata_status"), str) else None
+    existing_title = existing_paper.title.strip() if existing_paper and isinstance(existing_paper.title, str) else ""
+    existing_title_valid = bool(existing_title and not is_suspicious_pdf_title(existing_title, from_page_one=False))
+
     if authors:
-        merged_meta["authors"] = [{"name": a, "id": None} for a in authors if a.strip()]
+        should_set_authors = (
+            not preserve_existing_valid
+            or metadata_status == "verified"
+            or not existing_authors
+            or existing_status != "verified"
+        )
+        if should_set_authors:
+            merged_meta["authors"] = [{"name": a, "id": None} for a in authors if a.strip()]
     if doi:
         merged_meta["doi"] = doi
+    if metadata_status:
+        merged_meta["metadata_status"] = metadata_status
+    if metadata_source:
+        merged_meta["metadata_source"] = metadata_source
+    if isinstance(metadata_provenance, dict):
+        merged_meta["metadata_provenance"] = dict(metadata_provenance)
     merged_meta["private_upload"] = True
 
     patch: dict[str, Any] = {
@@ -1327,11 +1355,28 @@ def mark_paper_as_private_upload(
         "metadata": merged_meta,
     }
     if title and title.strip():
-        patch["title"] = title.strip()[:2000]
+        clean_title = title.strip()[:2000]
+        incoming_suspicious = is_suspicious_pdf_title(clean_title, from_page_one=False)
+        if not preserve_existing_valid:
+            patch["title"] = clean_title
+        elif metadata_status == "verified" and not incoming_suspicious:
+            patch["title"] = clean_title
+        elif not existing_title_valid:
+            patch["title"] = clean_title
+        elif existing_status != "verified" and not incoming_suspicious:
+            patch["title"] = clean_title
     if publication_year is not None and 1000 <= int(publication_year) <= 3000:
-        patch["publication_year"] = int(publication_year)
+        existing_year = existing_paper.publication_year if existing_paper else None
+        if not preserve_existing_valid or metadata_status == "verified" or existing_year is None:
+            patch["publication_year"] = int(publication_year)
+    if venue and venue.strip():
+        existing_venue = existing_paper.venue if existing_paper else None
+        if not preserve_existing_valid or metadata_status == "verified" or not (existing_venue or "").strip():
+            patch["venue"] = venue.strip()[:400]
     if abstract and abstract.strip():
-        patch["abstract"] = abstract.strip()[:20000]
+        existing_abstract = existing_paper.abstract if existing_paper else None
+        if not preserve_existing_valid or not (existing_abstract or "").strip():
+            patch["abstract"] = abstract.strip()[:20000]
 
     project_url, publishable_key = _supabase_rpc_config()
     rows = _postgrest_request(

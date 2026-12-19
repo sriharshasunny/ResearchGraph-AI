@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import inspect
 import re
@@ -103,6 +104,7 @@ try:
         record_research_activity,
         delete_research_activity,
         map_provider_metadata_to_input,
+        patch_owned_paper_metadata,
         remove_paper_from_workspace,
         rename_workspace_folder,
         resolve_authorized_paper_uuids,
@@ -163,6 +165,7 @@ except ImportError:  # Supports Render's backend-root execution: uvicorn main:ap
         record_research_activity,
         delete_research_activity,
         map_provider_metadata_to_input,
+        patch_owned_paper_metadata,
         remove_paper_from_workspace,
         rename_workspace_folder,
         resolve_authorized_paper_uuids,
@@ -245,6 +248,10 @@ try:
         update_paper_asset_status,
         upload_private_pdf_object,
     )
+    from .metadata_resolution import (
+        build_metadata_repair_plan,
+        resolve_authoritative_paper_metadata,
+    )
 except ImportError:  # Supports Render's backend-root command: uvicorn main:app
     import status_store  # type: ignore[no-redef]
     from config import ConfigurationError, load_settings, validate_runtime_configuration
@@ -315,6 +322,10 @@ except ImportError:  # Supports Render's backend-root command: uvicorn main:app
         stage_and_validate_pdf_upload,
         update_paper_asset_status,
         upload_private_pdf_object,
+    )
+    from metadata_resolution import (
+        build_metadata_repair_plan,
+        resolve_authoritative_paper_metadata,
     )
 
 logger = logging.getLogger("researchgraph.api")
@@ -1834,6 +1845,9 @@ async def workspace_papers_upload(
     doi: str | None = Form(default=None),
     external_id: str | None = Form(default=None),
     folder_id: str | None = Form(default=None),
+    title_confirmed: str | None = Form(default=None),
+    authors_confirmed: str | None = Form(default=None),
+    year_confirmed: str | None = Form(default=None),
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     """Authenticate caller, validate PDF, upload to private Storage, record asset, and enqueue ingestion."""
@@ -1867,27 +1881,18 @@ async def workspace_papers_upload(
                 raise PrivateAssetValidationError("publication_year must be between 1000 and 3000.", status_code=422)
             parsed_year = candidate_year
 
-        cleaned_title = (
-            (title.strip() if isinstance(title, str) and title.strip() else None)
-            or staged.title_hint
-            or FsPath(staged.file_name).stem.replace("_", " ").replace("-", " ").strip()
-            or "Uploaded Research Paper"
-        )[:2000]
-        raw_form_authors = [
-            a.strip()[:120]
-            for a in (authors or "").split(",")
-            if a.strip()
-        ]
-        parsed_authors = filter_verified_author_names(raw_form_authors, allow_single_token=True) or list(staged.authors_hint)
-        explicit_abstract = abstract.strip()[:20000] if isinstance(abstract, str) and abstract.strip() else None
-        cleaned_abstract = explicit_abstract or staged.abstract_hint
+        def _parse_form_bool(raw: str | None) -> bool:
+            return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
+
+        is_title_confirmed = _parse_form_bool(title_confirmed)
+        is_authors_confirmed = _parse_form_bool(authors_confirmed)
+        is_year_confirmed = _parse_form_bool(year_confirmed)
 
         raw_identifier_input = (
             (doi.strip() if isinstance(doi, str) and doi.strip() else None)
             or (external_id.strip() if isinstance(external_id, str) and external_id.strip() else None)
         )
         doi_str: str | None = None
-        source_provider = "manual_upload"
         if raw_identifier_input:
             parsed_ext = parse_external_identifier(raw_identifier_input)
             if parsed_ext.kind == "internal_uuid" or parsed_ext.identifier is None:
@@ -1901,10 +1906,45 @@ async def workspace_papers_upload(
         else:
             identifiers_to_resolve = [normalize_other(f"upload:{staged.checksum_sha256[:32]}")]
 
+        raw_form_authors = [
+            a.strip()[:120]
+            for a in (authors or "").split(",")
+            if a.strip()
+        ]
+        explicit_abstract = abstract.strip()[:20000] if isinstance(abstract, str) and abstract.strip() else None
+
+        # Resolve authoritative metadata DOI-first (Crossref -> OpenAlex -> page-1 PDF -> filename -> needs_review).
+        # Never sends private PDF bytes externally; only sends the normalized DOI.
+        resolved_meta = resolve_authoritative_paper_metadata(
+            doi=doi_str,
+            user_title=title.strip() if isinstance(title, str) and title.strip() else None,
+            title_confirmed=is_title_confirmed,
+            user_authors=raw_form_authors,
+            authors_confirmed=is_authors_confirmed,
+            user_year=parsed_year,
+            year_confirmed=is_year_confirmed,
+            user_abstract=explicit_abstract,
+            pdf_title_hint=staged.title_hint,
+            pdf_authors_hint=staged.authors_hint,
+            pdf_abstract_hint=staged.abstract_hint,
+            file_name=staged.file_name,
+        )
+        cleaned_title = resolved_meta.title[:2000]
+        parsed_authors = list(resolved_meta.authors)
+        resolved_year = resolved_meta.publication_year
+        resolved_venue = resolved_meta.venue
+        cleaned_abstract = resolved_meta.abstract
+        source_provider = (
+            resolved_meta.metadata_source
+            if resolved_meta.metadata_source in {"crossref", "openalex"}
+            else "manual_upload"
+        )
+
         paper_input = PaperMetadataInput(
             title=cleaned_title,
             abstract=cleaned_abstract,
-            publication_year=parsed_year,
+            publication_year=resolved_year,
+            venue=resolved_venue,
             source_provider=source_provider,
             open_access=False,
             access_type="private_upload",
@@ -1912,6 +1952,9 @@ async def workspace_papers_upload(
                 "authors": [{"name": a, "id": None} for a in parsed_authors],
                 **({"abstract_provenance": staged.abstract_provenance} if not explicit_abstract and staged.abstract_provenance else {}),
                 **({"doi": doi_str} if doi_str else {}),
+                "metadata_status": resolved_meta.metadata_status,
+                "metadata_source": resolved_meta.metadata_source,
+                "metadata_provenance": resolved_meta.provenance,
                 "private_upload": True,
             },
         )
@@ -1926,9 +1969,14 @@ async def workspace_papers_upload(
             resolution.paper_id,
             title=cleaned_title,
             authors=parsed_authors,
-            publication_year=parsed_year,
+            publication_year=resolved_year,
+            venue=resolved_venue,
             abstract=cleaned_abstract,
             doi=doi_str,
+            metadata_status=resolved_meta.metadata_status,
+            metadata_source=resolved_meta.metadata_source,
+            metadata_provenance=resolved_meta.provenance,
+            preserve_existing_valid=True,
             existing_paper=existing_stored,
         )
         paper_uuid = str(stored_paper.paper_id)
@@ -2077,6 +2125,137 @@ def workspace_paper_retry_ingestion(
             "asset": _serialize_asset(asset),
             "processing_status": _derive_processing_status(record, asset),
             "ingestion": record,
+        }
+    except HTTPException:
+        raise
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+
+
+class MetadataRepairRequest(BaseModel):
+    dry_run: bool = False
+
+
+def _execute_single_paper_metadata_repair(
+    caller: AuthenticatedCaller,
+    stored: StoredPaperRecord,
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    aliases = get_identifiers_for_paper(caller, stored.paper_id)
+    plan = build_metadata_repair_plan(
+        paper_id=str(stored.paper_id),
+        stored_title=stored.title,
+        stored_metadata=stored.metadata,
+        stored_year=stored.publication_year,
+        stored_venue=stored.venue,
+        stored_abstract=stored.abstract,
+        identifiers=aliases,
+        perform_lookup=True,
+    )
+    if dry_run or not plan["should_update"]:
+        return {
+            **plan,
+            "applied": False,
+            "dry_run": dry_run,
+            "paper": stored_paper_to_metadata_dict(stored, aliases),
+        }
+
+    proposed = plan["proposed"]
+    repaired_at = datetime.now(timezone.utc).isoformat()
+    updated = patch_owned_paper_metadata(
+        caller,
+        stored.paper_id,
+        title=proposed.get("title"),
+        authors=proposed.get("authors") or None,
+        publication_year=proposed.get("year"),
+        venue=proposed.get("venue"),
+        abstract=proposed.get("abstract") if "abstract" in plan["changed_fields"] else None,
+        doi=plan.get("doi"),
+        metadata_status=plan["metadata_status"],
+        metadata_source=plan["metadata_source"],
+        metadata_provenance=plan["provenance"],
+        metadata_repaired_at=repaired_at,
+        existing_paper=stored,
+    )
+    return {
+        **plan,
+        "applied": True,
+        "dry_run": False,
+        "repaired_at": repaired_at,
+        "paper": stored_paper_to_metadata_dict(updated, aliases),
+    }
+
+
+@app.post("/api/workspaces/{workspace_id}/papers/{paper_id}/repair-metadata")
+def workspace_paper_repair_metadata(
+    workspace_id: str = Path(..., min_length=1, max_length=100),
+    paper_id: str = Path(..., min_length=1, max_length=500),
+    body: MetadataRepairRequest | None = None,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    """Safely repair bibliographic metadata for one workspace paper in place.
+
+    Preserves the canonical paper UUID, workspace attachment, private Storage
+    assets, checksums, folder assignment, reading status, and owner isolation.
+    """
+    _enforce_user_rate_limit(caller, "default")
+    dry_run = bool(body.dry_run) if body is not None else False
+    try:
+        ws = get_owned_workspace(caller, workspace_id)
+        if ws is None:
+            raise WorkspaceNotFoundError("Workspace not found.")
+        resolved_paper_id = _resolve_single_paper_for_caller(caller, _clean_text(paper_id, "paper_id"))
+        if not is_valid_uuid(resolved_paper_id):
+            raise HTTPException(status_code=404, detail="Paper not found.")
+        ws_paper_ids = set(list_workspace_paper_uuids(caller, ws.workspace_id))
+        if normalize_uuid(resolved_paper_id) not in ws_paper_ids:
+            raise HTTPException(status_code=404, detail="Paper is not attached to this workspace.")
+        stored = get_owned_paper(caller, resolved_paper_id)
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Paper not found.")
+        return _execute_single_paper_metadata_repair(caller, stored, dry_run=dry_run)
+    except HTTPException:
+        raise
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+
+
+@app.post("/api/workspaces/{workspace_id}/repair-metadata")
+def workspace_repair_metadata_batch(
+    workspace_id: str = Path(..., min_length=1, max_length=100),
+    body: MetadataRepairRequest | None = None,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    """Preview or apply safe in-place bibliographic metadata repair for a workspace."""
+    _enforce_user_rate_limit(caller, "heavy")
+    dry_run = True if body is None else bool(body.dry_run)
+    try:
+        ws = get_owned_workspace(caller, workspace_id)
+        if ws is None:
+            raise WorkspaceNotFoundError("Workspace not found.")
+        ws_paper_ids = list_workspace_paper_uuids(caller, ws.workspace_id)
+        results: list[dict[str, Any]] = []
+        updated_count = 0
+        needs_review_count = 0
+        for pid in ws_paper_ids:
+            stored = get_owned_paper(caller, pid)
+            if stored is None:
+                continue
+            item = _execute_single_paper_metadata_repair(caller, stored, dry_run=dry_run)
+            results.append(item)
+            if item.get("applied"):
+                updated_count += 1
+            if item.get("needs_review"):
+                needs_review_count += 1
+        return {
+            "workspace_id": str(ws.workspace_id),
+            "dry_run": dry_run,
+            "total_papers": len(results),
+            "changes_proposed": sum(1 for r in results if r.get("should_update")),
+            "updated_count": updated_count,
+            "needs_review_count": needs_review_count,
+            "results": results,
         }
     except HTTPException:
         raise
