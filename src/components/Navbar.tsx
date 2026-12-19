@@ -97,10 +97,12 @@ export const Navbar: React.FC<NavbarProps> = ({ onLogout, isLoggingOut = false }
       <header className="rg-glass sticky top-0 z-50 flex h-[64px] shrink-0 items-center gap-2 border-x-0 border-t-0 px-3 sm:gap-4 sm:px-5">
         <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-4">
           <button
+            id="sidebar-toggle-button"
             type="button"
             onClick={toggleSidebar}
             aria-label="Toggle navigation"
             aria-expanded={isSidebarOpen}
+            aria-controls="primary-sidebar-drawer"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-transparent text-slate-600 transition-colors duration-150 hover:border-blue-200/70 hover:bg-blue-50/70 hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 dark:text-slate-300 dark:hover:border-slate-700 dark:hover:bg-slate-800/70 dark:hover:text-white"
           >
             <Menu className="h-5 w-5" />

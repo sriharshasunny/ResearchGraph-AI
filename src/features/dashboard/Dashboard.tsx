@@ -101,7 +101,7 @@ export const Dashboard: React.FC = () => {
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.35 }}
           aria-labelledby="dashboard-search-title"
-          className="relative isolate min-h-[420px] lg:min-h-[446px] overflow-hidden rounded-[26px] border border-blue-200/60 dark:border-indigo-500/30 bg-gradient-to-r from-sky-100/30 via-slate-50/20 to-[#0b193d] dark:from-[#080E1A] dark:to-[#0B132B] px-5 py-4 sm:px-7 sm:py-5 lg:px-8 lg:py-5 shadow-[0_12px_45px_-12px_rgba(15,23,42,0.12)] dark:shadow-[0_16px_50px_-10px_rgba(2,6,23,0.85)] transition-all duration-300"
+          className="relative isolate min-h-[400px] lg:min-h-[426px] overflow-hidden rounded-[26px] border border-blue-200/60 dark:border-indigo-500/30 bg-gradient-to-r from-sky-100/30 via-slate-50/20 to-[#0b193d] dark:from-[#080E1A] dark:to-[#0B132B] px-5 py-4 sm:px-7 sm:py-5 lg:px-8 lg:py-5 shadow-[0_12px_45px_-12px_rgba(15,23,42,0.12)] dark:shadow-[0_16px_50px_-10px_rgba(2,6,23,0.85)] transition-all duration-300"
           style={{
             backgroundImage: theme === 'dark'
               ? `
@@ -122,7 +122,7 @@ export const Dashboard: React.FC = () => {
             <ResearchKnowledgeCore />
           </div>
 
-          <div className="relative z-10 grid min-h-[343px] lg:min-h-[363px] items-center gap-3 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] xl:gap-5 pointer-events-none">
+          <div className="relative z-10 grid min-h-[323px] lg:min-h-[343px] items-center gap-3 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] xl:gap-5 pointer-events-none">
             <div className="relative max-w-[610px] lg:-translate-y-1 pointer-events-auto">
               {/* Badge */}
               <div className="mb-2.5 inline-flex items-center gap-1.5 rounded-full border border-blue-200/90 dark:border-indigo-400/40 bg-white/90 dark:bg-slate-900/90 px-3 py-1 text-[9.5px] font-bold tracking-[0.12em] text-[#4F46E5] dark:text-indigo-300 shadow-[0_2px_10px_rgba(37,99,235,0.12)] dark:shadow-[0_2px_14px_rgba(99,102,241,0.25)] backdrop-blur-md transition-colors duration-200">

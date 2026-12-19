@@ -18,8 +18,6 @@ interface ResearchKnowledgeCoreProps {
   onNavigate?: (target: string) => void;
 }
 
-const CORE_PILL_IDS = ['papers', 'authors', 'graph', 'insights', 'concepts', 'datasets', 'citations'] as const;
-
 interface EarthCanvasBundle {
   day: HTMLCanvasElement;
   spec: HTMLCanvasElement;
@@ -85,50 +83,50 @@ function detectCorePerfProfile(): CorePerfProfile {
   if (isSoft || cores <= 4 || mem <= 4 || isIntegrated) {
     return {
       tier: 'lite',
-      dprCap: Math.min(rawDpr, 1.0),
-      antialias: false,
-      precision: 'mediump',
-      texW: 512,
-      texH: 256,
-      earthWSeg: 48,
-      earthHSeg: 36,
-      cloudWSeg: 40,
-      cloudHSeg: 28,
-      dustCount: 36,
-      maxAniso: 1,
+      dprCap: Math.min(rawDpr, 1.25),
+      antialias: true,
+      precision: 'highp',
+      texW: 1024,
+      texH: 512,
+      earthWSeg: 64,
+      earthHSeg: 48,
+      cloudWSeg: 48,
+      cloudHSeg: 36,
+      dustCount: 40,
+      maxAniso: 2,
       useGlowFilter: false,
     };
   }
   if (isDiscrete && cores >= 8 && mem >= 8) {
     return {
       tier: 'high',
-      dprCap: Math.min(rawDpr, 1.5),
+      dprCap: Math.min(rawDpr, 2.0),
       antialias: true,
       precision: 'highp',
-      texW: 1024,
-      texH: 512,
-      earthWSeg: 84,
-      earthHSeg: 56,
-      cloudWSeg: 56,
-      cloudHSeg: 42,
+      texW: 2048,
+      texH: 1024,
+      earthWSeg: 96,
+      earthHSeg: 64,
+      cloudWSeg: 64,
+      cloudHSeg: 48,
       dustCount: 75,
-      maxAniso: 4,
+      maxAniso: 8,
       useGlowFilter: true,
     };
   }
   return {
     tier: 'balanced',
-    dprCap: Math.min(rawDpr, 1.25),
-    antialias: rawDpr <= 1.1,
-    precision: 'mediump',
-    texW: 640,
-    texH: 320,
-    earthWSeg: 64,
-    earthHSeg: 48,
-    cloudWSeg: 48,
-    cloudHSeg: 36,
+    dprCap: Math.min(rawDpr, 1.5),
+    antialias: true,
+    precision: 'highp',
+    texW: 1536,
+    texH: 768,
+    earthWSeg: 72,
+    earthHSeg: 52,
+    cloudWSeg: 56,
+    cloudHSeg: 40,
     dustCount: 54,
-    maxAniso: 2,
+    maxAniso: 4,
     useGlowFilter: true,
   };
 }
@@ -1206,7 +1204,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
     const onPointerUp = (e: PointerEvent) => {
       isDragging = false;
-      try { canvas.releasePointerCapture(e.pointerId); } catch {}
+      try { canvas.releasePointerCapture(e.pointerId); } catch { }
     };
 
     canvas.addEventListener('pointerdown', onPointerDown);
@@ -1239,13 +1237,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const G_X = (tmpProj.x + 1) * 0.5 * W;
       const G_Y = (1 - tmpProj.y) * 0.5 * H;
       const screenGlobeR = (GLOBE_R / 5.2) * (H / (2 * Math.tan(THREE.MathUtils.degToRad(19))));
-      const totalPills = CORE_PILL_IDS.length;
+      const totalPills = pillDefs.length;
       const nextPos: Record<
         string,
         { x: number; y: number; startX: number; startY: number; ax: number; ay: number }
       > = {};
 
-      CORE_PILL_IDS.forEach((pillId, index) => {
+      pillDefs.forEach((p, index) => {
         const tSlot = (index - (totalPills - 1) / 2) / ((totalPills - 1) / 2);
         const stepY = Math.min(50, Math.max(42, (H - 96) / 6));
         let py = G_Y + tSlot * (3 * stepY);
@@ -1254,7 +1252,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         const rimAngle = tSlot * (Math.PI * 0.31);
         const ax = G_X + screenGlobeR * Math.cos(rimAngle);
         const ay = G_Y + screenGlobeR * Math.sin(rimAngle);
-        pillBaseAnchorY[pillId] = ay;
+        pillBaseAnchorY[p.id] = ay;
 
         const baseLineLen = 46;
         const contourOffset = Math.cos(tSlot * (Math.PI * 0.48)) * 32;
@@ -1263,7 +1261,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         if (startX > maxStartX) startX = maxStartX;
         if (startX < ax + 28) startX = ax + 28;
 
-        nextPos[pillId] = { x: startX, y: py, startX, startY: py, ax, ay };
+        nextPos[p.id] = { x: startX, y: py, startX, startY: py, ax, ay };
       });
       setPillPositions(nextPos);
     };
@@ -1301,7 +1299,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     let lastAnchorDeltaPx = 0;
 
     const applyDpr = (nextDpr: number) => {
-      const clamped = Math.max(0.75, Math.min(perf.dprCap, nextDpr));
+      const clamped = Math.max(1.0, Math.min(perf.dprCap, nextDpr));
       if (Math.abs(clamped - activeDpr) < 0.05) return;
       activeDpr = clamped;
       renderer.setPixelRatio(activeDpr);
@@ -1326,13 +1324,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
     const intersectionObserver = 'IntersectionObserver' in window
       ? new IntersectionObserver(
-          (entries) => {
-            isInView = Boolean(entries[0]?.isIntersecting);
-            if (shouldRun()) startLoop();
-            else stopLoop();
-          },
-          { rootMargin: '120px 0px' }
-        )
+        (entries) => {
+          isInView = Boolean(entries[0]?.isIntersecting);
+          if (shouldRun()) startLoop();
+          else stopLoop();
+        },
+        { rootMargin: '120px 0px' }
+      )
       : null;
     intersectionObserver?.observe(container);
 
@@ -1355,7 +1353,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       fpsFrames++;
       if (now - fpsWinStart >= 650) {
         const avgMs = (now - fpsWinStart) / fpsFrames;
-        if (avgMs > 18.5 && activeDpr > 0.8) {
+        if (avgMs > 22.0 && activeDpr > 1.0) {
           applyDpr(activeDpr - 0.15);
           if (avgMs > 24) setUseSvgGlow(false);
         }
@@ -1667,12 +1665,12 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const anchorDeltaPx = -bobY * screenPerWorldY;
       if (Math.abs(anchorDeltaPx - lastAnchorDeltaPx) >= 0.45) {
         lastAnchorDeltaPx = anchorDeltaPx;
-        for (let idx = 0; idx < CORE_PILL_IDS.length; idx++) {
-          const pillId = CORE_PILL_IDS[idx];
-          const baseY = pillBaseAnchorY[pillId];
+        for (let idx = 0; idx < pillDefs.length; idx++) {
+          const p = pillDefs[idx];
+          const baseY = pillBaseAnchorY[p.id];
           if (baseY === undefined) continue;
           const nextAy = (baseY + anchorDeltaPx).toFixed(1);
-          const refs = svgBeaconRefs.current[pillId];
+          const refs = svgBeaconRefs.current[p.id];
           if (!refs) continue;
           if (refs.lineGlow) refs.lineGlow.setAttribute('y2', nextAy);
           if (refs.lineMain) refs.lineMain.setAttribute('y2', nextAy);
