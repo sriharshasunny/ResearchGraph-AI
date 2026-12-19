@@ -1,6 +1,7 @@
-"""Phase 10B staging integration tests: local PersistentClient end-to-end + gated live staging hooks."""
+"""Staging integration tests: local in-memory RAG contract + gated live Supabase/pgvector hooks."""
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -73,15 +74,90 @@ def test_staging_suite_rejects_production_environment(monkeypatch):
         reject_production_environment()
 
 
-def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypatch, tmp_path):
-    """Local integration test using real pypdf, real ChromaDB PersistentClient, and real SQLite."""
+class _InMemoryVectorCollection:
+    """Small deterministic adapter fake for exercising the full RAG pipeline without a remote DB."""
+
+    def __init__(self):
+        self.records = {}
+        self.metadata = {"hnsw:space": "cosine", "rg:storage_backend": "test_memory"}
+
+    @classmethod
+    def _matches(cls, metadata, where):
+        if not where:
+            return True
+        if "$and" in where:
+            return all(cls._matches(metadata, item) for item in where["$and"])
+        if "$or" in where:
+            return any(cls._matches(metadata, item) for item in where["$or"])
+        return all(metadata.get(key) == value for key, value in where.items())
+
+    def upsert(self, *, ids, documents, metadatas, embeddings):
+        for record_id, document, metadata, embedding in zip(ids, documents, metadatas, embeddings):
+            self.records[record_id] = {
+                "document": document,
+                "metadata": dict(metadata),
+                "embedding": list(embedding),
+            }
+
+    def get(self, *, where, limit=100, offset=0, include=None):
+        selected = [
+            (record_id, record)
+            for record_id, record in self.records.items()
+            if self._matches(record["metadata"], where)
+        ]
+        selected.sort(key=lambda pair: (
+            pair[1]["metadata"].get("chunk_index", 0),
+            pair[0],
+        ))
+        page = selected[offset:offset + limit]
+        requested = set(include or ("documents", "metadatas"))
+        result = {"ids": [record_id for record_id, _ in page]}
+        if "documents" in requested:
+            result["documents"] = [record["document"] for _, record in page]
+        if "metadatas" in requested:
+            result["metadatas"] = [dict(record["metadata"]) for _, record in page]
+        if "embeddings" in requested:
+            result["embeddings"] = [list(record["embedding"]) for _, record in page]
+        return result
+
+    def query(self, *, query_embeddings, n_results=8, where=None, include=None):
+        query_vector = list(query_embeddings[0])
+        query_norm = math.sqrt(sum(value * value for value in query_vector)) or 1.0
+        matches = []
+        for record_id, record in self.records.items():
+            if not self._matches(record["metadata"], where):
+                continue
+            vector = record["embedding"]
+            vector_norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+            dot = sum(a * b for a, b in zip(query_vector, vector))
+            distance = 1.0 - (dot / (query_norm * vector_norm))
+            matches.append((distance, record_id, record))
+        matches.sort(key=lambda item: (item[0], item[1]))
+        matches = matches[:n_results]
+        return {
+            "ids": [[record_id for _, record_id, _ in matches]],
+            "documents": [[record["document"] for _, _, record in matches]],
+            "metadatas": [[dict(record["metadata"]) for _, _, record in matches]],
+            "distances": [[distance for distance, _, _ in matches]],
+        }
+
+    def delete(self, *, where):
+        for record_id in [
+            key for key, value in self.records.items()
+            if self._matches(value["metadata"], where)
+        ]:
+            self.records.pop(record_id, None)
+
+
+def test_local_end_to_end_pdf_to_pgvector_pipeline_contract_and_isolation(monkeypatch, tmp_path):
+    """Exercise pypdf, ingestion generations, hybrid retrieval and owner isolation locally."""
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path / "rg_local"))
     monkeypatch.setenv("APP_ENV", "test")
-    monkeypatch.delenv("CHROMA_API_KEY", raising=False)
-    monkeypatch.delenv("CHROMA_HOST", raising=False)
     monkeypatch.delenv("NEO4J_URI", raising=False)
 
     embedder = rag_eval.DeterministicEvalEmbedder()
+    vector_collection = _InMemoryVectorCollection()
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kwargs: vector_collection)
     monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", embedder.model)
     monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", str(embedder.dimension))
     monkeypatch.setenv("RAG_MAX_COSINE_DISTANCE", "0.95")
@@ -110,7 +186,7 @@ def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypa
         "topics": ["Clinical QA", "GraphRAG"],
     }
 
-    # Test with real PersistentClient + real pypdf + Neo4j intentionally unavailable (partial graph tolerance)
+    # Test with real pypdf + isolated vector adapter fake + Neo4j intentionally unavailable (partial graph tolerance)
     claimed_rec, should_run = pipeline.claim_ingestion_status(USER_A, PAPER_A, provider_metadata=meta_a)
     assert should_run is True
     with (
@@ -159,7 +235,7 @@ def test_local_end_to_end_pdf_to_chromadb_to_rag_workflow_and_isolation(monkeypa
         assert len(wf.citations) >= 1
         assert wf.gap_candidates and all(g.verified_global_novelty is False for g in wf.gap_candidates)
 
-    # Reconciliation sweep runs cleanly on real local Chroma PersistentClient without errors
+    # Reconciliation sweep cleans up through the same collection interface without errors
     sweep = reconciler.run_reconciliation_sweep(extra_targets=[(USER_A, PAPER_A)])
     assert sweep["errors"] == []
 
@@ -263,32 +339,51 @@ def test_live_staging_neo4j_connectivity_and_constraints(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not os.getenv("CHROMA_HOST", "").strip() and not _strict_live_mode(),
-    reason="Live staging CHROMA_HOST is not configured.",
+    not os.getenv("TEST_POSTGRES_DSN", "").strip() and not _strict_live_mode(),
+    reason="Dedicated non-production TEST_POSTGRES_DSN is not configured.",
 )
-def test_live_staging_chromadb_vector_roundtrip():
-    if not os.getenv("CHROMA_HOST", "").strip():
-        pytest.fail("Live staging CHROMA_HOST is missing in strict live mode.")
+def test_live_staging_pgvector_roundtrip():
+    """Verify the staging PostgreSQL target has pgvector and can store/search a 768-dim vector."""
+    target = staging_preflight.verify_non_production_staging_target(
+        require_allowlist=True,
+        require_dsn=True,
+    )
+    if not target.get("verified_non_production"):
+        pytest.fail(f"Refusing pgvector round-trip against an unverified staging target: {target.get('reason')}")
 
-    collection = pipeline._chroma_collection()
-    dimension = pipeline.GeminiProvider().dimension
-    probe_id = f"rg-staging-probe-{uuid.uuid4().hex}"
-    probe_vector = [1.0] + [0.0] * (dimension - 1)
-    try:
-        collection.add(
-            ids=[probe_id],
-            embeddings=[probe_vector],
-            documents=["ResearchGraph AI ephemeral staging ChromaDB round-trip probe."],
-            metadatas=[{"rg_staging_probe": True}],
+    dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.fail("TEST_POSTGRES_DSN is required for strict live pgvector verification.")
+
+    import psycopg
+
+    vector = "[" + ",".join(["1"] + ["0"] * 767) + "]"
+    probe_id = f"rg-pgvector-probe-{uuid.uuid4().hex}"
+    with psycopg.connect(dsn) as connection:
+        extension = connection.execute(
+            "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+        ).fetchone()
+        assert extension and extension[0], "pgvector extension is not installed in staging."
+        connection.execute(
+            "CREATE TEMP TABLE rg_pgvector_roundtrip_probe ("
+            "probe_id text PRIMARY KEY, embedding extensions.vector(768) NOT NULL)"
         )
-        result = collection.query(query_embeddings=[probe_vector], n_results=1)
-        result_ids = result.get("ids") or []
-        assert result_ids and probe_id in result_ids[0]
-    finally:
-        try:
-            collection.delete(ids=[probe_id])
-        except Exception as exc:
-            raise AssertionError("Live staging ChromaDB probe cleanup failed.") from exc
+        connection.execute(
+            "INSERT INTO rg_pgvector_roundtrip_probe (probe_id, embedding) "
+            "VALUES (%s, %s::extensions.vector(768))",
+            (probe_id, vector),
+        )
+        row = connection.execute(
+            "SELECT probe_id, embedding <=> %s::extensions.vector(768) AS distance "
+            "FROM rg_pgvector_roundtrip_probe WHERE probe_id = %s",
+            (vector, probe_id),
+        ).fetchone()
+        assert row is not None and row[0] == probe_id
+        assert abs(float(row[1])) < 1e-6
+        connection.execute(
+            "DELETE FROM rg_pgvector_roundtrip_probe WHERE probe_id = %s",
+            (probe_id,),
+        )
 
 
 @pytest.mark.skipif(
