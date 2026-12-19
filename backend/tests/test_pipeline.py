@@ -2711,6 +2711,153 @@ def test_pgvector_pipeline_cow_with_in_memory_collection(monkeypatch, tmp_path):
     assert len(chunks) == 1
     assert chunks[0]["metadata"]["title"] == "In-memory pgvector CoW Title v2"
 
+class _InMemoryNeo4jGraphSimulator:
+    """In-memory Neo4j simulator supporting canonical 4-node writes, 2-stmt deletes, and queries."""
+
+    def __init__(self, edition: str = "community") -> None:
+        self.edition = edition
+        self.ddl_executed: list[str] = []
+        self.papers: dict[tuple[str, str], dict] = {}
+        self.chunks: dict[str, dict] = {}
+        self.entities: dict[str, dict] = {}
+        self.evidences: dict[str, dict] = {}
+        self.has_chunk: set[tuple[str, str]] = set()
+        self.has_evidence: set[tuple[str, str]] = set()
+        self.ev_subject: dict[str, tuple[str, str]] = {}
+        self.ev_object: dict[str, tuple[str, str]] = {}
+        self.ev_supported_by: set[tuple[str, str]] = set()
+
+    def session(self, **_kwargs):
+        sim = self
+
+        class FakeRes:
+            def __init__(self, rows=None):
+                self._rows = rows or []
+
+            def __iter__(self):
+                return iter(self._rows)
+
+            def consume(self):
+                return None
+
+        class FakeRow:
+            def __init__(self, mapping):
+                self._m = mapping
+
+            def data(self):
+                return dict(self._m)
+
+            def __getitem__(self, key):
+                return self._m[key]
+
+        class FakeSession:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute_write(self, fn):
+                return fn(self)
+
+            def run(self, cypher: str, **params):
+                if cypher.startswith("CREATE CONSTRAINT") or cypher.startswith("CREATE INDEX"):
+                    sim.ddl_executed.append(cypher)
+                    return FakeRes()
+                if "CALL dbms.components()" in cypher:
+                    return FakeRes([FakeRow({"edition": sim.edition})])
+                if "MERGE (p:Paper" in cypher:
+                    sim.papers[(params["owner_id"], params["paper_uuid"])] = dict(params)
+                    return FakeRes()
+                if "MERGE (c:Chunk" in cypher:
+                    ckey = params["chunk_node_key"]
+                    sim.chunks[ckey] = dict(params)
+                    sim.has_chunk.add((params["paper_uuid"], ckey))
+                    return FakeRes()
+                if "MERGE (e:Entity" in cypher:
+                    ekey = params["entity_key"]
+                    sim.entities[ekey] = dict(params)
+                    return FakeRes()
+                if "MERGE (ev:Evidence" in cypher:
+                    evid = params["evidence_id"]
+                    sim.evidences[evid] = dict(params)
+                    sim.has_evidence.add((params["paper_uuid"], evid))
+                    return FakeRes()
+                if "MERGE (ev)-[:SUBJECT]->(s)" in cypher:
+                    if "paper_uuid:$paper_uuid" in cypher:
+                        sim.ev_subject[params["evidence_id"]] = ("Paper", params["paper_uuid"])
+                    else:
+                        sim.ev_subject[params["evidence_id"]] = ("Entity", params["subject_key"])
+                    return FakeRes()
+                if "MERGE (ev)-[:OBJECT]->(o)" in cypher:
+                    if "paper_uuid:$paper_uuid" in cypher:
+                        sim.ev_object[params["evidence_id"]] = ("Paper", params["paper_uuid"])
+                    else:
+                        sim.ev_object[params["evidence_id"]] = ("Entity", params["object_key"])
+                    return FakeRes()
+                if "MERGE (ev)-[:SUPPORTED_BY]->(c)" in cypher:
+                    sim.ev_supported_by.add((params["evidence_id"], params["chunk_node_key"]))
+                    return FakeRes()
+                if "DETACH DELETE ev" in cypher:
+                    for eid in [
+                        k for k, v in list(sim.evidences.items())
+                        if v.get("owner_id") == params["owner_id"]
+                        and v.get("paper_uuid") == params["paper_uuid"]
+                        and v.get("generation_id") == params["obsolete_gen"]
+                    ]:
+                        sim.evidences.pop(eid, None)
+                        sim.ev_subject.pop(eid, None)
+                        sim.ev_object.pop(eid, None)
+                    return FakeRes()
+                if "DETACH DELETE c" in cypher:
+                    for ckey in [
+                        k for k, v in list(sim.chunks.items())
+                        if v.get("owner_id") == params["owner_id"]
+                        and v.get("paper_uuid") == params["paper_uuid"]
+                        and v.get("generation_id") == params["obsolete_gen"]
+                    ]:
+                        sim.chunks.pop(ckey, None)
+                    return FakeRes()
+                if "RETURN DISTINCT n.generation_id AS gid" in cypher:
+                    found: dict[str, int | None] = {}
+                    for coll in (sim.chunks.values(), sim.evidences.values()):
+                        for rec in coll:
+                            if rec.get("owner_id") == params["owner_id"] and rec.get("paper_uuid") == params["paper_uuid"]:
+                                found[rec["generation_id"]] = rec.get("generation_seq")
+                    return FakeRes([FakeRow({"gid": gid, "gseq": gseq}) for gid, gseq in found.items()])
+                if "RETURN count(n) AS cnt" in cypher:
+                    cnt = sum(
+                        1 for rec in [*sim.chunks.values(), *sim.evidences.values()]
+                        if rec.get("owner_id") == params["owner_id"]
+                        and rec.get("paper_uuid") == params["paper_uuid"]
+                        and rec.get("generation_id") == params["generation_id"]
+                    )
+                    return FakeRes([FakeRow({"cnt": cnt})])
+                if "RETURN p, ev, s, o" in cypher:
+                    rows = []
+                    for eid, ev in sim.evidences.items():
+                        if (
+                            ev.get("owner_id") != params["owner_id"]
+                            or ev.get("paper_uuid") not in params["paper_ids"]
+                            or ev.get("generation_id") not in params["generation_ids"]
+                        ):
+                            continue
+                        p = sim.papers.get((params["owner_id"], ev["paper_uuid"]))
+                        st, sk = sim.ev_subject.get(eid, ("", ""))
+                        ot, ok = sim.ev_object.get(eid, ("", ""))
+                        s_node = p if st == "Paper" else sim.entities.get(sk)
+                        o_node = p if ot == "Paper" else sim.entities.get(ok)
+                        if p and s_node and o_node:
+                            rows.append(FakeRow({"p": p, "ev": ev, "s": s_node, "o": o_node}))
+                    return FakeRes(rows[:params.get("limit", 500)])
+                return FakeRes()
+
+        return FakeSession()
+
+    def close(self) -> None:
+        return None
+
+
 def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     paper_uuid = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f001"

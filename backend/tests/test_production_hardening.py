@@ -806,6 +806,11 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         test_staging_validation.test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monkeypatch)
     with pytest.raises(BaseException, match="TEST_NEO4J"):
         test_staging_validation.test_live_staging_neo4j_connectivity_and_constraints(monkeypatch)
+    # Configure dedicated non-production staging identity so pgvector reaches TEST_POSTGRES_DSN validation.
+    monkeypatch.setenv("TEST_SUPABASE_URL", "https://eeipjpnxbqjbgmqlxpxp.supabase.co")
+    monkeypatch.setenv("RG_STAGING_PROJECT_ALLOWLIST", "eeipjpnxbqjbgmqlxpxp")
+    monkeypatch.setenv("RG_STAGING_CONFIRMED", "1")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
     with pytest.raises(BaseException, match="TEST_POSTGRES_DSN"):
         test_staging_validation.test_live_staging_pgvector_roundtrip()
     with pytest.raises(BaseException, match="GEMINI_API_KEY"):
