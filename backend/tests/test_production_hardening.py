@@ -1021,7 +1021,7 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_ok_modern_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_run_bounded_pgvector_readiness", return_value=(True, None)),
     ):
         res_ok = client.get("/api/health/ready")
     assert res_ok.status_code == 200
@@ -1065,7 +1065,7 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_db_42501_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_run_bounded_pgvector_readiness", return_value=(True, None)),
     ):
         res_42501 = client.get("/api/health/ready")
     assert res_42501.status_code == 200
@@ -1096,7 +1096,7 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_rls_403_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_run_bounded_pgvector_readiness", return_value=(True, None)),
     ):
         res_403 = client.get("/api/health/ready")
     assert res_403.status_code == 200
@@ -1118,7 +1118,7 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
 
         with (
             patch("backend.pipeline.requests.get", side_effect=_bad_key_get),
-            patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+            patch.object(pipeline, "_run_bounded_pgvector_readiness", return_value=(True, None)),
         ):
             res_auth = client.get("/api/health/ready")
         assert res_auth.status_code == 503
@@ -1142,7 +1142,7 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_pgrst_missing_table),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_run_bounded_pgvector_readiness", return_value=(True, None)),
     ):
         res_tbl = client.get("/api/health/ready")
     assert res_tbl.status_code == 503
@@ -1162,7 +1162,7 @@ def test_supabase_postgrest_readiness_publishable_key_rls_and_failures(monkeypat
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_net_fail_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_run_bounded_pgvector_readiness", return_value=(True, None)),
     ):
         res_net = client.get("/api/health/ready")
     assert res_net.status_code == 503
