@@ -114,8 +114,14 @@
 .landing-shell input:focus-visible { outline: 3px solid rgba(47, 107, 255, .48); outline-offset: 3px; }
 .landing-shell h1,
 .landing-shell h2 { text-wrap: balance; }
-.landing-nav-wrap { position: sticky; top: 10px; z-index: 50; padding: 10px clamp(16px, 4vw, 56px) 0; }
-.landing-nav { display: flex; align-items: center; justify-content: space-between; gap: 18px; max-width: 1320px; min-height: 66px; margin: auto; padding: 8px 14px 8px 17px; border: 1px solid rgba(181, 204, 239, .23); border-radius: 18px; background: rgba(7, 17, 37, .64); box-shadow: 0 12px 34px -22px rgba(0, 0, 0, .68); backdrop-filter: blur(16px); }
+.landing-nav-wrap {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  padding: 12px clamp(16px, 4vw, 56px) 10px;
+  background: linear-gradient(180deg, rgba(3, 9, 29, .95) 0%, rgba(3, 9, 29, .78) 74%, rgba(3, 9, 29, 0) 100%);
+}
+.landing-nav { display: flex; align-items: center; justify-content: space-between; gap: 18px; max-width: 1320px; min-height: 66px; margin: auto; padding: 8px 14px 8px 17px; border: 1px solid rgba(153, 198, 255, .20); border-radius: 18px; background: rgba(6, 13, 34, .92); box-shadow: 0 12px 30px -22px rgba(0, 0, 0, .82); backdrop-filter: blur(14px); }
 .landing-nav .landing-brand { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; border: 0; padding: 3px 5px; background: transparent; color: #F1F6FF; font-size: 16px; font-weight: 760; white-space: nowrap; }
 .landing-nav .landing-brand b { color: #77BFFF; }
 .landing-brand-mark { display: grid; width: 36px; height: 36px; place-items: center; border: 1px solid rgba(126, 170, 255, .32); border-radius: 12px; background: rgba(45, 99, 205, .2); color: #65BFFF; }
@@ -1258,12 +1264,12 @@
     linear-gradient(180deg, rgba(4, 10, 31, .14), rgba(6, 12, 38, .72) 68%, rgba(22, 17, 57, .9)),
     url('/research-universe-library.svg') center top / cover fixed;
 }
-.landing-nav-wrap { padding-top: 22px; }
+.landing-nav-wrap { top: 0; padding: 12px clamp(16px, 4vw, 56px) 10px; background: linear-gradient(180deg, rgba(3, 9, 29, .95) 0%, rgba(3, 9, 29, .78) 74%, rgba(3, 9, 29, 0) 100%); }
 .landing-nav {
   max-width: 1410px;
-  border-color: rgba(153, 198, 255, .36);
-  background: linear-gradient(105deg, rgba(8, 18, 48, .78), rgba(29, 43, 103, .68), rgba(86, 43, 125, .64));
-  box-shadow: 0 18px 42px -28px rgba(0, 0, 0, .9), inset 0 1px 0 rgba(255,255,255,.12);
+  border-color: rgba(153, 198, 255, .26);
+  background: linear-gradient(105deg, rgba(6, 13, 34, .94), rgba(16, 26, 58, .92), rgba(40, 22, 68, .90));
+  box-shadow: 0 14px 36px -24px rgba(0, 0, 0, .92);
 }
 .landing-nav-links { background: rgba(3, 12, 38, .24); border: 1px solid rgba(170, 211, 255, .16); border-radius: 999px; padding: 3px; }
 .landing-nav-links button.active { background: linear-gradient(105deg, rgba(45, 120, 255, .46), rgba(147, 83, 255, .34)); color: #FFFFFF; }
