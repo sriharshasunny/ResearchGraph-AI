@@ -88,20 +88,39 @@ def _parse_vector(raw: Any) -> list[float]:
     return result
 
 
-def _owner_is_guaranteed(where: Any, owner_id: str) -> bool:
+def _owner_scope(where: Any) -> str | None:
+    """Return the single owner UUID represented throughout a filter tree."""
     if not isinstance(where, dict):
-        return False
-    if where.get("owner_id") == owner_id:
-        return True
-    if "$and" in where:
-        children = where["$and"]
-        return isinstance(children, list) and any(_owner_is_guaranteed(child, owner_id) for child in children)
-    if "$or" in where:
-        children = where["$or"]
-        return isinstance(children, list) and bool(children) and all(
-            _owner_is_guaranteed(child, owner_id) for child in children
-        )
-    return False
+        return None
+    owners: set[str] = set()
+    if "owner_id" in where:
+        raw = where["owner_id"]
+        if isinstance(raw, dict):
+            if set(raw) != {"$eq"}:
+                raise PgVectorStoreError("Owner filters only support equality.")
+            raw = raw["$eq"]
+        if raw is not None:
+            owners.add(str(raw))
+    for operator in ("$and", "$or"):
+        if operator in where:
+            children = where[operator]
+            if not isinstance(children, list) or not children:
+                raise PgVectorStoreError(f"Vector filter '{operator}' must contain a non-empty list.")
+            child_owners = [_owner_scope(child) for child in children]
+            present = {value for value in child_owners if value is not None}
+            if operator == "$or":
+                if len(present) != 1 or any(value is None for value in child_owners):
+                    raise PgVectorStoreError("Every branch of an OR vector filter must be owner-scoped identically.")
+                owners.update(present)
+            else:
+                owners.update(present)
+    if len(owners) > 1:
+        raise PgVectorStoreError("Vector filter contains conflicting owner scopes.")
+    return next(iter(owners), None)
+
+
+def _owner_is_guaranteed(where: Any, owner_id: str) -> bool:
+    return bool(owner_id) and _owner_scope(where) == owner_id
 
 
 def _compile_where(where: dict[str, Any]) -> tuple[str, list[Any]]:
@@ -275,7 +294,7 @@ class PostgresVectorCollection:
     ) -> dict[str, Any]:
         if not query_embeddings:
             return {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
-        owner_id = str(where.get("owner_id") or "")
+        owner_id = str(_owner_scope(where) or "")
         if not _owner_is_guaranteed(where, owner_id) or not owner_id:
             raise PgVectorStoreError("Dense vector retrieval must be scoped to the authenticated owner.")
         vector = _vector_literal(query_embeddings[0], self.embedding_dimension)
