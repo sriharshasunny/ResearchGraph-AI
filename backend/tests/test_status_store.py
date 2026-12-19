@@ -112,7 +112,11 @@ def test_postgres_startup_requires_runtime_state_and_alias_relations(
             return self
 
         def fetchone(self):
-            return {"runtime_state": state_relation, "runtime_aliases": alias_relation}
+            return {
+                "runtime_state": state_relation,
+                "runtime_aliases": alias_relation,
+                "paper_chunks": "paper_chunks_table",
+            }
 
     class FakePool:
         def wait(self, timeout):
