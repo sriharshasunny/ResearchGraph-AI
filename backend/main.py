@@ -1065,6 +1065,121 @@ def _resolve_scope_paper_ids_for_caller(
     return list(dict.fromkeys(resolved))
 
 
+def _resolve_compare_paper_ids_for_caller(
+    caller: AuthenticatedCaller,
+    *,
+    workspace_id: str | None = None,
+    paper_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Resolve explicit Compare selections to unique canonical, authorized paper IDs.
+
+    Unlike `_resolve_scope_paper_ids_for_caller`, this never substitutes all workspace
+    papers for an explicit selection, never silently drops unauthorized/out-of-workspace
+    papers, and rejects duplicate canonical identities with HTTP 409.
+    """
+    explicit = [
+        pid.strip()
+        for pid in (paper_ids or ())
+        if isinstance(pid, str) and pid.strip()
+    ]
+    if not explicit:
+        raise HTTPException(
+            status_code=422,
+            detail="Select between 2 and 10 authorized papers to compare using RAG and Knowledge Graph.",
+        )
+
+    ws_paper_set: set[str] | None = None
+    if workspace_id is not None and workspace_id.strip():
+        try:
+            ws = get_owned_workspace(caller, workspace_id.strip())
+            if ws is None:
+                raise HTTPException(status_code=404, detail="Workspace not found.")
+            ws_paper_set = set(list_workspace_paper_uuids(caller, ws.workspace_id))
+        except HTTPException:
+            raise
+        except PaperIdentityError as exc:
+            _raise_identity_http_error(exc)
+
+    resolved: list[str] = []
+    seen_canonical: set[str] = set()
+    for raw_pid in explicit:
+        try:
+            parsed = parse_external_identifier(raw_pid)
+        except InvalidIdentifierError:
+            parsed = None
+
+        canonical_id: str | None = None
+        dedupe_key: str
+
+        if parsed is not None and parsed.kind == "internal_uuid" and parsed.uuid_value is not None:
+            try:
+                stored = get_owned_paper(caller, parsed.uuid_value)
+            except PaperIdentityError as exc:
+                _raise_identity_http_error(exc)
+            if stored is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="One or more selected papers were not found or are not accessible.",
+                )
+            canonical_id = str(stored.paper_id)
+            dedupe_key = f"uuid:{canonical_id.lower()}"
+        elif parsed is not None and parsed.identifier is not None:
+            norm_key = f"{parsed.identifier.identifier_type}:{parsed.identifier.normalized_value.lower()}"
+            try:
+                lookup = lookup_paper_ids_by_identifiers(caller, [parsed.identifier])
+            except IdentityConfigurationError:
+                if ws_paper_set is not None:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Paper identity service is not configured for workspace comparison.",
+                    )
+                canonical_id = raw_pid
+                dedupe_key = norm_key
+            except PaperIdentityError as exc:
+                _raise_identity_http_error(exc)
+            else:
+                if lookup is not None:
+                    canonical_id = str(lookup.paper_id)
+                    dedupe_key = f"uuid:{canonical_id.lower()}"
+                elif ws_paper_set is not None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="One or more selected papers were not found in this workspace.",
+                    )
+                else:
+                    canonical_id = raw_pid
+                    dedupe_key = norm_key
+        else:
+            if ws_paper_set is not None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="One or more selected papers do not belong to the active workspace.",
+                )
+            canonical_id = raw_pid
+            dedupe_key = f"raw:{raw_pid.lower()}"
+
+        if ws_paper_set is not None and canonical_id not in ws_paper_set:
+            raise HTTPException(
+                status_code=403,
+                detail="One or more selected papers do not belong to the active workspace.",
+            )
+
+        if dedupe_key in seen_canonical:
+            raise HTTPException(
+                status_code=409,
+                detail="The same research paper was selected more than once. Please choose two different papers.",
+            )
+        seen_canonical.add(dedupe_key)
+        resolved.append(canonical_id)
+
+    if len(resolved) < 2 or len(resolved) > 10:
+        raise HTTPException(
+            status_code=422,
+            detail="Select between 2 and 10 authorized papers to compare using RAG and Knowledge Graph.",
+        )
+    return resolved
+
+
 @app.get("/")
 def root():
     return {"message": "ResearchGraph AI API", "health": "/api/health"}
@@ -3340,16 +3455,11 @@ def compare_papers(
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     _enforce_user_rate_limit(caller, "heavy")
-    authorized_ids = _resolve_scope_paper_ids_for_caller(
+    authorized_ids = _resolve_compare_paper_ids_for_caller(
         caller,
         workspace_id=request.workspace_id,
         paper_ids=request.paper_ids,
     )
-    if len(authorized_ids) < 2 or len(authorized_ids) > 10:
-        raise HTTPException(
-            status_code=422,
-            detail="Select between 2 and 10 authorized papers to compare using RAG and Knowledge Graph.",
-        )
     try:
         return run_compare_papers(
             caller.user_id,
