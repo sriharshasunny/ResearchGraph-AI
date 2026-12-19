@@ -116,6 +116,7 @@ class AppSettings:
     smoke_ai_global_per_window: int = 10
     private_uploads_required: bool = False
     chroma_readiness_timeout_seconds: float = 5.0
+    pgvector_readiness_timeout_seconds: float = 5.0
 
 
 def _parse_operator_user_ids() -> tuple[str, ...]:
@@ -191,6 +192,12 @@ def load_settings() -> AppSettings:
         chroma_readiness_timeout_seconds=_parse_float_env(
             "RG_CHROMA_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0
         ),
+        pgvector_readiness_timeout_seconds=_parse_float_env(
+            "RG_PGVECTOR_READINESS_TIMEOUT_SECONDS",
+            _parse_float_env("RG_CHROMA_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0),
+            minimum=0.1,
+            maximum=30.0,
+        ),
     )
 
 
@@ -203,10 +210,6 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
 
     if cfg.rag_retrieval_mode not in {"dense", "hybrid"}:
         raise ConfigurationError("RAG_RETRIEVAL_MODE must be either 'dense' or 'hybrid'.")
-
-    chroma_cloud_flags = (cfg.chroma_api_key_set, cfg.chroma_tenant_set, cfg.chroma_database_set)
-    if any(chroma_cloud_flags) and not all(chroma_cloud_flags):
-        raise ConfigurationError("Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE together.")
 
     neo4j_flags = (bool(cfg.neo4j_uri), cfg.neo4j_username_set, cfg.neo4j_password_set)
     if any(neo4j_flags) and not all(neo4j_flags):
@@ -253,7 +256,8 @@ def redacted_config_summary(settings: AppSettings | None = None) -> dict[str, ob
         "gemini_embedding_model": cfg.gemini_embedding_model,
         "gemini_embedding_dimension": cfg.gemini_embedding_dimension,
         "gemini_llm_model": cfg.gemini_llm_model,
-        "chroma_mode": "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local_persistent"),
+        "vector_store": "supabase_pgvector",
+        "vector_dimension": cfg.gemini_embedding_dimension,
         "neo4j_configured": bool(cfg.neo4j_uri and cfg.neo4j_username_set and cfg.neo4j_password_set),
         "neo4j_required": cfg.neo4j_required,
         "strict_env": cfg.app_env in _STRICT_ENVS,
