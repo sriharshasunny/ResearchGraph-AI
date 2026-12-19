@@ -403,7 +403,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     # 1. Env vars set, but Supabase Auth unreachable -> 503 (env vars alone never prove readiness)
     with (
         patch("backend.pipeline.requests.get", side_effect=requests.ConnectionError("dns failure")),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
     ):
         res_sb_down = client.get("/api/health/ready")
@@ -427,7 +427,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_jwks_only_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
     ):
         res_pg_down = client.get("/api/health/ready")
@@ -452,7 +452,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_anon_rls_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
     ):
         res_rls_honest = client.get("/api/health/ready")
@@ -483,7 +483,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_missing_schema_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
     ):
         res_missing_assets = client.get("/api/health/ready")
@@ -508,7 +508,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_public_bucket_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
     ):
         res_public = client.get("/api/health/ready")
@@ -532,7 +532,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", side_effect=pipeline.PipelineError("Neo4j offline")),
     ):
         res_partial = client.get("/api/health/ready")
@@ -549,7 +549,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     monkeypatch.delenv("NEO4J_PASSWORD", raising=False)
     with (
         patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
     ):
         res_neo_partial = client.get("/api/health/ready")
     assert res_neo_partial.status_code == 503
@@ -562,7 +562,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     monkeypatch.setenv("NEO4J_REQUIRED", "false")
     with (
         patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
     ):
         res_no_neo = client.get("/api/health/ready")
     assert res_no_neo.status_code == 200
