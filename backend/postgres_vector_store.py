@@ -313,10 +313,10 @@ class PostgresVectorCollection:
         limit = max(1, min(int(n_results), 500))
         sql = (
             f"SELECT record_id, content, metadata, "
-            f"(embedding <=> %s::{_VECTOR_TYPE}(768)) AS distance "
+            f"(embedding OPERATOR(extensions.<=>) %s::{_VECTOR_TYPE}(768)) AS distance "
             f"FROM {_TABLE} WHERE ({filter_sql}) AND embedding_model = %s "
             "AND embedding_dimension = %s "
-            f"ORDER BY embedding <=> %s::{_VECTOR_TYPE}(768), chunk_index ASC, record_id ASC LIMIT %s"
+            f"ORDER BY embedding OPERATOR(extensions.<=>) %s::{_VECTOR_TYPE}(768), chunk_index ASC, record_id ASC LIMIT %s"
         )
         query_params = [vector, *params, self.embedding_model, self.embedding_dimension, vector, limit]
         with database.readonly_connection() as connection:
