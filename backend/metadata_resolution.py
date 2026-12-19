@@ -22,7 +22,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 
-import httpx
+import requests
 
 from .identifiers import InvalidIdentifierError, normalize_doi
 from .private_assets import (
@@ -165,8 +165,12 @@ def _reconstruct_openalex_abstract(inverted_index: Any) -> str | None:
 
 
 def _default_http_get(url: str, headers: Mapping[str, str], timeout: float) -> Any:
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        return client.get(url, headers=dict(headers))
+    return requests.get(
+        url,
+        headers=dict(headers),
+        timeout=float(timeout),
+        allow_redirects=True,
+    )
 
 
 def _safe_json_from_response(response: Any) -> dict[str, Any] | None:
