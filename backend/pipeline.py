@@ -6653,6 +6653,7 @@ def query_research(
     paper_ids: list[str] | None = None,
     *,
     answer_plan: dict[str, Any] | None = None,
+    conversation_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     paper_ids = list(dict.fromkeys(paper_ids or []))
     if len(paper_ids) > 50:
@@ -6874,7 +6875,23 @@ def query_research(
             "separately by title and cite its individual [S#] passages without conflating papers.\n"
             f"Selected paper metadata records: {json.dumps(compact_profiles, ensure_ascii=False)}\n\n"
         )
+    history_note = ""
+    if conversation_history:
+        compact_turns = []
+        for turn in conversation_history[-4:]:
+            role = str(turn.get("role") or "").strip().lower()
+            content = " ".join(str(turn.get("content") or "").split())[:350]
+            if role in {"user", "assistant"} and content:
+                compact_turns.append(f"{role.title()}: {content}")
+        if compact_turns:
+            history_note = (
+                "Recent conversation context (use only to resolve follow-up references like 'it', 'that method', "
+                "or 'its limitations'; ground every factual claim strictly in the retrieved evidence below):\n"
+                + "\n".join(compact_turns)
+                + "\n\n"
+            )
     user_prompt = (
+        f"{history_note}"
         f"Original research question: {normalized_question}\n"
         f"Structured answer plan: {json.dumps(answer_plan or {}, ensure_ascii=False)}\n\n"
         f"{paper_profiles_note}"

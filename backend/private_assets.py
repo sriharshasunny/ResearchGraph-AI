@@ -418,6 +418,278 @@ def extract_abstract_from_pdf_pages(
     return None, None
 
 
+_GENERIC_PDF_TITLE_PATTERNS = re.compile(
+    r"^(?:"
+    r"untitled(?:\s+document)?|"
+    r"microsoft\s+word.*|"
+    r"powerpoint\s+presentation|"
+    r"document\s*\d*|"
+    r"paper\s*\d*|"
+    r"manuscript\s*\d*|"
+    r"preprint\s*\d*|"
+    r"draft\s*\d*|"
+    r"slides?\s*\d*|"
+    r"presentation\s*\d*|"
+    r"export\s*\d*|"
+    r"scan(?:ned)?\s*(?:document)?\s*\d*|"
+    r"pdf\s*(?:document)?\s*\d*|"
+    r"full\s*text|"
+    r"article|"
+    r"research\s+paper|"
+    r"template|"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r")$",
+    re.I,
+)
+
+_TITLE_STOP_LINE_RE = re.compile(
+    r"^(?:"
+    r"abstract\b|"
+    r"a\s+b\s+s\s+t\s+r\s+a\s+c\s+t\b|"
+    r"keywords?\b|"
+    r"index\s+terms\b|"
+    r"1[\.\)]\s*introduction\b|"
+    r"i\.\s*introduction\b|"
+    r"introduction\b"
+    r")",
+    re.I,
+)
+
+_TITLE_BOILERPLATE_LINE_RE = re.compile(
+    r"(?:"
+    r"\bdoi\s*:|"
+    r"\barxiv\s*:|"
+    r"https?://|"
+    r"www\.|"
+    r"@[a-z0-9.-]+\.[a-z]{2,}|"
+    r"\bissn\b|\bisbn\b|"
+    r"\bcopyright\b|©|\ball\s+rights\s+reserved\b|"
+    r"\bproceedings\s+of\b|"
+    r"^(?:international\s+)?journal\s+of\b|"
+    r"^(?:ieee|acm)\s+transactions\b|"
+    r"^transactions\s+on\b|"
+    r"^conference\s+on\b|"
+    r"\bpublished\s+(?:in|online|by)\b|"
+    r"\baccepted\s+(?:for|by|manuscript)\b|"
+    r"\bpreprint\s+(?:submitted|available)\b|"
+    r"\bvol(?:ume)?\.\s*\d+|\bno\.\s*\d+|\bpp\.\s*\d+|"
+    r"\buniversity\b|\bdepartment\s+of\b|\binstitute\s+of\b|\bschool\s+of\b|\blaboratory\b|"
+    r"^\d{1,4}$|"
+    r"^page\s+\d+\s*(?:of\s+\d+)?$"
+    r")",
+    re.I,
+)
+
+_PDF_FILE_EXT_RE = re.compile(r"\.(?:pdf|docx?|pptx?|tex|ps)$", re.I)
+
+
+def _normalize_title_tokens(value: str) -> set[str]:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (value or "").casefold())
+    return {tok for tok in cleaned.split() if len(tok) >= 3}
+
+
+def is_suspicious_pdf_title(
+    raw_title: str | None,
+    *,
+    from_page_one: bool = False,
+) -> bool:
+    """Return True when a PDF title candidate is invalid, generic, or author-like.
+
+    Preserves legitimate uppercase academic titles such as ``DEEP LEARNING`` and
+    (when verified on page 1) ``TRANSFORMERS``. Continues to reject concatenated
+    author-name metadata such as ``SHUJUANZHANG``.
+    """
+    if not isinstance(raw_title, str):
+        return True
+    cleaned = re.sub(r"\s+", " ", raw_title).strip()
+    if len(cleaned) < 4 or len(cleaned) > 260:
+        return True
+    if _PDF_FILE_EXT_RE.search(cleaned):
+        return True
+    if _GENERIC_PDF_TITLE_PATTERNS.match(cleaned):
+        return True
+    words = cleaned.split()
+    if len(words) == 1:
+        if "_" in cleaned or "-" in cleaned:
+            return True
+        if not from_page_one:
+            # Unverified single-word PDF /Title metadata (e.g. "SHUJUANZHANG") is
+            # suspicious unless confirmed against the actual first page.
+            if cleaned.isupper() and len(cleaned) >= 6:
+                return True
+            if len(cleaned) >= 10:
+                return True
+    alpha_chars = sum(1 for ch in cleaned if ch.isalpha())
+    if alpha_chars < 4 or (alpha_chars / max(len(cleaned), 1)) < 0.45:
+        return True
+    return False
+
+
+def _looks_like_author_line(line: str) -> bool:
+    text = line.strip()
+    if not text:
+        return True
+    if "@" in text or re.search(r"\b(?:orcid|corresponding|email|e-mail)\b", text, re.I):
+        return True
+    if re.search(r"[\*\†\‡\§¶]|\d+$", text) and "," in text:
+        return True
+    if "," in text and len(text.split(",")) >= 2 and not re.search(r":", text):
+        parts = [p.strip() for p in re.split(r"[,&]|\band\b", text) if p.strip()]
+        if len(parts) >= 2 and all(1 <= len(p.split()) <= 4 and p[0].isupper() for p in parts[:3]):
+            return True
+    return False
+
+
+def _first_page_entry(sample_pages: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return ONLY page 1. Never fall back to page 2 body text."""
+    if not sample_pages:
+        return None
+    for page in sample_pages:
+        if page.get("page") == 1:
+            return page
+    # If callers omitted the explicit page key, inspect only index 0.
+    first = sample_pages[0]
+    if "page" not in first:
+        return first
+    return None
+
+
+def extract_title_from_pdf_pages(sample_pages: Sequence[dict[str, Any]]) -> str | None:
+    """Conservatively extract the academic paper title from page 1 ONLY.
+
+    If page 1 has no extractable text, returns ``None`` and never infers a title
+    from page 2 body text.
+    """
+    first_page = _first_page_entry(sample_pages)
+    if not first_page:
+        return None
+    raw_text = str(first_page.get("text") or "")
+    if not raw_text.strip():
+        return None
+
+    candidate_lines: list[str] = []
+    for raw_line in raw_text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            if candidate_lines:
+                break
+            continue
+        if _TITLE_STOP_LINE_RE.match(line):
+            break
+        if _TITLE_BOILERPLATE_LINE_RE.search(line):
+            if candidate_lines:
+                break
+            continue
+        if _looks_like_author_line(line):
+            if candidate_lines:
+                break
+            continue
+        if len(line) < 4:
+            continue
+        candidate_lines.append(line)
+        if len(candidate_lines) >= 4 or len(" ".join(candidate_lines)) >= 200:
+            break
+
+    if not candidate_lines:
+        return None
+    merged = re.sub(r"-\s+", "", " ".join(candidate_lines))
+    merged = re.sub(r"\s+", " ", merged).strip(" .;,")[:220]
+    words = merged.split()
+    if len(words) < 1 or len(merged) < 4:
+        return None
+    # Single-word titles on page 1 must be substantial alphabetic academic words
+    if len(words) == 1 and (not merged.isalpha() or len(merged) < 6):
+        return None
+    if is_suspicious_pdf_title(merged, from_page_one=True):
+        return None
+    return merged
+
+
+def resolve_pdf_title_hint(
+    raw_meta_title: str | None,
+    sample_pages: Sequence[dict[str, Any]],
+) -> str | None:
+    """Validate PDF metadata /Title against page 1 only.
+
+    - Preserves valid metadata titles when page 1 has no extractable title.
+    - Preserves legitimate uppercase titles such as ``DEEP LEARNING`` and
+      (when confirmed on page 1) ``TRANSFORMERS``.
+    - Rejects concatenated author-name metadata such as ``SHUJUANZHANG``.
+    - Never infers a title from page 2 body text.
+    """
+    meta_clean = (
+        re.sub(r"\s+", " ", raw_meta_title).strip()[:220]
+        if isinstance(raw_meta_title, str) and raw_meta_title.strip()
+        else None
+    )
+    page_title = extract_title_from_pdf_pages(sample_pages)
+
+    if meta_clean:
+        # If page 1 explicitly confirms a suspicious-looking single-word uppercase title
+        # (such as "TRANSFORMERS"), accept it.
+        if page_title and meta_clean.casefold() == page_title.casefold():
+            return page_title
+        if not is_suspicious_pdf_title(meta_clean, from_page_one=False):
+            if not page_title:
+                return meta_clean
+            meta_tokens = _normalize_title_tokens(meta_clean)
+            page_tokens = _normalize_title_tokens(page_title)
+            if not meta_tokens or not page_tokens:
+                return page_title
+            overlap = len(meta_tokens & page_tokens) / max(min(len(meta_tokens), len(page_tokens)), 1)
+            if overlap >= 0.45:
+                return meta_clean
+            return page_title
+
+    return page_title
+
+
+def suggest_paper_title_repair(
+    stored_title: str | None,
+    sample_pages: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Read-only repair recommendation for an existing paper record with a suspicious title."""
+    current = re.sub(r"\s+", " ", str(stored_title or "")).strip()
+    page_title = extract_title_from_pdf_pages(sample_pages)
+    if not page_title:
+        return {
+            "should_repair": False,
+            "current_title": current or None,
+            "suggested_title": None,
+            "reason": "no_verified_page_title",
+        }
+    if not current or is_suspicious_pdf_title(current, from_page_one=False):
+        if current and current.casefold() == page_title.casefold():
+            return {
+                "should_repair": False,
+                "current_title": current,
+                "suggested_title": None,
+                "reason": "stored_title_confirmed_on_page_one",
+            }
+        return {
+            "should_repair": True,
+            "current_title": current or None,
+            "suggested_title": page_title,
+            "reason": "stored_title_suspicious_or_missing",
+        }
+    cur_tokens = _normalize_title_tokens(current)
+    page_tokens = _normalize_title_tokens(page_title)
+    if cur_tokens and page_tokens:
+        overlap = len(cur_tokens & page_tokens) / max(min(len(cur_tokens), len(page_tokens)), 1)
+        if overlap < 0.35 and len(page_tokens) >= 2:
+            return {
+                "should_repair": True,
+                "current_title": current,
+                "suggested_title": page_title,
+                "reason": "stored_title_contradicts_first_page",
+            }
+    return {
+        "should_repair": False,
+        "current_title": current,
+        "suggested_title": None,
+        "reason": "stored_title_looks_valid",
+    }
+
 def _inspect_pdf_file_details(
     temp_path: Path,
 ) -> tuple[int, str | None, tuple[str, ...], str, str | None, dict[str, Any] | None]:
@@ -464,10 +736,9 @@ def _inspect_pdf_file_details(
         meta = getattr(reader, "metadata", None) or {}
         raw_title = meta.get("/Title") if hasattr(meta, "get") else None
         raw_author = meta.get("/Author") if hasattr(meta, "get") else None
-        title_hint = (
-            str(raw_title).strip()[:200]
-            if isinstance(raw_title, str) and raw_title.strip()
-            else None
+        title_hint = resolve_pdf_title_hint(
+            str(raw_title) if isinstance(raw_title, str) else None,
+            sample_pages,
         )
         raw_meta_authors: list[str] = []
         if isinstance(raw_author, str) and raw_author.strip():

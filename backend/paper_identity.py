@@ -684,15 +684,23 @@ def mutate_research_chat_session(caller: AuthenticatedCaller, *, session_id: str
     return rows[0] if rows else None
 
 
-def list_research_chat_messages(caller: AuthenticatedCaller, session_id: str) -> list[dict[str, Any]]:
+def list_research_chat_messages(
+    caller: AuthenticatedCaller,
+    session_id: str,
+    *,
+    limit: int = 1000,
+    descending: bool = False,
+) -> list[dict[str, Any]]:
     session = get_research_chat_session(caller, session_id)
     if not session:
         raise WorkspaceResourceNotFoundError("Research session was not found.")
     caller_uuid, token = _validate_caller(caller)
     project_url, key = _supabase_rpc_config()
+    safe_limit = max(1, min(int(limit), 1000))
+    order = "created_at.desc,id.desc" if descending else "created_at.asc,id.asc"
     return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
         resource="research_chat_messages", params={"select": "*", "owner_id": f"eq.{caller_uuid}",
-        "session_id": f"eq.{session['id']}", "order": "created_at.asc,id.asc", "limit": "1000"})
+        "session_id": f"eq.{session['id']}", "order": order, "limit": str(safe_limit)})
 
 
 def append_research_chat_message(caller: AuthenticatedCaller, session_id: str,
