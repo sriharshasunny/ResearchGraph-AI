@@ -130,10 +130,10 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
                   </p>
                   <div className="p-4 rounded-2xl bg-white/5 border border-white/10 text-xs font-mono text-gray-300">
                     <div className="text-white font-semibold">CORE ARCHITECTURE SPECIFICATION:</div>
-                    <div className="mt-1 text-cyan-300">• 204.8M Works Scanned across 45+ Scientific Fields</div>
+                    <div className="mt-1 text-cyan-300">• Research Discovery Across Scholarly Repositories</div>
                     <div className="text-cyan-300">• Connected Knowledge Graph &amp; Citation Links</div>
-                    <div className="text-cyan-300">• Sub-14ms Multi-Hop Graph Traversal Latency</div>
-                    <div className="text-cyan-300">• Real-Time Multi-Agent RAG Synthesis with Verified DOI Anchors</div>
+                    <div className="text-cyan-300">• Graph-Based Exploration of Research Connections</div>
+                    <div className="text-cyan-300">• Evidence-Grounded Research Synthesis with Source Provenance</div>
                   </div>
                 </div>
               )}
