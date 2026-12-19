@@ -12,9 +12,9 @@ import uuid
 from typing import Any, Iterable, Sequence
 
 try:
-    from . import status_store
+    from . import postgres_status_store as database
 except ImportError:  # Supports backend-root execution: uvicorn main:app
-    import status_store  # type: ignore[no-redef]
+    import postgres_status_store as database  # type: ignore[no-redef]
 
 
 _TABLE = "app_private.paper_chunks"
@@ -290,7 +290,7 @@ class PostgresVectorCollection:
                 content_fingerprint, text_fingerprint, metadata_fingerprint, metadata_json,
             ))
 
-        with status_store.write_transaction() as connection:
+        with database.write_transaction() as connection:
             for row in prepared:
                 connection.execute(statement, row)
 
@@ -319,7 +319,7 @@ class PostgresVectorCollection:
             f"ORDER BY embedding <=> %s::{_VECTOR_TYPE}(768), chunk_index ASC, record_id ASC LIMIT %s"
         )
         query_params = [vector, *params, self.embedding_model, self.embedding_dimension, vector, limit]
-        with status_store.readonly_connection() as connection:
+        with database.readonly_connection() as connection:
             rows = connection.execute(sql, tuple(query_params)).fetchall()
 
         ids = [row["record_id"] for row in rows]
@@ -362,7 +362,7 @@ class PostgresVectorCollection:
             f"SELECT {', '.join(fields)} FROM {_TABLE} WHERE ({filter_sql}) "
             "ORDER BY chunk_index ASC, record_id ASC LIMIT %s OFFSET %s"
         )
-        with status_store.readonly_connection() as connection:
+        with database.readonly_connection() as connection:
             rows = connection.execute(sql, tuple([*params, safe_limit, safe_offset])).fetchall()
 
         result: dict[str, Any] = {"ids": [row["record_id"] for row in rows]}
@@ -380,16 +380,16 @@ class PostgresVectorCollection:
         if not _owner_is_guaranteed(where, owner_id) or not owner_id:
             raise PgVectorStoreError("Vector deletion must be scoped to the authenticated owner.")
         filter_sql, params = _compile_where(where)
-        with status_store.write_transaction() as connection:
+        with database.write_transaction() as connection:
             connection.execute(f"DELETE FROM {_TABLE} WHERE ({filter_sql})", tuple(params))
 
     def count(self) -> int:
-        with status_store.readonly_connection() as connection:
+        with database.readonly_connection() as connection:
             row = connection.execute(f"SELECT count(*) AS total FROM {_TABLE}").fetchone()
         return int(row["total"])
 
     def heartbeat(self) -> None:
-        with status_store.readonly_connection() as connection:
+        with database.readonly_connection() as connection:
             row = connection.execute(
                 "SELECT "
                 "(SELECT extversion FROM pg_extension WHERE extname = 'vector') AS vector_version, "
