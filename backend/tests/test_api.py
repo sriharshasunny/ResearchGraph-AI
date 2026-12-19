@@ -2305,3 +2305,115 @@ def test_compare_explicit_selection_duplicates_and_workspace_isolation(monkeypat
     eleven = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(1, 12)]
     too_many = client.post("/api/compare", json={"paper_ids": eleven})
     assert too_many.status_code == 422
+def test_research_session_ask_persists_user_and_assistant_on_success_and_error(monkeypatch, signed_in_user):
+    import uuid
+    from fastapi import HTTPException
+
+    session_id = str(uuid.UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+    ws_id = str(uuid.UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd"))
+    stored_messages: list[dict] = []
+
+    session_row = {
+        "id": session_id,
+        "owner_id": TEST_USER_ID,
+        "title": "New Research Session",
+        "scope_mode": "workspace",
+        "workspace_id": ws_id,
+        "scoped_paper_ids": [],
+        "pinned": False,
+        "created_at": "2026-12-19T10:00:00Z",
+        "updated_at": "2026-12-19T10:00:00Z",
+    }
+
+    monkeypatch.setattr(
+        main,
+        "get_research_chat_session",
+        lambda caller, sid: session_row if sid == session_id else None,
+    )
+    monkeypatch.setattr(
+        main,
+        "append_research_chat_message",
+        lambda caller, sid, values: (
+            stored_messages.append({
+                "id": f"msg-{len(stored_messages) + 1}",
+                "session_id": sid,
+                "created_at": "2026-12-19T10:00:01Z",
+                **values,
+            })
+            or stored_messages[-1]
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "mutate_research_chat_session",
+        lambda caller, *, session_id, values: {**session_row, **values},
+    )
+    monkeypatch.setattr(main, "_record_activity_after_success", lambda caller, payload: None)
+
+    # 1. Foreign/missing session still fails closed with 404 without writing any messages
+    assert client.post(
+        "/api/research/sessions/00000000-0000-4000-8000-000000009999/ask",
+        json={"question": "Should be rejected"},
+    ).status_code == 404
+    assert stored_messages == []
+
+    # 2. Successful retrieval persists both user and assistant messages
+    monkeypatch.setattr(
+        main,
+        "rag",
+        lambda req, caller: {
+            "answer": "Two papers are in your workspace.",
+            "answer_type": "grounded_generation",
+            "citations": [],
+            "graph_evidence": [],
+            "shared_entities": ["GraphRAG"],
+        },
+    )
+    ok = client.post(
+        f"/api/research/sessions/{session_id}/ask",
+        json={"question": "How many papers are in my workspace?"},
+    )
+    assert ok.status_code == 200
+    assert len(stored_messages) == 2
+    assert stored_messages[0]["role"] == "user"
+    assert stored_messages[1]["role"] == "assistant"
+    assert stored_messages[1]["answer_type"] == "grounded_generation"
+
+    # 3. Failed retrieval (HTTPException) preserves user message AND persists assistant error message
+    stored_messages.clear()
+    def _fail_retrieval(req, caller):
+        raise HTTPException(
+            status_code=503,
+            detail="Vector retrieval failed. Confirm Supabase PostgreSQL pgvector is available.",
+        )
+    monkeypatch.setattr(main, "rag", _fail_retrieval)
+    fail_res = client.post(
+        f"/api/research/sessions/{session_id}/ask",
+        json={"question": "Explain RAG failures"},
+    )
+    assert fail_res.status_code == 503
+    assert len(stored_messages) == 2
+    assert stored_messages[0]["role"] == "user"
+    assert stored_messages[0]["content"] == "Explain RAG failures"
+    assert stored_messages[1]["role"] == "assistant"
+    assert stored_messages[1]["answer_type"] == "error"
+    assert "retrieve" in stored_messages[1]["content"].lower()
+
+    # 4. Unexpected exception produces a safe user-facing response and persists error message
+    stored_messages.clear()
+    def _boom(req, caller):
+        raise RuntimeError("postgresql://secret:password@internal-host/db")
+    monkeypatch.setattr(main, "rag", _boom)
+    boom_res = client.post(
+        f"/api/research/sessions/{session_id}/ask",
+        json={"question": "Trigger unexpected failure"},
+    )
+    assert boom_res.status_code == 503
+    assert "secret" not in boom_res.json()["detail"].lower()
+    assert "password" not in boom_res.json()["detail"].lower()
+    assert len(stored_messages) == 2
+    assert stored_messages[0]["role"] == "user"
+    assert stored_messages[1]["role"] == "assistant"
+    assert stored_messages[1]["answer_type"] == "error"
+    assert "password" not in stored_messages[1]["content"].lower()
+    assert "secret" not in stored_messages[1]["content"].lower()
