@@ -2558,59 +2558,27 @@ def _chroma_collection(
     *,
     expected_schema_version: str | None = None,
 ):
+    """Return the Supabase pgvector collection adapter used by ingestion and retrieval."""
     model = (expected_model or os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
     dimension = _configured_embedding_dimension(model, expected_dimension)
     schema_version = _configured_chroma_schema_version(expected_schema_version)
-    expected_metadata = {
-        "hnsw:space": "cosine",
-        "rg:embedding_model": model,
-        "rg:embedding_dimension": dimension,
-        "rg:schema_version": schema_version,
-    }
     try:
-        import chromadb
-
-        timeout_s = max(1.0, min(60.0, float(os.getenv("RG_CHROMA_REQUEST_TIMEOUT_SECONDS", "15.0"))))
-        cloud_settings = [os.getenv("CHROMA_API_KEY"), os.getenv("CHROMA_TENANT"), os.getenv("CHROMA_DATABASE")]
-        if any(cloud_settings):
-            if not all(cloud_settings):
-                raise PipelineError("Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE.")
-            client = chromadb.CloudClient(
-                api_key=cloud_settings[0],
-                tenant=cloud_settings[1],
-                database=cloud_settings[2],
-            )
-            _apply_remote_chroma_client_timeouts(client, timeout_s)
-        else:
-            host = os.getenv("CHROMA_HOST")
-            if host:
-                auth_headers = _remote_chroma_auth_headers()
-                http_kwargs: dict[str, Any] = {
-                    "host": host,
-                    "port": int(os.getenv("CHROMA_PORT", "8000")),
-                    "ssl": os.getenv("CHROMA_SSL", "true").lower() == "true",
-                }
-                if auth_headers:
-                    http_kwargs["headers"] = auth_headers
-                client = chromadb.HttpClient(**http_kwargs)
-                _apply_remote_chroma_client_timeouts(client, timeout_s)
-            else:
-                client = chromadb.PersistentClient(path=str(_root() / "chroma"))
-        collection = client.get_or_create_collection(
-            name=os.getenv("CHROMA_COLLECTION", "researchgraph_public"),
-            metadata=expected_metadata,
+        try:
+            from .postgres_vector_store import PostgresVectorCollection
+        except ImportError:  # Supports backend-root execution: uvicorn main:app
+            from postgres_vector_store import PostgresVectorCollection
+        return PostgresVectorCollection(
+            embedding_model=model,
+            embedding_dimension=dimension,
+            schema_version=schema_version,
         )
-        _validate_chroma_collection_compatibility(
-            collection,
-            expected_model=model,
-            expected_dimension=dimension,
-            expected_schema_version=schema_version,
-        )
-        return collection
     except PipelineError:
         raise
     except Exception as exc:
-        raise PipelineError("ChromaDB is unavailable. Check the Chroma Cloud credentials, CHROMA_HOST connection, or local storage configuration.") from exc
+        raise PipelineError(
+            "Supabase pgvector is unavailable. Confirm SUPABASE_DB_URL, the private paper_chunks schema, "
+            "the vector extension, and researchgraph_runtime permissions."
+        ) from exc
 
 
 _ORIGINAL_CHROMA_COLLECTION = _chroma_collection
