@@ -55,7 +55,7 @@ def test_non_production_target_safety_gate_blocks_production_and_mismatched_dsn(
     assert res_ok["dsn_project_match"] is True
 
 
-def test_failure_matrix_storage_pdf_embedding_and_chromadb(monkeypatch, tmp_path):
+def test_failure_matrix_storage_pdf_embedding_and_pgvector(monkeypatch, tmp_path):
     """Covers Scenarios 1 (Storage failure), 2 (PDF parse failure), 3 (Embedding timeout), 4 (Chroma failure)."""
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path / "m1"))
 
@@ -108,12 +108,12 @@ def test_failure_matrix_storage_pdf_embedding_and_chromadb(monkeypatch, tmp_path
             pipeline.GeminiProvider().embed(["Verify bounded timeout"])
     assert len(sleep_calls) == 1
 
-    # Scenario 4: ChromaDB unavailable degrades readiness cleanly to 503 without secret leaks
-    with patch.object(pipeline, "_chroma_collection", side_effect=pipeline.PipelineError("chroma offline")):
+    # Scenario 4: pgvector unavailable degrades readiness cleanly to 503 without secret leaks
+    with patch.object(pipeline, "_probe_pgvector_readiness", side_effect=pipeline.PipelineError("pgvector offline")):
         code, payload = pipeline.readiness_status()
         assert code == 503
         assert payload["status"] == "not_ready"
-        assert payload["services"]["chromadb"]["available"] is False
+        assert payload["services"]["pgvector"]["available"] is False
 
 
 def test_failure_matrix_neo4j_graph_lease_duplicate_and_reconciliation(monkeypatch, tmp_path):
@@ -126,6 +126,11 @@ def test_failure_matrix_neo4j_graph_lease_duplicate_and_reconciliation(monkeypat
     monkeypatch.setenv("GEMINI_EMBEDDING_MODEL", embedder.model)
     monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", str(embedder.dimension))
     monkeypatch.setenv("RAG_MAX_COSINE_DISTANCE", "0.95")
+    vector_collection = rag_eval.InMemoryEvalCollection(
+        model=embedder.model,
+        dimension=embedder.dimension,
+    )
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: vector_collection)
 
     pdf_file = tmp_path / "valid.pdf"
     pdf_file.write_bytes(
