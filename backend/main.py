@@ -2133,7 +2133,7 @@ def workspace_paper_retry_ingestion(
 
 
 class MetadataRepairRequest(BaseModel):
-    dry_run: bool = False
+    dry_run: bool = True
 
 
 def _execute_single_paper_metadata_repair(
@@ -2200,7 +2200,7 @@ def workspace_paper_repair_metadata(
     assets, checksums, folder assignment, reading status, and owner isolation.
     """
     _enforce_user_rate_limit(caller, "default")
-    dry_run = bool(body.dry_run) if body is not None else False
+    dry_run = bool(body.dry_run) if body is not None else True
     try:
         ws = get_owned_workspace(caller, workspace_id)
         if ws is None:

@@ -393,6 +393,16 @@ def test_repair_endpoints_preserve_uuid_and_support_dry_run(monkeypatch):
     try:
         client = TestClient(api_main.app)
 
+        # Omitting the request body must also remain preview-only.
+        preview_without_body = client.post(
+            f"/api/workspaces/{ws_uuid}/papers/{paper_uuid}/repair-metadata",
+        )
+        assert preview_without_body.status_code == 200
+        omitted_body = preview_without_body.json()
+        assert omitted_body["dry_run"] is True
+        assert omitted_body["applied"] is False
+        assert patch_calls == []
+
         # Dry-run preview must NOT write
         preview = client.post(
             f"/api/workspaces/{ws_uuid}/papers/{paper_uuid}/repair-metadata",
