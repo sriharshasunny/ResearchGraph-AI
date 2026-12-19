@@ -123,7 +123,7 @@ def evaluate_staging_gate(
     live_supabase_verified = bool(obs.get("live_supabase_verified", False))
     live_storage_verified = bool(obs.get("live_storage_verified", False))
     live_neo4j_verified = bool(obs.get("live_neo4j_verified", False))
-    live_chroma_verified = bool(obs.get("live_chroma_verified", False))
+    live_pgvector_verified = bool(obs.get("live_pgvector_verified", False))
     live_llm_verified = bool(obs.get("live_llm_verified", False))
     real_paper_eval_verified = bool(obs.get("real_paper_eval_verified", False))
     critical_security_defect = bool(obs.get("critical_security_defect", False))
@@ -140,12 +140,12 @@ def evaluate_staging_gate(
         "5_staging_config_valid": "PASSED" if (pf.get("configuration_valid") and target_safe) else pf["services"]["supabase_auth_and_rls"]["config_status"],
         "6_live_rls_and_two_user_isolation": "PASSED" if live_supabase_verified else pf["services"]["supabase_auth_and_rls"]["config_status"],
         "7_live_private_storage_verified": "PASSED" if live_storage_verified else pf["services"]["supabase_storage"]["config_status"],
-        "8_live_chromadb_and_neo4j_verified": (
+        "8_live_pgvector_and_neo4j_verified": (
             "PASSED"
-            if (live_chroma_verified and live_neo4j_verified)
+            if (live_pgvector_verified and live_neo4j_verified)
             else pf["services"]["neo4j_staging"]["config_status"]
         ),
-        "9_end_to_end_pdf_workflow": "PASSED" if (live_supabase_verified and live_storage_verified and live_chroma_verified and live_llm_verified) else "NOT_TESTED",
+        "9_end_to_end_pdf_workflow": "PASSED" if (live_supabase_verified and live_storage_verified and live_pgvector_verified and live_llm_verified) else "NOT_TESTED",
         "10_generation_consistency_verified": "PASSED" if obs.get("generation_consistency_mock_or_local_ok", True) else "FAILED",
         "11_citation_provenance_verified": "PASSED" if obs.get("citation_provenance_mock_or_local_ok", True) else "FAILED",
         "12_recovery_behavior_verified": "PASSED" if obs.get("recovery_behavior_mock_or_local_ok", True) else "FAILED",
@@ -171,8 +171,8 @@ def evaluate_staging_gate(
         warnings.append(f"pip-audit status: {conditional_gates['pip_audit']}")
     if not real_paper_eval_verified:
         warnings.append("Real academic paper evaluation blocked locally (offline arXiv PDFs + API keys required).")
-    if pf["services"]["chromadb_staging"].get("mode") == "local_persistent":
-        warnings.append("ChromaDB configured in local_persistent mode; multi-instance hosting or ephemeral /tmp storage loses local vector durability.")
+    if pf["services"]["supabase_pgvector_staging"].get("mode") == "local_persistent":
+        warnings.append("Local vector persistence is configured; ephemeral hosting storage would lose vector durability.")
     warnings.append("SlidingWindowRateLimiter runs in-process memory; upstream gateway or Redis rate limiting is required for multi-worker scaling.")
 
     any_fail = (
@@ -187,7 +187,7 @@ def evaluate_staging_gate(
         and live_supabase_verified
         and live_storage_verified
         and live_neo4j_verified
-        and live_chroma_verified
+        and live_pgvector_verified
     )
 
     if any_fail:
@@ -219,13 +219,13 @@ def evaluate_staging_gate(
                 "failed": backend_failed,
                 "skipped_live_hooks": backend_skipped,
             },
-            "local_service_tests": {"executed": True, "notes": "ChromaDB PersistentClient + SQLite lease/reconciler + pypdf in isolated pytest temp dirs"},
+            "local_service_tests": {"executed": True, "notes": "In-memory vector adapter + SQLite lease/reconciler + pypdf in isolated pytest temp dirs"},
             "live_staging_integration_tests": {
                 "executed": live_ready,
                 "supabase_rls": live_supabase_verified,
                 "storage": live_storage_verified,
                 "neo4j": live_neo4j_verified,
-                "chromadb": live_chroma_verified,
+                "pgvector": live_pgvector_verified,
             },
             "real_llm_calls": {"executed": live_llm_verified},
             "real_academic_paper_evaluation": {"executed": real_paper_eval_verified},
