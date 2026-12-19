@@ -167,14 +167,13 @@ def test_cors_allows_patch_and_delete_plus_security_headers_and_diagnostics_gate
         main.app.dependency_overrides.clear()
 
 
-def test_readiness_probe_reports_503_when_chromadb_unavailable():
+def test_readiness_probe_reports_503_when_pgvector_unavailable():
     client = TestClient(main.app, raise_server_exceptions=False)
-    with patch.object(pipeline, "_chroma_collection", side_effect=pipeline.PipelineError("chroma offline")):
+    with patch.object(pipeline, "_probe_pgvector_readiness", side_effect=pipeline.PipelineError("pgvector offline")):
         res = client.get("/api/health/ready")
     assert res.status_code == 503
     assert res.json()["status"] == "not_ready"
-    assert res.json()["services"]["chromadb"]["available"] is False
-
+    assert res.json()["services"]["pgvector"]["available"] is False
 
 def test_per_user_rate_limit_isolates_users_and_returns_retry_after():
     observability.RATE_LIMITER.reset()
@@ -366,7 +365,7 @@ def test_readiness_healthy_production_verifies_real_probes_without_ai_spend(monk
 
     with (
         patch("backend.pipeline.requests.get", side_effect=_fake_get),
-        patch.object(pipeline, "_chroma_collection", return_value=fake_coll),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         patch.object(pipeline, "_neo4j_driver", return_value=fake_driver),
         patch.object(pipeline.GeminiProvider, "embed", side_effect=AssertionError("Readiness must not embed")),
         patch.object(pipeline.GeminiProvider, "complete", side_effect=AssertionError("Readiness must not call LLM")),
@@ -541,7 +540,7 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     b4 = res_partial.json()
     assert b4["partially_available"] is True
     assert b4["failing_dependencies"] == ["neo4j"]
-    assert b4["services"]["chromadb"]["available"] is True
+    assert b4["services"]["pgvector"]["available"] is True
     assert b4["services"]["supabase"]["available"] is True
     assert b4["services"]["neo4j"]["available"] is False
 
@@ -729,11 +728,11 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "backend/tests/test_production_hardening.py" in ci_yml
     assert "REQUIRE_LIVE_IDENTITY_TESTS" in ci_yml
     assert "assert_no_junit_skips" in ci_yml
-    assert "image: chromadb/chroma:1.5.9" in ci_yml
-    assert "Wait for temporary ChromaDB service" in ci_yml
-    assert ci_yml.count("          CHROMA_HOST: 127.0.0.1") == 2
-    assert ci_yml.count('          CHROMA_PORT: "8000"') == 2
-    assert ci_yml.count('          CHROMA_SSL: "false"') == 2
+    assert "supabase_pgvector_staging" in staging_preflight.run_staging_preflight()["services"]
+    assert "Wait for temporary ChromaDB service" not in ci_yml
+    assert "CHROMA_HOST: 127.0.0.1" not in ci_yml
+    assert 'CHROMA_PORT: "8000"' not in ci_yml
+    assert 'CHROMA_SSL: "false"' not in ci_yml
     assert "secrets.CHROMA_API_KEY" not in ci_yml
     assert "secrets.CHROMA_TENANT" not in ci_yml
     assert "secrets.CHROMA_DATABASE" not in ci_yml
@@ -767,7 +766,7 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "NEO4J_REQUIRED" in env_example
     assert "RG_OPERATOR_USER_IDS" in env_example
     assert "PRIVATE_UPLOADS_REQUIRED" in env_example
-    assert "RG_CHROMA_READINESS_TIMEOUT_SECONDS" in env_example
+    assert "RG_PGVECTOR_READINESS_TIMEOUT_SECONDS" in env_example
 
 
 def test_liveness_makes_zero_external_or_store_calls(monkeypatch, tmp_path):
@@ -776,7 +775,7 @@ def test_liveness_makes_zero_external_or_store_calls(monkeypatch, tmp_path):
     with (
         patch("backend.pipeline.requests.get", side_effect=AssertionError("Liveness must not perform HTTP requests")),
         patch("backend.pipeline.requests.post", side_effect=AssertionError("Liveness must not perform HTTP posts")),
-        patch.object(pipeline, "_chroma_collection", side_effect=AssertionError("Liveness must not touch ChromaDB")),
+        patch.object(pipeline, "_probe_pgvector_readiness", side_effect=AssertionError("Liveness must not probe pgvector")),
         patch.object(pipeline, "_neo4j_driver", side_effect=AssertionError("Liveness must not touch Neo4j")),
         patch.object(pipeline.GeminiProvider, "embed", side_effect=AssertionError("Liveness must not embed")),
         patch.object(pipeline.GeminiProvider, "complete", side_effect=AssertionError("Liveness must not call LLM")),
@@ -798,7 +797,7 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         "TEST_NEO4J_URI",
         "TEST_NEO4J_USER",
         "TEST_NEO4J_PASSWORD",
-        "CHROMA_HOST",
+        "TEST_POSTGRES_DSN",
         "GEMINI_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -807,303 +806,110 @@ def test_strict_live_mode_fails_instead_of_skipping_when_env_missing(monkeypatch
         test_staging_validation.test_live_staging_supabase_two_user_workspace_and_deliverable_isolation(monkeypatch)
     with pytest.raises(BaseException, match="TEST_NEO4J"):
         test_staging_validation.test_live_staging_neo4j_connectivity_and_constraints(monkeypatch)
-    with pytest.raises(BaseException, match="CHROMA_HOST"):
-        test_staging_validation.test_live_staging_chromadb_vector_roundtrip()
+    with pytest.raises(BaseException, match="TEST_POSTGRES_DSN"):
+        test_staging_validation.test_live_staging_pgvector_roundtrip()
     with pytest.raises(BaseException, match="GEMINI_API_KEY"):
         test_staging_validation.test_live_staging_external_ai_provider_smoke()
 
 
-def test_readiness_chroma_hang_times_out_promptly(monkeypatch, tmp_path):
+def test_readiness_pgvector_hang_times_out_promptly(monkeypatch, tmp_path):
     _mock_production_env(monkeypatch, tmp_path)
     monkeypatch.setenv("NEO4J_REQUIRED", "false")
-    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("RG_CHROMA_READINESS_TIMEOUT_SECONDS", "0.15")
+    for key in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RG_PGVECTOR_READINESS_TIMEOUT_SECONDS", "0.15")
     client = TestClient(main.app, raise_server_exceptions=False)
 
     def _healthy_supabase_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if "/rest/v1/papers" in url:
-            return _fake_http_response(200, [])
-        if "/rest/v1/paper_assets" in url:
+        if "/rest/v1/papers" in url or "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
             return _fake_http_response(200, {"id": "research-papers", "public": False})
         raise AssertionError(url)
 
-    release_init = threading.Event()
-    init_exited = threading.Event()
-    release_heartbeat = threading.Event()
-    hb_exited = threading.Event()
-    init_calls = {"count": 0}
-    healthy_coll = SimpleNamespace(_client=SimpleNamespace(heartbeat=lambda: 1))
+    release_probe = threading.Event()
+    probe_exited = threading.Event()
+    calls = {"count": 0}
 
-    def _hanging_chroma_init(**_kw):
-        init_calls["count"] += 1
+    def _hanging_probe(_cfg=None):
+        calls["count"] += 1
         try:
-            release_init.wait(timeout=3.0)
-            return healthy_coll
+            release_probe.wait(timeout=3.0)
         finally:
-            init_exited.set()
+            probe_exited.set()
 
     try:
-        # 1. Repeated hanging _chroma_collection() probes (15 requests) coalesce into <=1 daemon thread & fail fast
         with (
             patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-            patch.object(pipeline, "_chroma_collection", side_effect=_hanging_chroma_init),
+            patch.object(pipeline, "_probe_pgvector_readiness", side_effect=_hanging_probe),
         ):
             t0 = time.perf_counter()
             statuses = []
             max_probe_threads = 0
             for _ in range(15):
-                res_init = client.get("/api/health/ready")
-                statuses.append(res_init.status_code)
-                assert res_init.json()["services"]["chromadb"]["available"] is False
-                assert "timed out" in (res_init.json()["services"]["chromadb"]["reason"] or "").lower()
-                active_probe_threads = sum(1 for th in threading.enumerate() if th.name == "rg-chroma-readiness")
-                max_probe_threads = max(max_probe_threads, active_probe_threads)
-            elapsed_repeated = time.perf_counter() - t0
+                response = client.get("/api/health/ready")
+                statuses.append(response.status_code)
+                payload = response.json()
+                assert payload["services"]["pgvector"]["available"] is False
+                assert "timed out" in (payload["services"]["pgvector"]["reason"] or "").lower()
+                active = sum(1 for thread in threading.enumerate() if thread.name == "rg-pgvector-readiness")
+                max_probe_threads = max(max_probe_threads, active)
+            elapsed = time.perf_counter() - t0
+
         assert statuses == [503] * 15
-        assert init_calls["count"] == 1
+        assert calls["count"] == 1
         assert max_probe_threads <= 1
-        assert elapsed_repeated < 0.8
+        assert elapsed < 0.8
 
-        # 2. Normal recovery once ChromaDB unblocks and becomes healthy again
-        release_init.set()
-        assert init_exited.wait(timeout=1.0)
-        for th in list(threading.enumerate()):
-            if th.name == "rg-chroma-readiness":
-                th.join(timeout=0.5)
+        release_probe.set()
+        assert probe_exited.wait(timeout=1.0)
+        for thread in list(threading.enumerate()):
+            if thread.name == "rg-pgvector-readiness":
+                thread.join(timeout=0.5)
+
         with (
             patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-            patch.object(pipeline, "_chroma_collection", return_value=healthy_coll),
+            patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
         ):
-            res_recovered = client.get("/api/health/ready")
-        assert res_recovered.status_code == 200, res_recovered.json()
-        assert res_recovered.json()["status"] == "ready"
-        assert res_recovered.json()["services"]["chromadb"]["available"] is True
-
-        # 3. Hang during client.heartbeat() also times out cleanly without spawning extra threads and recovers
-        def _hanging_heartbeat():
-            try:
-                release_heartbeat.wait(timeout=3.0)
-                return 1
-            finally:
-                hb_exited.set()
-
-        hanging_coll = SimpleNamespace(_client=SimpleNamespace(heartbeat=_hanging_heartbeat))
-        with (
-            patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-            patch.object(pipeline, "_chroma_collection", return_value=hanging_coll),
-        ):
-            t1 = time.perf_counter()
-            res_hb = client.get("/api/health/ready")
-            res_hb2 = client.get("/api/health/ready")
-            elapsed_hb = time.perf_counter() - t1
-        assert res_hb.status_code == 503 and res_hb2.status_code == 503
-        assert elapsed_hb < 0.6
-        assert "timed out" in (res_hb.json()["services"]["chromadb"]["reason"] or "").lower()
-
-        release_heartbeat.set()
-        assert hb_exited.wait(timeout=1.0)
-        for th in list(threading.enumerate()):
-            if th.name == "rg-chroma-readiness":
-                th.join(timeout=0.5)
-        with (
-            patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
-            patch.object(pipeline, "_chroma_collection", return_value=healthy_coll),
-        ):
-            res_recovered2 = client.get("/api/health/ready")
-        assert res_recovered2.status_code == 200
-        assert res_recovered2.json()["services"]["chromadb"]["available"] is True
+            recovered = client.get("/api/health/ready")
+        assert recovered.status_code == 200, recovered.json()
+        assert recovered.json()["services"]["pgvector"]["available"] is True
     finally:
-        release_init.set()
-        release_heartbeat.set()
-        for th in list(threading.enumerate()):
-            if th.name == "rg-chroma-readiness":
-                th.join(timeout=0.5)
+        release_probe.set()
+        for thread in list(threading.enumerate()):
+            if thread.name == "rg-pgvector-readiness":
+                thread.join(timeout=0.5)
 
 
-def test_chroma_remote_native_http_timeout_and_local_filesystem_readiness(monkeypatch, tmp_path):
+def test_legacy_chroma_environment_does_not_affect_pgvector_readiness(monkeypatch, tmp_path):
     _mock_production_env(monkeypatch, tmp_path)
     monkeypatch.setenv("NEO4J_REQUIRED", "false")
-    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
-        monkeypatch.delenv(k, raising=False)
+    for key in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CHROMA_API_KEY", "stale-value")
+    monkeypatch.delenv("CHROMA_TENANT", raising=False)
+    monkeypatch.delenv("CHROMA_DATABASE", raising=False)
     client = TestClient(main.app, raise_server_exceptions=False)
 
-    # 1. Local PersistentClient readiness inspects directory without creating collections or sqlite files
-    def _supa_ok(url: str, **_kw):
+    def _healthy_supabase_get(url: str, **_kw):
         if url.endswith("/.well-known/jwks.json"):
             return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if "/rest/v1/papers" in url:
-            return _fake_http_response(200, [])
-        if "/rest/v1/paper_assets" in url:
+        if "/rest/v1/papers" in url or "/rest/v1/paper_assets" in url:
             return _fake_http_response(200, [])
         if "/storage/v1/bucket/" in url:
             return _fake_http_response(200, {"id": "research-papers", "public": False})
         raise AssertionError(url)
 
-    with patch("backend.pipeline.requests.get", side_effect=_supa_ok):
-        res_empty_local = client.get("/api/health/ready")
-    assert res_empty_local.status_code == 200, res_empty_local.json()
-    assert res_empty_local.json()["services"]["chromadb"]["available"] is True
-    assert not (tmp_path / "chroma").exists()
-
-    # Corrupted non-directory file at chroma/ fails readiness cleanly
-    (tmp_path / "chroma").write_text("not-a-directory", encoding="utf-8")
-    with patch("backend.pipeline.requests.get", side_effect=_supa_ok):
-        res_bad_local = client.get("/api/health/ready")
-    assert res_bad_local.status_code == 503
-    assert res_bad_local.json()["services"]["chromadb"]["available"] is False
-    (tmp_path / "chroma").unlink()
-
-    # 2. Remote CHROMA_HOST uses native HTTP socket timeouts (0 extra probe threads) and recovers cleanly
-    monkeypatch.setenv("CHROMA_HOST", "chroma.internal")
-    monkeypatch.setenv("CHROMA_PORT", "8000")
-    monkeypatch.setenv("CHROMA_SSL", "true")
-
-    observed_timeouts: list[object] = []
-
-    def _remote_timeout_get(url: str, **kw):
-        if "chroma.internal" in url:
-            observed_timeouts.append(kw.get("timeout"))
-            raise requests.Timeout("connect timed out")
-        return _supa_ok(url, **kw)
-
     with (
-        patch("backend.pipeline.requests.get", side_effect=_remote_timeout_get),
-        patch("backend.pipeline.threading.Thread", side_effect=AssertionError("Remote HTTP probe should use native timeouts without spawning threads")),
+        patch("backend.pipeline.requests.get", side_effect=_healthy_supabase_get),
+        patch.object(pipeline, "_probe_pgvector_readiness", return_value=None),
     ):
-        res_remote_to = client.get("/api/health/ready")
-    assert res_remote_to.status_code == 503
-    assert "timed out" in (res_remote_to.json()["services"]["chromadb"]["reason"] or "").lower()
-    assert observed_timeouts and isinstance(observed_timeouts[0], tuple)
-
-    def _remote_ok_get(url: str, **kw):
-        if url == "https://chroma.internal:8000/api/v2/heartbeat":
-            assert isinstance(kw.get("timeout"), tuple)
-            return _fake_http_response(200, {"nanosecond heartbeat": 123456})
-        if "/api/v2/tenants/" in url and "/collections/" in url:
-            return _fake_http_response(404, {"error": "NotFound"})
-        return _supa_ok(url, **kw)
-
-    with (
-        patch("backend.pipeline.requests.get", side_effect=_remote_ok_get),
-        patch("backend.pipeline.threading.Thread", side_effect=AssertionError("Remote HTTP probe should not spawn threads")),
-    ):
-        res_remote_ok = client.get("/api/health/ready")
-    assert res_remote_ok.status_code == 200
-    assert res_remote_ok.json()["services"]["chromadb"]["available"] is True
-
-
-def test_chroma_cloud_and_self_hosted_compatibility_and_auth(monkeypatch, tmp_path):
-    _mock_production_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("CHROMA_COLLECTION", "researchgraph_public")
-    monkeypatch.setenv("NEO4J_REQUIRED", "false")
-    for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
-        monkeypatch.delenv(k, raising=False)
-    client = TestClient(main.app, raise_server_exceptions=False)
-
-    def _supa_ok(url: str, **_kw):
-        if url.endswith("/.well-known/jwks.json"):
-            return _fake_http_response(200, {"keys": [{"kid": "k1"}]})
-        if "/rest/v1/papers" in url:
-            return _fake_http_response(200, [])
-        if "/rest/v1/paper_assets" in url:
-            return _fake_http_response(200, [])
-        if "/storage/v1/bucket/" in url:
-            return _fake_http_response(200, {"id": "research-papers", "public": False})
-        raise AssertionError(url)
-
-    # 1. Chroma Cloud verifies X-Chroma-Token, tenant/database routing, metadata, and never leaks secret token
-    monkeypatch.setenv("CHROMA_API_KEY", "secret-cloud-token-xyz")
-    monkeypatch.setenv("CHROMA_TENANT", "tenant_alpha")
-    monkeypatch.setenv("CHROMA_DATABASE", "db_beta")
-    cloud_calls: list[tuple[str, dict[str, str], object]] = []
-
-    def _cloud_ok_get(url: str, **kw):
-        if "api.trychroma.com" in url:
-            cloud_calls.append((url, dict(kw.get("headers") or {}), kw.get("timeout")))
-            if url == "https://api.trychroma.com/api/v2/heartbeat":
-                return _fake_http_response(200, {"nanosecond heartbeat": 999})
-            if url == "https://api.trychroma.com/api/v2/tenants/tenant_alpha/databases/db_beta/collections/researchgraph_public":
-                return _fake_http_response(
-                    200,
-                    {
-                        "id": "c1",
-                        "metadata": {
-                            "hnsw:space": "cosine",
-                            "rg:embedding_model": "gemini-embedding-001",
-                            "rg:embedding_dimension": 768,
-                            "rg:schema_version": pipeline.CHROMA_SCHEMA_VERSION,
-                        },
-                    },
-                )
-            raise AssertionError(f"Unexpected Cloud URL: {url}")
-        return _supa_ok(url, **kw)
-
-    with patch("backend.pipeline.requests.get", side_effect=_cloud_ok_get):
-        res_cloud = client.get("/api/health/ready")
-    assert res_cloud.status_code == 200
-    assert "secret-cloud-token-xyz" not in res_cloud.text
-    assert [u for u, _, _ in cloud_calls] == [
-        "https://api.trychroma.com/api/v2/heartbeat",
-        "https://api.trychroma.com/api/v2/tenants/tenant_alpha/databases/db_beta/collections/researchgraph_public",
-    ]
-    assert all(hdrs.get("X-Chroma-Token") == "secret-cloud-token-xyz" for _, hdrs, _ in cloud_calls)
-    assert all("Authorization" not in hdrs for _, hdrs, _ in cloud_calls)
-    assert all(isinstance(to, tuple) and len(to) == 2 for _, _, to in cloud_calls)
-
-    # Cloud auth/TLS failure must not expose API key
-    def _cloud_err_get(url: str, **kw):
-        if "api.trychroma.com" in url:
-            raise requests.ConnectionError("failed with header X-Chroma-Token=secret-cloud-token-xyz")
-        return _supa_ok(url, **kw)
-
-    with patch("backend.pipeline.requests.get", side_effect=_cloud_err_get):
-        res_cloud_err = client.get("/api/health/ready")
-    assert res_cloud_err.status_code == 503
-    assert "secret-cloud-token-xyz" not in res_cloud_err.text
-    assert res_cloud_err.json()["services"]["chromadb"]["available"] is False
-
-    # 2. Self-hosted HTTP ChromaDB handles custom URL path -> /api/v2, /api/v1 fallback, and auth headers
-    for k in ("CHROMA_API_KEY", "CHROMA_TENANT", "CHROMA_DATABASE"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("CHROMA_HOST", "https://chroma.selfhosted.local:8443/prefix")
-    monkeypatch.setenv("CHROMA_SSL", "true")
-    monkeypatch.setenv("CHROMA_AUTH_TOKEN", "selfhosted-secret-99")
-    monkeypatch.setenv("CHROMA_AUTH_TOKEN_TRANSPORT_HEADER", "Authorization")
-
-    self_urls: list[tuple[str, dict[str, str]]] = []
-
-    def _self_hosted_v1_fallback_get(url: str, **kw):
-        if "chroma.selfhosted.local" in url:
-            self_urls.append((url, dict(kw.get("headers") or {})))
-            if url == "https://chroma.selfhosted.local:8443/prefix/api/v2/heartbeat":
-                return _fake_http_response(404, {"detail": "Not Found"})
-            if url == "https://chroma.selfhosted.local:8443/prefix/api/v1/heartbeat":
-                return _fake_http_response(200, {"nanosecond heartbeat": 42})
-            if url == "https://chroma.selfhosted.local:8443/prefix/api/v1/tenants/default_tenant/databases/default_database/collections/researchgraph_public":
-                return _fake_http_response(404, {"detail": "Not Found"})
-            raise AssertionError(f"Unexpected self-hosted URL: {url}")
-        return _supa_ok(url, **kw)
-
-    with patch("backend.pipeline.requests.get", side_effect=_self_hosted_v1_fallback_get):
-        res_self = client.get("/api/health/ready")
-    assert res_self.status_code == 200
-    assert "selfhosted-secret-99" not in res_self.text
-    assert [u for u, _ in self_urls] == [
-        "https://chroma.selfhosted.local:8443/prefix/api/v2/heartbeat",
-        "https://chroma.selfhosted.local:8443/prefix/api/v1/heartbeat",
-        "https://chroma.selfhosted.local:8443/prefix/api/v1/tenants/default_tenant/databases/default_database/collections/researchgraph_public",
-    ]
-    assert all(h.get("Authorization") == "Bearer selfhosted-secret-99" for _, h in self_urls)
-
-    # Also verify self-hosted X-Chroma-Token header mode passes into HttpClient construction
-    monkeypatch.setenv("CHROMA_AUTH_TOKEN_TRANSPORT_HEADER", "X-Chroma-Token")
-    assert pipeline._remote_chroma_auth_headers() == {"X-Chroma-Token": "selfhosted-secret-99"}
-
+        response = client.get("/api/health/ready")
+    assert response.status_code == 200
+    assert response.json()["services"]["pgvector"]["available"] is True
+    assert "chromadb" not in response.json()["services"]
 
 def test_smoke_ai_process_local_aggregate_limit_across_operators():
     observability.RATE_LIMITER.reset()
