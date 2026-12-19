@@ -193,7 +193,7 @@ def test_upsert_writes_canonical_fields_and_json_metadata(monkeypatch):
     assert "ON CONFLICT (owner_id, paper_uuid, generation_id, chunk_id) DO UPDATE" in sql
     assert params[0:4] == (OWNER_A, PAPER_A, "vgen_000001_fixture", 1)
     assert params[4] == "record-1"
-    assert params[8].startswith("[0.1,0.1")
+    assert store._parse_vector(params[8]) == pytest.approx([0.1] * 768)
     assert '"owner_id":"' + OWNER_A + '"' in params[-1]
 
 
