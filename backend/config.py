@@ -190,6 +190,11 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
     if cfg.rag_retrieval_mode not in {"dense", "hybrid"}:
         raise ConfigurationError("RAG_RETRIEVAL_MODE must be either 'dense' or 'hybrid'.")
 
+    if cfg.gemini_embedding_dimension != 768:
+        raise ConfigurationError(
+            "GEMINI_EMBEDDING_DIMENSION must be 768 because app_private.paper_chunks uses vector(768)."
+        )
+
     neo4j_flags = (bool(cfg.neo4j_uri), cfg.neo4j_username_set, cfg.neo4j_password_set)
     if any(neo4j_flags) and not all(neo4j_flags):
         raise ConfigurationError("Neo4j requires NEO4J_URI, NEO4J_USERNAME, and NEO4J_PASSWORD together.")
