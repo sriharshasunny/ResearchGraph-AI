@@ -406,5 +406,18 @@ class PostgresVectorCollection:
             raise PgVectorStoreError(
                 f"Supabase paper_chunks embedding type is {row['embedding_type']!r}; expected vector(768)."
             )
-        # This also verifies that the runtime login has SELECT permission under forced RLS.
-        self.count()
+
+        with database.readonly_connection() as connection:
+            privilege = connection.execute(
+                "SELECT has_table_privilege(current_user, 'app_private.paper_chunks', 'SELECT') "
+                "AS can_select, has_schema_privilege(current_user, 'app_private', 'USAGE') "
+                "AS can_use_schema"
+            ).fetchone()
+            # A bounded read exercises the real runtime connection without scanning the full vector table.
+            connection.execute(
+                "SELECT 1 FROM app_private.paper_chunks LIMIT 1"
+            ).fetchone()
+        if not privilege or not privilege["can_select"] or not privilege["can_use_schema"]:
+            raise PgVectorStoreError(
+                "The configured database login lacks the required app_private.paper_chunks permissions."
+            )
