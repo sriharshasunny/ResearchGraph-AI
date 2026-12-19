@@ -127,22 +127,56 @@ class InMemoryEvalCollection:
                 }
             )
 
+    def upsert(
+        self,
+        *,
+        ids: list[str],
+        documents: list[str],
+        metadatas: list[dict[str, Any]],
+        embeddings: list[list[float]],
+    ) -> None:
+        if not (len(ids) == len(documents) == len(metadatas) == len(embeddings)):
+            raise ValueError("upsert arrays must have identical lengths")
+        by_id = {row["id"]: row for row in self._records}
+        for rec_id, doc, meta, emb in zip(ids, documents, metadatas, embeddings):
+            by_id[rec_id] = {
+                "id": rec_id,
+                "document": doc,
+                "metadata": dict(meta),
+                "embedding": [float(v) for v in emb],
+            }
+        self._records = list(by_id.values())
+
+    def delete(self, *, where: dict[str, Any]) -> None:
+        self._records = [
+            row for row in self._records
+            if not _match_where(row["metadata"], where)
+        ]
+
+    def count(self) -> int:
+        return len(self._records)
+
     def get(
         self,
         *,
         where: dict[str, Any] | None = None,
         limit: int | None = None,
+        offset: int = 0,
         include: list[str] | None = None,
     ) -> dict[str, Any]:
-        del include
         matched = [r for r in self._records if _match_where(r["metadata"], where)]
+        matched = matched[max(0, offset):]
         if limit is not None:
             matched = matched[:limit]
-        return {
-            "ids": [r["id"] for r in matched],
-            "documents": [r["document"] for r in matched],
-            "metadatas": [dict(r["metadata"]) for r in matched],
-        }
+        requested = set(include or ("documents", "metadatas"))
+        result: dict[str, Any] = {"ids": [r["id"] for r in matched]}
+        if "documents" in requested:
+            result["documents"] = [r["document"] for r in matched]
+        if "metadatas" in requested:
+            result["metadatas"] = [dict(r["metadata"]) for r in matched]
+        if "embeddings" in requested:
+            result["embeddings"] = [list(r["embedding"]) for r in matched]
+        return result
 
     def query(
         self,

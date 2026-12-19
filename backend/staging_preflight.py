@@ -243,10 +243,6 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         "SUPABASE_PUBLISHABLE_KEY": _is_set("SUPABASE_PUBLISHABLE_KEY"),
         "SUPABASE_DB_URL": _is_set("SUPABASE_DB_URL"),
         "CORS_ORIGINS": _is_set("CORS_ORIGINS"),
-        "CHROMA_API_KEY": _is_set("CHROMA_API_KEY"),
-        "CHROMA_TENANT": _is_set("CHROMA_TENANT"),
-        "CHROMA_DATABASE": _is_set("CHROMA_DATABASE"),
-        "CHROMA_HOST": _is_set("CHROMA_HOST"),
         "NEO4J_URI": _is_set("NEO4J_URI"),
         "NEO4J_USERNAME": _is_set("NEO4J_USERNAME"),
         "NEO4J_PASSWORD": _is_set("NEO4J_PASSWORD"),
@@ -308,17 +304,6 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
     else:
         neo4j_state = STATE_READY
 
-    chroma_cloud_all = all(env_presence[k] for k in ("CHROMA_API_KEY", "CHROMA_TENANT", "CHROMA_DATABASE"))
-    chroma_cloud_any = any(env_presence[k] for k in ("CHROMA_API_KEY", "CHROMA_TENANT", "CHROMA_DATABASE"))
-    if chroma_cloud_any and not chroma_cloud_all:
-        chroma_state = STATE_INVALID
-        blockers.append("Partial Chroma Cloud configuration detected.")
-    elif chroma_cloud_all or env_presence["CHROMA_HOST"]:
-        chroma_state = STATE_READY
-    else:
-        chroma_state = STATE_NOT_CONFIGURED
-        blockers.append("Chroma Cloud (CHROMA_API_KEY/TENANT/DATABASE) or CHROMA_HOST not configured; only local PersistentClient is available.")
-
     llm_state = STATE_READY if env_presence["GEMINI_API_KEY"] else STATE_NOT_CONFIGURED
     emb_state = STATE_READY if env_presence["GEMINI_API_KEY"] else STATE_NOT_CONFIGURED
     if llm_state != STATE_READY:
@@ -346,7 +331,12 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
             "supabase_postgres_dsn": {"config_status": postgres_state, "live_health": STATE_NOT_TESTED},
             "supabase_storage": {"config_status": supabase_state, "live_health": STATE_NOT_TESTED},
             "neo4j_staging": {"config_status": neo4j_state, "live_health": STATE_NOT_TESTED},
-            "chromadb_staging": {"config_status": chroma_state, "mode": settings.chroma_host or ("cloud" if chroma_cloud_all else "local_persistent"), "live_health": STATE_NOT_TESTED},
+            "supabase_pgvector_staging": {
+                "config_status": postgres_state,
+                "mode": "Supabase PostgreSQL pgvector",
+                "dimension": settings.gemini_embedding_dimension,
+                "live_health": STATE_NOT_TESTED,
+            },
             "external_embeddings": {"config_status": emb_state, "provider": "google_gemini", "model": settings.gemini_embedding_model, "dimension": settings.gemini_embedding_dimension, "live_health": STATE_NOT_TESTED},
             "external_llm": {"config_status": llm_state, "provider": "google_gemini", "model": settings.gemini_llm_model, "live_health": STATE_NOT_TESTED},
             "frontend_cors_and_origin": {"config_status": cors_state},

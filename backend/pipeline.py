@@ -2558,59 +2558,27 @@ def _chroma_collection(
     *,
     expected_schema_version: str | None = None,
 ):
+    """Return the Supabase pgvector collection adapter used by ingestion and retrieval."""
     model = (expected_model or os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL).strip()
     dimension = _configured_embedding_dimension(model, expected_dimension)
     schema_version = _configured_chroma_schema_version(expected_schema_version)
-    expected_metadata = {
-        "hnsw:space": "cosine",
-        "rg:embedding_model": model,
-        "rg:embedding_dimension": dimension,
-        "rg:schema_version": schema_version,
-    }
     try:
-        import chromadb
-
-        timeout_s = max(1.0, min(60.0, float(os.getenv("RG_CHROMA_REQUEST_TIMEOUT_SECONDS", "15.0"))))
-        cloud_settings = [os.getenv("CHROMA_API_KEY"), os.getenv("CHROMA_TENANT"), os.getenv("CHROMA_DATABASE")]
-        if any(cloud_settings):
-            if not all(cloud_settings):
-                raise PipelineError("Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE.")
-            client = chromadb.CloudClient(
-                api_key=cloud_settings[0],
-                tenant=cloud_settings[1],
-                database=cloud_settings[2],
-            )
-            _apply_remote_chroma_client_timeouts(client, timeout_s)
-        else:
-            host = os.getenv("CHROMA_HOST")
-            if host:
-                auth_headers = _remote_chroma_auth_headers()
-                http_kwargs: dict[str, Any] = {
-                    "host": host,
-                    "port": int(os.getenv("CHROMA_PORT", "8000")),
-                    "ssl": os.getenv("CHROMA_SSL", "true").lower() == "true",
-                }
-                if auth_headers:
-                    http_kwargs["headers"] = auth_headers
-                client = chromadb.HttpClient(**http_kwargs)
-                _apply_remote_chroma_client_timeouts(client, timeout_s)
-            else:
-                client = chromadb.PersistentClient(path=str(_root() / "chroma"))
-        collection = client.get_or_create_collection(
-            name=os.getenv("CHROMA_COLLECTION", "researchgraph_public"),
-            metadata=expected_metadata,
+        try:
+            from .postgres_vector_store import PostgresVectorCollection
+        except ImportError:  # Supports backend-root execution: uvicorn main:app
+            from postgres_vector_store import PostgresVectorCollection
+        return PostgresVectorCollection(
+            embedding_model=model,
+            embedding_dimension=dimension,
+            schema_version=schema_version,
         )
-        _validate_chroma_collection_compatibility(
-            collection,
-            expected_model=model,
-            expected_dimension=dimension,
-            expected_schema_version=schema_version,
-        )
-        return collection
     except PipelineError:
         raise
     except Exception as exc:
-        raise PipelineError("ChromaDB is unavailable. Check the Chroma Cloud credentials, CHROMA_HOST connection, or local storage configuration.") from exc
+        raise PipelineError(
+            "Supabase pgvector is unavailable. Confirm SUPABASE_DB_URL, the private paper_chunks schema, "
+            "the vector extension, and researchgraph_runtime permissions."
+        ) from exc
 
 
 _ORIGINAL_CHROMA_COLLECTION = _chroma_collection
@@ -9251,7 +9219,7 @@ def _check_private_uploads_readiness(
     }
 
 
-class _ChromaProbeState:
+class _VectorProbeState:
     __slots__ = ("event", "started_at", "ok", "error")
 
     def __init__(self) -> None:
@@ -9261,215 +9229,77 @@ class _ChromaProbeState:
         self.error: Exception | None = None
 
 
-_CHROMA_PROBE_STATE_LOCK = threading.Lock()
-_CHROMA_INFLIGHT_PROBE: _ChromaProbeState | None = None
+_VECTOR_PROBE_STATE_LOCK = threading.Lock()
+_VECTOR_INFLIGHT_PROBE: _VectorProbeState | None = None
 
 
-def _remote_chroma_base_url(cfg: AppSettings) -> tuple[str, dict[str, str]]:
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if cfg.chroma_api_key_set:
-        api_key = os.getenv("CHROMA_API_KEY", "").strip()
-        if api_key:
-            headers["X-Chroma-Token"] = api_key
-        host = os.getenv("CHROMA_CLOUD_HOST", "api.trychroma.com").strip() or "api.trychroma.com"
-        port = 443
-        ssl_enabled = True
-    else:
-        host = cfg.chroma_host.strip()
-        port = cfg.chroma_port
-        ssl_enabled = cfg.chroma_ssl
-        headers.update(_remote_chroma_auth_headers())
-
-    if host.startswith(("http://", "https://")):
-        parsed = urlparse(host)
-        scheme = "https" if (ssl_enabled and parsed.scheme != "http") else parsed.scheme
-        netloc = parsed.netloc
-        raw_path = parsed.path.rstrip("/")
-        if raw_path.endswith(("/api/v2", "/api/v1")):
-            base_path = raw_path
-        elif raw_path:
-            base_path = f"{raw_path}/api/v2"
-        else:
-            base_path = "/api/v2"
-    else:
-        scheme = "https" if ssl_enabled else "http"
-        default_port = 443 if scheme == "https" else 80
-        netloc = host if port == default_port else f"{host}:{port}"
-        base_path = "/api/v2"
-    return f"{scheme}://{netloc}{base_path}", headers
-
-
-def _probe_remote_chroma_readiness(cfg: AppSettings, timeout_seconds: float) -> None:
-    """Probe remote ChromaDB HTTP/Cloud /heartbeat using native connect/read socket timeouts (no writes)."""
-    base_url, headers = _remote_chroma_base_url(cfg)
-    req_timeout = (min(2.0, timeout_seconds), timeout_seconds)
-    resp = requests.get(f"{base_url}/heartbeat", headers=headers, timeout=req_timeout)
-    if resp.status_code in {404, 410} and base_url.endswith("/api/v2"):
-        v1_url = base_url[:-3] + "/v1"
-        resp = requests.get(f"{v1_url}/heartbeat", headers=headers, timeout=req_timeout)
-        base_url = v1_url
-    if resp.status_code != 200:
-        raise PipelineError(f"ChromaDB heartbeat failed (HTTP {resp.status_code}).")
-    hb_body = _safe_probe_json(resp)
-    if "nanosecond heartbeat" not in hb_body:
-        raise PipelineError("ChromaDB heartbeat returned an unexpected payload.")
-
-    tenant = quote((os.getenv("CHROMA_TENANT") or "default_tenant").strip() or "default_tenant", safe="")
-    database = quote((os.getenv("CHROMA_DATABASE") or "default_database").strip() or "default_database", safe="")
-    collection_name = quote(cfg.chroma_collection, safe="")
-    coll_resp = requests.get(
-        f"{base_url}/tenants/{tenant}/databases/{database}/collections/{collection_name}",
-        headers=headers,
-        timeout=req_timeout,
-    )
-    if coll_resp.status_code == 404:
-        return
-    if coll_resp.status_code != 200:
-        raise PipelineError(f"ChromaDB metadata probe failed (HTTP {coll_resp.status_code}).")
-    coll_body = _safe_probe_json(coll_resp)
-    if "metadata" in coll_body:
-        expected_model = cfg.gemini_embedding_model
-        expected_dim = _configured_embedding_dimension(expected_model, cfg.gemini_embedding_dimension)
-        expected_schema = _configured_chroma_schema_version(None)
-
-        class _RemoteCollectionMeta:
-            metadata = coll_body.get("metadata")
-
-        _validate_chroma_collection_compatibility(
-            _RemoteCollectionMeta(),
-            expected_model=expected_model,
-            expected_dimension=expected_dim,
-            expected_schema_version=expected_schema,
-        )
-
-
-def _probe_local_chroma_readiness(cfg: AppSettings) -> None:
-    """Inspect local ChromaDB filesystem state and heartbeat cleanly without writing data or collections."""
-    data_root = _root()
-    if data_root.exists() and not data_root.is_dir():
-        raise PipelineError("RESEARCHGRAPH_DATA_DIR is not a directory.")
-
-    chroma_dir = data_root / "chroma"
-    if chroma_dir.exists() and not chroma_dir.is_dir():
-        raise PipelineError("ChromaDB local path is not a directory.")
-
-    probe_dir = chroma_dir if chroma_dir.exists() else (data_root if data_root.exists() else None)
-    if probe_dir is None:
-        candidate = data_root.parent
-        while not candidate.exists() and candidate != candidate.parent:
-            candidate = candidate.parent
-        probe_dir = candidate
-    if not probe_dir.is_dir() or not os.access(probe_dir, os.R_OK | os.W_OK):
-        raise PipelineError("ChromaDB local storage directory is not readable and writable.")
-
-    import chromadb
-
-    sqlite_file = chroma_dir / "chroma.sqlite3"
-    if not sqlite_file.is_file():
-        return
-
-    client = chromadb.PersistentClient(path=str(chroma_dir))
-    client.heartbeat()
-    try:
-        collection = client.get_collection(name=cfg.chroma_collection)
-    except Exception as exc:
-        if "does not exist" in str(exc).lower() or "not found" in str(exc).lower() or exc.__class__.__name__ == "NotFoundError":
-            return
-        raise
-    expected_model = cfg.gemini_embedding_model
-    expected_dim = _configured_embedding_dimension(expected_model, cfg.gemini_embedding_dimension)
-    expected_schema = _configured_chroma_schema_version(None)
-    _validate_chroma_collection_compatibility(
-        collection,
-        expected_model=expected_model,
-        expected_dimension=expected_dim,
-        expected_schema_version=expected_schema,
-    )
-
-
-def _probe_chroma_readiness(cfg: AppSettings | None = None) -> None:
-    """Verify ChromaDB connectivity and compatibility metadata without scanning full collections or writing data."""
+def _probe_pgvector_readiness(cfg: AppSettings | None = None) -> None:
+    """Verify the private pgvector table, extension, and runtime SQL permissions."""
     active_cfg = cfg or load_settings()
-    if _chroma_collection is not _ORIGINAL_CHROMA_COLLECTION:
-        collection = _chroma_collection()
-        client = getattr(collection, "_client", None)
-        if client is not None and callable(getattr(client, "heartbeat", None)):
-            client.heartbeat()
-            return
-        if callable(getattr(collection, "get", None)):
-            collection.get(limit=1, include=[])
-            return
-        raise PipelineError("ChromaDB health probe method is unavailable.")
-
-    if active_cfg.chroma_api_key_set or active_cfg.chroma_host:
-        _probe_remote_chroma_readiness(active_cfg, active_cfg.chroma_readiness_timeout_seconds)
-        return
-    _probe_local_chroma_readiness(active_cfg)
-
-
-def _run_bounded_chroma_readiness(cfg: AppSettings) -> tuple[bool, str | None]:
-    """Run Chroma readiness using single-flight coalescing (<=1 active daemon thread) so hangs never leak threads.
-
-    Note: Python threads cannot be forcibly terminated via Future.cancel(). If a local filesystem/client
-    operation wedges permanently in C/OS I/O, this coordinator bounds background threads to at most one
-    in-flight daemon worker and returns 503 promptly until the operation unblocks or the process recovers.
-    """
-    global _CHROMA_INFLIGHT_PROBE
-    timeout = cfg.chroma_readiness_timeout_seconds
-
-    # For direct unmocked remote HTTP/Cloud probes, requests.get enforces native socket timeouts directly.
-    if _chroma_collection is _ORIGINAL_CHROMA_COLLECTION and (cfg.chroma_api_key_set or cfg.chroma_host):
+    if not active_cfg.supabase_db_url:
+        raise PipelineError("SUPABASE_DB_URL is required for the pgvector vector store.")
+    try:
         try:
-            _probe_remote_chroma_readiness(cfg, timeout)
-            return True, None
-        except requests.Timeout:
-            return False, "ChromaDB readiness probe timed out."
-        except Exception as exc:
-            return False, (str(exc) if isinstance(exc, PipelineError) else "ChromaDB is unavailable.")
+            from .postgres_vector_store import PostgresVectorCollection
+        except ImportError:  # Supports backend-root execution: uvicorn main:app
+            from postgres_vector_store import PostgresVectorCollection
+        collection = PostgresVectorCollection(
+            embedding_model=active_cfg.gemini_embedding_model,
+            embedding_dimension=active_cfg.gemini_embedding_dimension,
+            schema_version="supabase-pgvector-v1",
+        )
+        collection.heartbeat()
+    except PipelineError:
+        raise
+    except Exception as exc:
+        raise PipelineError("Supabase pgvector readiness check failed.") from exc
 
-    probe_fn = _probe_chroma_readiness
+
+def _run_bounded_pgvector_readiness(cfg: AppSettings) -> tuple[bool, str | None]:
+    """Run a bounded, coalesced PostgreSQL vector readiness probe."""
+    global _VECTOR_INFLIGHT_PROBE
+    timeout = cfg.pgvector_readiness_timeout_seconds
     for attempt in range(2):
-        with _CHROMA_PROBE_STATE_LOCK:
-            state = _CHROMA_INFLIGHT_PROBE
+        with _VECTOR_PROBE_STATE_LOCK:
+            state = _VECTOR_INFLIGHT_PROBE
             if state is None:
-                state = _ChromaProbeState()
-                _CHROMA_INFLIGHT_PROBE = state
+                state = _VectorProbeState()
+                _VECTOR_INFLIGHT_PROBE = state
 
-                def _worker(target_state: _ChromaProbeState) -> None:
-                    global _CHROMA_INFLIGHT_PROBE
+                def _worker(target_state: _VectorProbeState) -> None:
+                    global _VECTOR_INFLIGHT_PROBE
                     try:
-                        probe_fn(cfg)
+                        _probe_pgvector_readiness(cfg)
                         target_state.ok = True
                     except Exception as exc:
                         target_state.error = exc
                     finally:
-                        with _CHROMA_PROBE_STATE_LOCK:
-                            if _CHROMA_INFLIGHT_PROBE is target_state:
-                                _CHROMA_INFLIGHT_PROBE = None
+                        with _VECTOR_PROBE_STATE_LOCK:
+                            if _VECTOR_INFLIGHT_PROBE is target_state:
+                                _VECTOR_INFLIGHT_PROBE = None
                         target_state.event.set()
 
                 threading.Thread(
                     target=_worker,
                     args=(state,),
                     daemon=True,
-                    name="rg-chroma-readiness",
+                    name="rg-pgvector-readiness",
                 ).start()
                 reused_inflight = False
             else:
                 reused_inflight = True
 
         remaining = max(0.0, (state.started_at + timeout) - time.monotonic())
-        completed = state.event.wait(timeout=remaining)
-        if not completed:
-            return False, "ChromaDB readiness probe timed out."
+        if not state.event.wait(timeout=remaining):
+            return False, "Supabase pgvector readiness probe timed out."
         if reused_inflight and attempt == 0 and not state.ok and (time.monotonic() - state.started_at) >= timeout:
-            # An expired prior hang just finished clearing; take one fresh reading now that slot is free.
             continue
         if state.ok:
             return True, None
         exc = state.error
-        return False, (str(exc) if isinstance(exc, PipelineError) else "ChromaDB is unavailable.")
-    return False, "ChromaDB readiness probe timed out."
+        message = str(exc) if isinstance(exc, PipelineError) else "Supabase pgvector is unavailable."
+        return False, message
+    return False, "Supabase pgvector readiness probe timed out."
 
 
 def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
@@ -9483,15 +9313,12 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
         config_valid = False
         config_error = str(exc)
 
-    chroma_cloud_flags = (cfg.chroma_api_key_set, cfg.chroma_tenant_set, cfg.chroma_database_set)
-    chroma_partial = any(chroma_cloud_flags) and not all(chroma_cloud_flags)
-    chroma_mode = "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local persistent")
-    chroma_available = False
-    chroma_reason: str | None = None
-    if chroma_partial:
-        chroma_reason = "Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE together."
+    pgvector_available = False
+    pgvector_reason: str | None = None
+    if not cfg.supabase_db_url:
+        pgvector_reason = "SUPABASE_DB_URL is required for the private pgvector store."
     else:
-        chroma_available, chroma_reason = _run_bounded_chroma_readiness(cfg)
+        pgvector_available, pgvector_reason = _run_bounded_pgvector_readiness(cfg)
 
     neo4j_flags = (bool(cfg.neo4j_uri), cfg.neo4j_username_set, cfg.neo4j_password_set)
     neo4j_partial = any(neo4j_flags) and not all(neo4j_flags)
@@ -9563,12 +9390,13 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
             "model": cfg.gemini_llm_model,
             "probe": "explicit_smoke_only",
         },
-        "chromadb": {
-            "configured": not chroma_partial,
-            "available": chroma_available,
+        "pgvector": {
+            "configured": bool(cfg.supabase_db_url),
+            "available": pgvector_available,
             "required": True,
-            "mode": chroma_mode,
-            "reason": chroma_reason,
+            "mode": "supabase_postgres",
+            "dimension": cfg.gemini_embedding_dimension,
+            "reason": pgvector_reason,
         },
         "neo4j": {
             "configured": neo4j_configured,
@@ -9589,8 +9417,8 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
     failing: list[str] = []
     if not config_valid:
         failing.append("config")
-    if not chroma_available:
-        failing.append("chromadb")
+    if not pgvector_available:
+        failing.append("pgvector")
     if (strict or supabase_auth["configured"]) and not supabase_auth["available"]:
         failing.append("supabase_auth")
     if (strict or supabase_postgrest["configured"]) and not supabase_postgrest["available"]:

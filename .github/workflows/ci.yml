@@ -76,11 +76,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_live_staging_tests == true
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    services:
-      chroma:
-        image: chromadb/chroma:1.5.9
-        ports:
-          - 8000:8000
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -95,41 +90,6 @@ jobs:
         run: |
           python -m pip check
           python -c "import psycopg"
-      - name: Wait for temporary ChromaDB service
-        run: |
-          python - <<'PY'
-          import json
-          import time
-          import urllib.error
-          import urllib.request
-
-          base = "http://127.0.0.1:8000"
-          paths = ("/api/v2/heartbeat", "/api/v1/heartbeat")
-          deadline = time.monotonic() + 120
-          last_error = "not reachable yet"
-          ready = False
-          while time.monotonic() < deadline:
-              for path in paths:
-                  try:
-                      with urllib.request.urlopen(base + path, timeout=3) as response:
-                          payload = json.loads(response.read().decode("utf-8"))
-                          if response.status == 200 and "nanosecond heartbeat" in payload:
-                              print(f"ChromaDB is ready at {path}.")
-                              ready = True
-                              break
-                          last_error = f"unexpected heartbeat payload at {path}"
-                  except urllib.error.HTTPError as exc:
-                      last_error = f"HTTP {exc.code} at {path}"
-                      if path == paths[0] and exc.code in (404, 410):
-                          continue
-                  except Exception as exc:
-                      last_error = type(exc).__name__
-              if ready:
-                  break
-              time.sleep(2)
-          if not ready:
-              raise SystemExit(f"ChromaDB did not become ready within 120 seconds: {last_error}")
-          PY
       - name: Mint staging test user JWTs at runtime
         env:
           APP_ENV: staging
@@ -154,15 +114,13 @@ jobs:
           RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
           SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-          CHROMA_HOST: 127.0.0.1
-          CHROMA_PORT: "8000"
-          CHROMA_SSL: "false"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
@@ -174,9 +132,21 @@ jobs:
             exit 1
           fi
           python -m backend.staging_preflight --require-live
-      - name: Run complete live non-production integration suite
+      - name: Phase A — Run isolated local unit and mocked tests (SQLite)
+        env:
+          APP_ENV: test
+          INGESTION_STATUS_BACKEND: sqlite
+          SUPABASE_DB_URL: ""
+          TEST_POSTGRES_DSN: ""
+          RG_STRICT_LIVE_TESTS: "0"
+          REQUIRE_LIVE_IDENTITY_TESTS: "0"
+          RATE_LIMIT_ENABLED: "false"
+        run: |
+          python -m pytest             backend/tests/integration/test_staging_validation.py             backend/tests/test_paper_identity.py             backend/tests/test_private_assets.py             backend/tests/test_graph_phase9b.py             backend/tests/test_production_hardening.py             -k "not (test_concurrent_missing_row_claim_and_stale_worker_fencing or test_alias_claim_rejects_different_canonical_paper or test_postgres_alias_foreign_key_cascade_removes_only_owned_mapping or test_live_staging_ or test_live_supabase_ or test_live_postgres_ or test_local_neo4j_schema_and_roundtrip_isolation)"             --strict-markers -q -rs
+      - name: Phase B — Run strict live staging integration suite
         env:
           APP_ENV: staging
+          INGESTION_STATUS_BACKEND: postgres
           RG_STAGING_CONFIRMED: "1"
           RG_REQUIRE_STAGING_ALLOWLIST: "1"
           RG_REQUIRE_STAGING_DSN: "1"
@@ -185,22 +155,20 @@ jobs:
           REQUIRE_LIVE_IDENTITY_TESTS: "1"
           SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-          CHROMA_HOST: 127.0.0.1
-          CHROMA_PORT: "8000"
-          CHROMA_SSL: "false"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
           GEMINI_EMBEDDING_DIMENSION: "768"
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: |
-          python -m pytest backend/tests/integration/ backend/tests/test_paper_identity.py backend/tests/test_private_assets.py backend/tests/test_graph_phase9b.py backend/tests/test_production_hardening.py --strict-markers --junitxml=/tmp/live-staging-junit.xml -q -rs
+          python -m pytest             backend/tests/integration/test_postgres_status_store.py::test_concurrent_missing_row_claim_and_stale_worker_fencing             backend/tests/integration/test_postgres_status_store.py::test_alias_claim_rejects_different_canonical_paper             backend/tests/integration/test_postgres_status_store.py::test_postgres_alias_foreign_key_cascade_removes_only_owned_mapping             backend/tests/integration/test_staging_validation.py::test_live_staging_supabase_two_user_workspace_and_deliverable_isolation             backend/tests/integration/test_staging_validation.py::test_live_staging_neo4j_connectivity_and_constraints             backend/tests/integration/test_staging_validation.py::test_live_staging_pgvector_roundtrip             backend/tests/integration/test_staging_validation.py::test_live_staging_pgvector_adapter_acceptance             backend/tests/integration/test_staging_validation.py::test_live_staging_external_ai_provider_smoke             backend/tests/test_paper_identity.py::test_live_supabase_paper_creation_aliases_and_idempotency             backend/tests/test_paper_identity.py::test_live_supabase_alias_conflict_and_transaction_rollback             backend/tests/test_paper_identity.py::test_live_supabase_concurrent_resolution_advisory_locks_and_conflicts             backend/tests/test_paper_identity.py::test_live_supabase_rls_user_isolation_and_unauthenticated_rejection             backend/tests/test_paper_identity.py::test_live_postgres_direct_23505_unique_violation_recovery             backend/tests/test_private_assets.py::test_live_supabase_private_storage_and_rls_isolation             backend/tests/test_graph_phase9b.py::test_local_neo4j_schema_and_roundtrip_isolation             --strict-markers --junitxml=/tmp/live-staging-junit.xml -q -rs
           python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"
 
   ai-provider-diagnostics:

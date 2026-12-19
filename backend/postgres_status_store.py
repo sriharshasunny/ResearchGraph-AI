@@ -45,13 +45,15 @@ def initialize_pool() -> None:
         relations = conn.execute(
             "SELECT "
             "to_regclass('app_private.paper_ingestion_runtime_state') AS runtime_state, "
-            "to_regclass('app_private.paper_ingestion_runtime_aliases') AS runtime_aliases"
+            "to_regclass('app_private.paper_ingestion_runtime_aliases') AS runtime_aliases, "
+            "to_regclass('app_private.paper_chunks') AS paper_chunks"
         ).fetchone()
         missing = [
             name
             for name, relation in (
                 ("app_private.paper_ingestion_runtime_state", relations["runtime_state"]),
                 ("app_private.paper_ingestion_runtime_aliases", relations["runtime_aliases"]),
+                ("app_private.paper_chunks", relations["paper_chunks"]),
             )
             if relation is None
         ]

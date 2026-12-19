@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import chromadb
 import pypdf
 import pytest
 
@@ -364,21 +363,13 @@ def test_embedding_provider_batches_retries_transient_errors_and_validates_vecto
 
 
 # ---------------------------------------------------------------------------
-# 17-25. Local ChromaDB Real Round-Trip, Hybrid Retrieval & Isolation
+# 17-25. Deterministic In-Memory Retrieval, Hybrid Retrieval & Isolation
 # ---------------------------------------------------------------------------
 
-def test_real_local_chroma_roundtrip_enforces_owner_paper_and_generation_isolation(tmp_path):
-    chroma_dir = tmp_path / "chroma_store"
-    client = chromadb.PersistentClient(path=str(chroma_dir))
-    collection = client.get_or_create_collection(
-        name="rag_phase9a_test_v2",
-        metadata={
-            "hnsw:space": "cosine",
-            "rg:embedding_model": "eval-semantic-v1",
-            "rg:embedding_dimension": 8,
-            "rg:schema_version": "2",
-        },
-    )
+def test_eval_collection_roundtrip_enforces_owner_paper_and_generation_isolation(tmp_path):
+    # This unit test validates RAG orchestration and owner/generation filtering.
+    # PostgreSQL adapter SQL and persistence are covered by test_postgres_vector_store.py.
+    collection = rag_eval.InMemoryEvalCollection(model="eval-semantic-v1", dimension=8)
     embedder = rag_eval.DeterministicEvalEmbedder()
 
     p1 = "55555555-5555-4555-8555-555555555551"

@@ -18,14 +18,10 @@ services:
         value: https://uhwsbovuzmwvbgrynfiy.supabase.co
       - key: SUPABASE_PUBLISHABLE_KEY
         sync: false
-      - key: CHROMA_API_KEY
+      - key: SUPABASE_DB_URL
         sync: false
-      - key: CHROMA_TENANT
-        sync: false
-      - key: CHROMA_DATABASE
-        sync: false
-      - key: CHROMA_COLLECTION
-        value: researchgraph_public
+      - key: INGESTION_STATUS_BACKEND
+        value: postgres
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_LLM_MODEL

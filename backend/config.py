@@ -82,13 +82,6 @@ class AppSettings:
     gemini_embedding_model: str
     gemini_embedding_dimension: int
     has_gemini_key: bool
-    chroma_api_key_set: bool
-    chroma_tenant_set: bool
-    chroma_database_set: bool
-    chroma_host: str
-    chroma_port: int
-    chroma_ssl: bool
-    chroma_collection: str
     data_dir: str
     neo4j_uri: str
     neo4j_username_set: bool
@@ -115,7 +108,7 @@ class AppSettings:
     smoke_ai_max_tokens: int = 16
     smoke_ai_global_per_window: int = 10
     private_uploads_required: bool = False
-    chroma_readiness_timeout_seconds: float = 5.0
+    pgvector_readiness_timeout_seconds: float = 5.0
 
 
 def _parse_operator_user_ids() -> tuple[str, ...]:
@@ -155,13 +148,6 @@ def load_settings() -> AppSettings:
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or "gemini-embedding-001",
         gemini_embedding_dimension=emb_dim,
         has_gemini_key=bool(os.getenv("GEMINI_API_KEY", "").strip()),
-        chroma_api_key_set=bool(os.getenv("CHROMA_API_KEY", "").strip()),
-        chroma_tenant_set=bool(os.getenv("CHROMA_TENANT", "").strip()),
-        chroma_database_set=bool(os.getenv("CHROMA_DATABASE", "").strip()),
-        chroma_host=os.getenv("CHROMA_HOST", "").strip(),
-        chroma_port=_parse_int_env("CHROMA_PORT", 8000, minimum=1, maximum=65535),
-        chroma_ssl=_parse_bool_env("CHROMA_SSL", True),
-        chroma_collection=os.getenv("CHROMA_COLLECTION", "researchgraph_public").strip() or "researchgraph_public",
         data_dir=os.getenv("RESEARCHGRAPH_DATA_DIR", "./data/researchgraph").strip() or "./data/researchgraph",
         neo4j_uri=os.getenv("NEO4J_URI", "").strip(),
         neo4j_username_set=bool(os.getenv("NEO4J_USERNAME", "").strip()),
@@ -188,8 +174,8 @@ def load_settings() -> AppSettings:
         smoke_ai_max_tokens=_parse_int_env("RG_SMOKE_AI_MAX_TOKENS", 16, minimum=1, maximum=32),
         smoke_ai_global_per_window=_parse_int_env("RG_SMOKE_AI_GLOBAL_LIMIT", 10, minimum=1, maximum=100),
         private_uploads_required=_parse_bool_env("PRIVATE_UPLOADS_REQUIRED", False),
-        chroma_readiness_timeout_seconds=_parse_float_env(
-            "RG_CHROMA_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0
+        pgvector_readiness_timeout_seconds=_parse_float_env(
+            "RG_PGVECTOR_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0
         ),
     )
 
@@ -204,15 +190,15 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
     if cfg.rag_retrieval_mode not in {"dense", "hybrid"}:
         raise ConfigurationError("RAG_RETRIEVAL_MODE must be either 'dense' or 'hybrid'.")
 
-    chroma_cloud_flags = (cfg.chroma_api_key_set, cfg.chroma_tenant_set, cfg.chroma_database_set)
-    if any(chroma_cloud_flags) and not all(chroma_cloud_flags):
-        raise ConfigurationError("Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE together.")
-
     neo4j_flags = (bool(cfg.neo4j_uri), cfg.neo4j_username_set, cfg.neo4j_password_set)
     if any(neo4j_flags) and not all(neo4j_flags):
         raise ConfigurationError("Neo4j requires NEO4J_URI, NEO4J_USERNAME, and NEO4J_PASSWORD together.")
 
     strict = cfg.app_env in _STRICT_ENVS or _parse_bool_env("RG_STRICT_CONFIG", False)
+    if strict and cfg.gemini_embedding_dimension != 768:
+        raise ConfigurationError(
+            "GEMINI_EMBEDDING_DIMENSION must be 768 because app_private.paper_chunks uses vector(768)."
+        )
     if strict:
         if not cfg.supabase_url:
             raise ConfigurationError("SUPABASE_URL is required in staging/production.")
@@ -253,7 +239,8 @@ def redacted_config_summary(settings: AppSettings | None = None) -> dict[str, ob
         "gemini_embedding_model": cfg.gemini_embedding_model,
         "gemini_embedding_dimension": cfg.gemini_embedding_dimension,
         "gemini_llm_model": cfg.gemini_llm_model,
-        "chroma_mode": "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local_persistent"),
+        "vector_store": "supabase_pgvector",
+        "vector_dimension": cfg.gemini_embedding_dimension,
         "neo4j_configured": bool(cfg.neo4j_uri and cfg.neo4j_username_set and cfg.neo4j_password_set),
         "neo4j_required": cfg.neo4j_required,
         "strict_env": cfg.app_env in _STRICT_ENVS,

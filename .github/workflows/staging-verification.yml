@@ -20,11 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
-    services:
-      chroma:
-        image: chromadb/chroma:1.5.9
-        ports:
-          - 8000:8000
 
     defaults:
       run:
@@ -34,12 +29,12 @@ jobs:
       - name: Check out the release-candidate branch
         uses: actions/checkout@v4
         with:
-          ref: feature/unified-workspace-rag-kg
+          ref: feature/pgvector-backend-migration
           persist-credentials: false
 
       - name: Record the exact source revision
         run: |
-          echo "Source branch: feature/unified-workspace-rag-kg"
+          echo "Source branch: feature/pgvector-backend-migration"
           echo "Source commit: $(git rev-parse HEAD)"
 
       - name: Set up Python
@@ -93,44 +88,6 @@ jobs:
           print("Exact staging project identity and non-production allowlist verified.")
           PY
 
-      - name: Wait for temporary ChromaDB service
-        run: |
-          python - <<'PY'
-          import json
-          import time
-          import urllib.error
-          import urllib.request
-
-          base = "http://127.0.0.1:8000"
-          paths = ("/api/v2/heartbeat", "/api/v1/heartbeat")
-          deadline = time.monotonic() + 120
-          last_error = "not reachable yet"
-          ready = False
-
-          while time.monotonic() < deadline:
-              for path in paths:
-                  try:
-                      with urllib.request.urlopen(base + path, timeout=3) as response:
-                          payload = json.loads(response.read().decode("utf-8"))
-                          if response.status == 200 and "nanosecond heartbeat" in payload:
-                              print(f"ChromaDB is ready at {path}.")
-                              ready = True
-                              break
-                          last_error = f"unexpected heartbeat payload at {path}"
-                  except urllib.error.HTTPError as exc:
-                      last_error = f"HTTP {exc.code} at {path}"
-                      if path == paths[0] and exc.code in (404, 410):
-                          continue
-                  except Exception as exc:
-                      last_error = type(exc).__name__
-              if ready:
-                  break
-              time.sleep(2)
-
-          if not ready:
-              raise SystemExit(f"ChromaDB did not become ready within 120 seconds: {last_error}")
-          PY
-
       - name: Authenticate dedicated staging test users
         env:
           APP_ENV: staging
@@ -165,9 +122,6 @@ jobs:
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-          CHROMA_HOST: 127.0.0.1
-          CHROMA_PORT: "8000"
-          CHROMA_SSL: "false"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
@@ -196,9 +150,6 @@ jobs:
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
-          CHROMA_HOST: 127.0.0.1
-          CHROMA_PORT: "8000"
-          CHROMA_SSL: "false"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
