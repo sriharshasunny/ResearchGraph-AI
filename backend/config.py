@@ -82,13 +82,6 @@ class AppSettings:
     gemini_embedding_model: str
     gemini_embedding_dimension: int
     has_gemini_key: bool
-    chroma_api_key_set: bool
-    chroma_tenant_set: bool
-    chroma_database_set: bool
-    chroma_host: str
-    chroma_port: int
-    chroma_ssl: bool
-    chroma_collection: str
     data_dir: str
     neo4j_uri: str
     neo4j_username_set: bool
@@ -115,7 +108,6 @@ class AppSettings:
     smoke_ai_max_tokens: int = 16
     smoke_ai_global_per_window: int = 10
     private_uploads_required: bool = False
-    chroma_readiness_timeout_seconds: float = 5.0
     pgvector_readiness_timeout_seconds: float = 5.0
 
 
@@ -156,13 +148,6 @@ def load_settings() -> AppSettings:
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or "gemini-embedding-001",
         gemini_embedding_dimension=emb_dim,
         has_gemini_key=bool(os.getenv("GEMINI_API_KEY", "").strip()),
-        chroma_api_key_set=bool(os.getenv("CHROMA_API_KEY", "").strip()),
-        chroma_tenant_set=bool(os.getenv("CHROMA_TENANT", "").strip()),
-        chroma_database_set=bool(os.getenv("CHROMA_DATABASE", "").strip()),
-        chroma_host=os.getenv("CHROMA_HOST", "").strip(),
-        chroma_port=_parse_int_env("CHROMA_PORT", 8000, minimum=1, maximum=65535),
-        chroma_ssl=_parse_bool_env("CHROMA_SSL", True),
-        chroma_collection=os.getenv("CHROMA_COLLECTION", "researchgraph_public").strip() or "researchgraph_public",
         data_dir=os.getenv("RESEARCHGRAPH_DATA_DIR", "./data/researchgraph").strip() or "./data/researchgraph",
         neo4j_uri=os.getenv("NEO4J_URI", "").strip(),
         neo4j_username_set=bool(os.getenv("NEO4J_USERNAME", "").strip()),
@@ -189,14 +174,8 @@ def load_settings() -> AppSettings:
         smoke_ai_max_tokens=_parse_int_env("RG_SMOKE_AI_MAX_TOKENS", 16, minimum=1, maximum=32),
         smoke_ai_global_per_window=_parse_int_env("RG_SMOKE_AI_GLOBAL_LIMIT", 10, minimum=1, maximum=100),
         private_uploads_required=_parse_bool_env("PRIVATE_UPLOADS_REQUIRED", False),
-        chroma_readiness_timeout_seconds=_parse_float_env(
-            "RG_CHROMA_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0
-        ),
         pgvector_readiness_timeout_seconds=_parse_float_env(
-            "RG_PGVECTOR_READINESS_TIMEOUT_SECONDS",
-            _parse_float_env("RG_CHROMA_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0),
-            minimum=0.1,
-            maximum=30.0,
+            "RG_PGVECTOR_READINESS_TIMEOUT_SECONDS", 5.0, minimum=0.1, maximum=30.0
         ),
     )
 
