@@ -60,12 +60,16 @@ import {
   getPaperGraph,
   getPaperIngestionStatus,
   ingestPaper,
+  repairWorkspaceMetadataBatch,
+  repairWorkspacePaperMetadata,
   retryWorkspacePaperIngestion,
   searchPapers,
   uploadWorkspacePaperPdf,
   type IngestionStatus,
+  type MetadataRepairResponse,
   type PaperChunkSummary,
   type ResearchGraph,
+  type WorkspaceMetadataRepairBatchResponse,
 } from '../../services/api';
 import type { ChatMessage, Paper, ProjectTaskItem, WorkspaceColor, WorkspaceFolderItem } from '../../types';
 
@@ -230,6 +234,7 @@ export const WorkspacesPage: React.FC = () => {
     persistChatMessageInSession,
     addPaperToWorkspaceState,
     removePaperFromWorkspaceState,
+    updatePapersMetadataLocal,
     refreshRemoteWorkspaces,
     refreshActiveWorkspaceOrganizer,
     workspaceSyncLoading,
@@ -286,8 +291,11 @@ export const WorkspacesPage: React.FC = () => {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadFileName, setUploadFileName] = useState('');
   const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadTitleConfirmed, setUploadTitleConfirmed] = useState(false);
   const [uploadAuthors, setUploadAuthors] = useState('');
-  const [uploadYear, setUploadYear] = useState(String(new Date().getFullYear()));
+  const [uploadAuthorsConfirmed, setUploadAuthorsConfirmed] = useState(false);
+  const [uploadYear, setUploadYear] = useState('');
+  const [uploadYearConfirmed, setUploadYearConfirmed] = useState(false);
   const [uploadIdentifier, setUploadIdentifier] = useState('');
   const [uploadAbstract, setUploadAbstract] = useState('');
   const [uploadPreviewText, setUploadPreviewText] = useState('');
@@ -328,6 +336,15 @@ export const WorkspacesPage: React.FC = () => {
 
   // Inline / Top-Split Paper Examiner state
   const [examinedPaperId, setExaminedPaperId] = useState<string | null>(null);
+
+  // Metadata repair preview & confirmation modal state
+  const [repairPreview, setRepairPreview] = useState<MetadataRepairResponse | null>(null);
+  const [repairPreviewTitle, setRepairPreviewTitle] = useState('');
+  const [batchRepairPreview, setBatchRepairPreview] = useState<WorkspaceMetadataRepairBatchResponse | null>(null);
+  const [repairLoadingId, setRepairLoadingId] = useState<string | null>(null);
+  const [batchRepairLoading, setBatchRepairLoading] = useState(false);
+  const [repairApplying, setRepairApplying] = useState(false);
+  const [repairError, setRepairError] = useState<string | null>(null);
   const [isExaminerOpen, setIsExaminerOpen] = useState(false);
   const [examineTab, setExamineTab] = useState<ExamineTab>('overview');
   const [paperNoteSaved, setPaperNoteSaved] = useState<string | null>(null);
@@ -909,8 +926,11 @@ export const WorkspacesPage: React.FC = () => {
     setUploadFile(null);
     setUploadFileName('');
     setUploadTitle('');
+    setUploadTitleConfirmed(false);
     setUploadAuthors('');
-    setUploadYear(String(new Date().getFullYear()));
+    setUploadAuthorsConfirmed(false);
+    setUploadYear('');
+    setUploadYearConfirmed(false);
     setUploadIdentifier('');
     setUploadAbstract('');
     setUploadPreviewText('');
@@ -972,17 +992,17 @@ export const WorkspacesPage: React.FC = () => {
       const buffer = await slice.arrayBuffer();
       const decoded = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
 
-      const pdfTitleMatch = decoded.match(/\/Title\s*\(([^()]{3,160})\)/);
-      const pdfAuthorMatch = decoded.match(/\/Author\s*\(([^()]{2,120})\)/);
+      // Never trust raw PDF /Title or /Author regexes as verified metadata overrides.
+      // Preserve DOI / arXiv detection so the backend resolves authoritative metadata DOI-first.
       const doiInPdf = decoded.match(DOI_REGEX)?.[1];
       const arxivInPdf = decoded.match(ARXIV_REGEX)?.[1] || arxivFromName;
 
       setUploadFile(file);
       setUploadPhase('selected');
-      setUploadTitle(pdfTitleMatch?.[1]?.replace(/\\([()\\])/g, '$1').trim() || baseTitle);
-      if (pdfAuthorMatch?.[1]) {
-        setUploadAuthors(pdfAuthorMatch[1].replace(/\\([()\\])/g, '$1').trim());
-      }
+      setUploadTitleConfirmed(false);
+      setUploadAuthorsConfirmed(false);
+      setUploadYearConfirmed(false);
+      setUploadTitle(prev => (prev.trim() ? prev : baseTitle));
       if (doiInPdf) setUploadIdentifier(doiInPdf);
       else if (arxivInPdf) setUploadIdentifier(`arxiv:${arxivInPdf}`);
 
@@ -1005,6 +1025,189 @@ export const WorkspacesPage: React.FC = () => {
   const attachPaperAndFolder = async (paper: Paper) => {
     await addPaperToWorkspaceState(paper, activeWorkspace.id, targetUploadFolderId || null);
     setExaminedPaperId(paper.id);
+  };
+
+  const FALLBACK_PAPER_TITLE = 'Title unavailable — metadata needs review';
+
+  const getMetadataStatusBadge = (status?: Paper['metadataStatus']) => {
+    if (status === 'verified') {
+      return {
+        label: 'Verified metadata',
+        className: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60',
+      };
+    }
+    if (status === 'extracted_from_pdf') {
+      return {
+        label: 'Extracted from PDF',
+        className: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/60',
+      };
+    }
+    if (status === 'needs_review') {
+      return {
+        label: 'Needs review',
+        className: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
+      };
+    }
+    return null;
+  };
+
+  const formatRepairReason = (reason?: string | null) => {
+    switch (reason) {
+      case 'doi_verified_crossref':
+        return 'Verified exact DOI match via Crossref.';
+      case 'doi_verified_openalex':
+        return 'Verified exact DOI match via OpenAlex.';
+      case 'doi_pdf_title_conflict':
+        return 'Manual review required: verified DOI title disagrees sharply with PDF page 1.';
+      case 'extracted_from_pdf_page_1':
+        return 'Extracted from PDF page 1 (no verified DOI record available).';
+      case 'filename_suggestion_needs_review':
+        return 'Derived from filename; manual verification required.';
+      case 'title_unavailable_needs_review':
+        return 'No reliable title found; manual review required.';
+      case 'user_confirmed_title':
+        return 'Preserved explicitly user-confirmed title.';
+      case 'preserved_existing_verified_title':
+        return 'Existing verified canonical metadata is already intact.';
+      case 'preserved_existing_canonical_title':
+        return 'Existing canonical metadata preserved.';
+      default:
+        return reason ? reason.replace(/_/g, ' ') : 'Metadata verification completed.';
+    }
+  };
+
+  const isCloudSyncedWorkspace = activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id);
+
+  const isPaperEligibleForRepair = (paper: Paper) =>
+    isCloudSyncedWorkspace && (Boolean(paper.doi) || paper.metadataStatus !== 'verified' || paper.needsReview || paper.accessType === 'private_upload' || !paper.year);
+
+  const applyRepairPayloadToLocalState = (res: MetadataRepairResponse) => {
+    const authors = Array.isArray(res.paper?.authors)
+      ? res.paper.authors.map(a => (typeof a === 'string' ? a : a?.name || '')).filter(Boolean)
+      : res.proposed.authors || [];
+    updatePapersMetadataLocal([
+      {
+        id: res.paper_id,
+        title: res.paper?.title || res.proposed.title || FALLBACK_PAPER_TITLE,
+        authors,
+        year: res.paper?.year ?? res.proposed.year ?? 0,
+        venue: res.paper?.venue ?? res.proposed.venue ?? undefined,
+        abstract: res.paper?.abstract ?? res.proposed.abstract ?? undefined,
+        doi: res.paper?.doi ?? res.doi ?? undefined,
+        metadataStatus: res.paper?.metadata_status || res.metadata_status,
+        metadataSource: res.paper?.metadata_source || res.metadata_source,
+        needsReview: res.paper?.needs_review ?? res.needs_review,
+      },
+    ]);
+  };
+
+  const handlePreviewPaperMetadataRepair = async (paper: Paper) => {
+    if (!isCloudSyncedWorkspace || repairLoadingId) return;
+    setRepairError(null);
+    setRepairLoadingId(paper.id);
+    setRepairPreviewTitle(paper.title || FALLBACK_PAPER_TITLE);
+    try {
+      const preview = await repairWorkspacePaperMetadata(activeWorkspace.id, paper.id, { dryRun: true });
+      setRepairPreview(preview);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to preview metadata repair.';
+      setRepairError(message);
+      notify({ type: 'error', title: 'Metadata check failed', description: message });
+    } finally {
+      setRepairLoadingId(null);
+    }
+  };
+
+  const handleConfirmPaperMetadataRepair = async () => {
+    if (!repairPreview || !isCloudSyncedWorkspace || repairApplying) return;
+    setRepairError(null);
+    setRepairApplying(true);
+    try {
+      const applied = await repairWorkspacePaperMetadata(activeWorkspace.id, repairPreview.paper_id, { dryRun: false });
+      if (applied.applied) {
+        applyRepairPayloadToLocalState(applied);
+        notify({
+          type: 'success',
+          title: 'Metadata repaired in place',
+          description: `Updated “${applied.paper?.title || applied.proposed.title || repairPreviewTitle}” without changing its PDF or paper ID.`,
+        });
+      } else {
+        notify({
+          type: 'info',
+          title: 'No changes needed',
+          description: 'Stored metadata already matches the authoritative record.',
+        });
+      }
+      setRepairPreview(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to apply metadata repair.';
+      setRepairError(message);
+      notify({ type: 'error', title: 'Metadata repair failed', description: message });
+    } finally {
+      setRepairApplying(false);
+    }
+  };
+
+  const handlePreviewWorkspaceMetadataRepair = async () => {
+    if (!isCloudSyncedWorkspace || batchRepairLoading) return;
+    setRepairError(null);
+    setBatchRepairLoading(true);
+    try {
+      const preview = await repairWorkspaceMetadataBatch(activeWorkspace.id, { dryRun: true });
+      setBatchRepairPreview(preview);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to review workspace metadata.';
+      setRepairError(message);
+      notify({ type: 'error', title: 'Workspace review failed', description: message });
+    } finally {
+      setBatchRepairLoading(false);
+    }
+  };
+
+  const handleConfirmWorkspaceMetadataRepair = async () => {
+    if (!batchRepairPreview || !isCloudSyncedWorkspace || repairApplying) return;
+    setRepairError(null);
+    setRepairApplying(true);
+    try {
+      const applied = await repairWorkspaceMetadataBatch(activeWorkspace.id, { dryRun: false });
+      const updates: Array<{ id: string } & Partial<Paper>> = [];
+      for (const item of applied.results) {
+        if (!item.applied) continue;
+        const authors = Array.isArray(item.paper?.authors)
+          ? item.paper.authors.map(a => (typeof a === 'string' ? a : a?.name || '')).filter(Boolean)
+          : item.proposed.authors || [];
+        updates.push({
+          id: item.paper_id,
+          title: item.paper?.title || item.proposed.title || FALLBACK_PAPER_TITLE,
+          authors,
+          year: item.paper?.year ?? item.proposed.year ?? 0,
+          venue: item.paper?.venue ?? item.proposed.venue ?? undefined,
+          abstract: item.paper?.abstract ?? item.proposed.abstract ?? undefined,
+          doi: item.paper?.doi ?? item.doi ?? undefined,
+          metadataStatus: item.paper?.metadata_status || item.metadata_status,
+          metadataSource: item.paper?.metadata_source || item.metadata_source,
+          needsReview: item.paper?.needs_review ?? item.needs_review,
+        });
+      }
+      if (updates.length > 0) {
+        updatePapersMetadataLocal(updates);
+      }
+      notify({
+        type: applied.updated_count > 0 ? 'success' : 'info',
+        title: applied.updated_count > 0 ? 'Workspace metadata repaired' : 'Workspace metadata up to date',
+        description:
+          applied.updated_count > 0
+            ? `Repaired ${applied.updated_count} paper${applied.updated_count === 1 ? '' : 's'} in place${applied.needs_review_count ? ` (${applied.needs_review_count} flagged for manual review)` : ''}.`
+            : `No automatic updates required${applied.needs_review_count ? ` (${applied.needs_review_count} flagged for manual review)` : ''}.`,
+      });
+      setBatchRepairPreview(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to apply workspace metadata repairs.';
+      setRepairError(message);
+      notify({ type: 'error', title: 'Batch repair failed', description: message });
+    } finally {
+      setRepairApplying(false);
+    }
   };
 
   const handleUploadSubmit = async () => {
@@ -1040,6 +1243,9 @@ export const WorkspacesPage: React.FC = () => {
         abstract: uploadAbstract.trim(),
         externalId: uploadIdentifier.trim(),
         folderId: targetUploadFolderId || null,
+        titleConfirmed: uploadTitleConfirmed,
+        authorsConfirmed: uploadAuthorsConfirmed,
+        yearConfirmed: uploadYearConfirmed,
       });
 
       const res = await uploadWorkspacePaperPdf(activeWorkspace.id, formData, {
@@ -1060,12 +1266,13 @@ export const WorkspacesPage: React.FC = () => {
         authors: Array.isArray(res.paper?.authors)
           ? res.paper.authors.map(a => (typeof a === 'string' ? a : a?.name || '')).filter(Boolean)
           : uploadAuthors.split(',').map(a => a.trim()).filter(Boolean),
-        year: res.paper?.year || (Number.isFinite(Number(uploadYear)) ? Number(uploadYear) : 0),
+        year: res.paper?.year || 0,
+        venue: res.paper?.venue || undefined,
         citations: 0,
         citationCountAvailable: false,
         abstract: res.paper?.abstract || uploadAbstract.trim() || 'Private PDF upload.',
         doi: res.paper?.doi || (DOI_REGEX.test(uploadIdentifier.trim()) ? uploadIdentifier.trim() : undefined),
-        source: 'Uploaded Paper',
+        source: res.paper?.source || 'Uploaded Paper',
         openAccess: false,
         accessType: 'private_upload',
         assetId: res.asset.id,
@@ -1075,6 +1282,9 @@ export const WorkspacesPage: React.FC = () => {
         vectorReady: Boolean(res.ingestion?.vector_ready),
         graphReady: Boolean(res.ingestion?.graph_ready),
         extractedTextPreview: uploadPreviewText || undefined,
+        metadataStatus: res.paper?.metadata_status,
+        metadataSource: res.paper?.metadata_source,
+        needsReview: res.paper?.needs_review,
       };
 
       setUploadedPaperIdForStatus(canonicalId);
@@ -2048,6 +2258,16 @@ export const WorkspacesPage: React.FC = () => {
                   <button type="button" disabled={activeWorkspacePapers.length < 2 && selectedIds.length < 2} onClick={handleComparePapersFromWorkspace} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50"><GitCompare className="h-3 w-3" />Compare {selectedIds.length >= 2 ? `(${selectedIds.length})` : ''}</button>
                   <button type="button" onClick={() => setActivePage('graph')} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50"><Network className="h-3 w-3" />Project Graph</button>
                   <button type="button" onClick={() => setActivePage('literature')} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-purple-200 bg-purple-50 px-2 text-[10px] font-semibold text-purple-800 hover:bg-purple-100 dark:border-purple-800/60 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50"><BookOpen className="h-3 w-3" />Lit Review</button>
+                  <button
+                    type="button"
+                    disabled={!isCloudSyncedWorkspace || activeWorkspacePapers.length === 0 || batchRepairLoading}
+                    onClick={() => void handlePreviewWorkspaceMetadataRepair()}
+                    title="Review and repair workspace bibliographic metadata using exact DOI lookup"
+                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-sky-200 bg-sky-50 px-2 text-[10px] font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-900/50"
+                  >
+                    {batchRepairLoading ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                    Review Metadata
+                  </button>
                 </div>
               </div>
             )}
@@ -2876,6 +3096,16 @@ export const WorkspacesPage: React.FC = () => {
                                 DOI: {paper.doi}
                               </span>
                             )}
+                            {(() => {
+                              const badge = getMetadataStatusBadge(paper.metadataStatus);
+                              return badge ? (
+                                <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.className}`}>
+                                  {paper.metadataStatus === 'needs_review' && <AlertTriangle className="h-3 w-3" />}
+                                  {paper.metadataStatus === 'verified' && <CheckCircle2 className="h-3 w-3" />}
+                                  {badge.label}
+                                </span>
+                              ) : null;
+                            })()}
                           </div>
 
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -2932,6 +3162,25 @@ export const WorkspacesPage: React.FC = () => {
                             >
                               Full Details <ArrowUpRight className="h-3 w-3" />
                             </button>
+                            {isPaperEligibleForRepair(paper) && (
+                              <button
+                                type="button"
+                                disabled={repairLoadingId === paper.id}
+                                onClick={() => void handlePreviewPaperMetadataRepair(paper)}
+                                className={`inline-flex h-6 items-center gap-1 rounded-lg border px-2 text-[10.5px] font-semibold transition disabled:opacity-60 ${
+                                  paper.metadataStatus === 'needs_review' || paper.needsReview
+                                    ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                                    : 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300'
+                                }`}
+                              >
+                                {repairLoadingId === paper.id ? (
+                                  <LoaderCircle className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-3 w-3" />
+                                )}
+                                Repair Metadata
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => void removePaperFromWorkspaceState(paper.id).catch(() => undefined)}
@@ -3846,23 +4095,32 @@ export const WorkspacesPage: React.FC = () => {
                   <input
                     type="text"
                     value={uploadTitle}
-                    onChange={e => setUploadTitle(e.target.value)}
-                    placeholder="Paper title *"
+                    onChange={e => {
+                      setUploadTitle(e.target.value);
+                      setUploadTitleConfirmed(Boolean(e.target.value.trim()));
+                    }}
+                    placeholder="Paper title (auto-resolved from DOI if verified)"
                     className="h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white outline-none focus:border-blue-500 sm:col-span-2"
                   />
                   <input
                     type="text"
                     value={uploadAuthors}
-                    onChange={e => setUploadAuthors(e.target.value)}
-                    placeholder="Authors (comma-separated)"
+                    onChange={e => {
+                      setUploadAuthors(e.target.value);
+                      setUploadAuthorsConfirmed(Boolean(e.target.value.trim()));
+                    }}
+                    placeholder="Authors (comma-separated, optional)"
                     className="h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white outline-none focus:border-blue-500"
                   />
                   <div className="grid grid-cols-2 gap-2">
                     <input
                       type="text"
                       value={uploadYear}
-                      onChange={e => setUploadYear(e.target.value)}
-                      placeholder="Year"
+                      onChange={e => {
+                        setUploadYear(e.target.value);
+                        setUploadYearConfirmed(Boolean(e.target.value.trim()));
+                      }}
+                      placeholder="Year (optional)"
                       className="h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white outline-none focus:border-blue-500"
                     />
                     <input
@@ -4100,6 +4358,252 @@ export const WorkspacesPage: React.FC = () => {
               </footer>
             </motion.aside>
           </>
+        )}
+      </AnimatePresence>
+
+      {/* Single-Paper Metadata Repair Preview Modal */}
+      <AnimatePresence>
+        {repairPreview && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="repair-preview-title"
+              className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            >
+              <header className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 id="repair-preview-title" className="text-sm font-bold text-slate-900 dark:text-white">
+                      Metadata Repair Preview
+                    </h2>
+                    {(() => {
+                      const badge = getMetadataStatusBadge(repairPreview.metadata_status);
+                      return badge ? (
+                        <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                      ) : null;
+                    })()}
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    In-place correction preserves your canonical paper ID, PDF asset, checksum, folder, reading status, and vectors.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setRepairPreview(null); setRepairError(null); }}
+                  aria-label="Close metadata repair preview"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </header>
+
+              <div className="max-h-[65vh] space-y-4 overflow-y-auto px-5 py-4 text-xs">
+                {(repairPreview.conflict_detected || repairPreview.needs_review) && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/40 dark:text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div>
+                      <p className="font-bold">Manual review recommended</p>
+                      <p className="mt-0.5 text-[11px]">{formatRepairReason(repairPreview.reason)}</p>
+                    </div>
+                  </div>
+                )}
+
+                {repairError && (
+                  <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+                    {repairError}
+                  </div>
+                )}
+
+                <div className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40 sm:grid-cols-2">
+                  <div>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">DOI</p>
+                    <p className="mt-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-200">{repairPreview.doi || 'No DOI linked'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Metadata Provider</p>
+                    <p className="mt-0.5 font-semibold capitalize text-slate-700 dark:text-slate-200">{repairPreview.metadata_source.replace(/_/g, ' ')}</p>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Reason for Correction</p>
+                    <p className="mt-0.5 text-slate-700 dark:text-slate-200">{formatRepairReason(repairPreview.reason)}</p>
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Current Stored</p>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500">Title</span>
+                      <p className="font-semibold text-slate-800 dark:text-slate-100">{repairPreview.old.title || FALLBACK_PAPER_TITLE}</p>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500">Authors</span>
+                      <p className="text-slate-700 dark:text-slate-300">{repairPreview.old.authors?.length ? repairPreview.old.authors.join(', ') : '—'}</p>
+                    </div>
+                    <div className="flex gap-4">
+                      <div>
+                        <span className="text-[10px] font-semibold text-slate-500">Year</span>
+                        <p className="text-slate-700 dark:text-slate-300">{repairPreview.old.year || '—'}</p>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-semibold text-slate-500">Venue</span>
+                        <p className="text-slate-700 dark:text-slate-300">{repairPreview.old.venue || '—'}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/40 p-3 dark:border-emerald-800/60 dark:bg-emerald-950/20">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">Proposed Corrected</p>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500">Title</span>
+                      <p className="font-semibold text-slate-900 dark:text-white">{repairPreview.proposed.title || FALLBACK_PAPER_TITLE}</p>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-semibold text-slate-500">Authors</span>
+                      <p className="text-slate-800 dark:text-slate-200">{repairPreview.proposed.authors?.length ? repairPreview.proposed.authors.join(', ') : '—'}</p>
+                    </div>
+                    <div className="flex gap-4">
+                      <div>
+                        <span className="text-[10px] font-semibold text-slate-500">Year</span>
+                        <p className="text-slate-800 dark:text-slate-200">{repairPreview.proposed.year || '—'}</p>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-semibold text-slate-500">Venue</span>
+                        <p className="text-slate-800 dark:text-slate-200">{repairPreview.proposed.venue || '—'}</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {repairPreview.changed_fields.length > 0 ? (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Fields to update: <span className="font-semibold text-slate-700 dark:text-slate-200">{repairPreview.changed_fields.join(', ')}</span>
+                  </p>
+                ) : (
+                  <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    No updates are needed — this paper already matches the authoritative metadata.
+                  </p>
+                )}
+              </div>
+
+              <footer className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => { setRepairPreview(null); setRepairError(null); }}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!repairPreview.should_update || repairApplying}
+                  onClick={() => void handleConfirmPaperMetadataRepair()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {repairApplying && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                  Confirm &amp; Apply Repair
+                </button>
+              </footer>
+            </div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Workspace Batch Metadata Repair Preview Modal */}
+      <AnimatePresence>
+        {batchRepairPreview && (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="batch-repair-title"
+              className="w-full max-w-3xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            >
+              <header className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+                <div>
+                  <h2 id="batch-repair-title" className="text-sm font-bold text-slate-900 dark:text-white">
+                    Workspace Metadata Review ({batchRepairPreview.total_papers} papers)
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {batchRepairPreview.changes_proposed} proposed update{batchRepairPreview.changes_proposed === 1 ? '' : 's'}
+                    {batchRepairPreview.needs_review_count ? ` · ${batchRepairPreview.needs_review_count} flagged for manual review` : ''}. Dry-run preview only — no records have been changed.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setBatchRepairPreview(null); setRepairError(null); }}
+                  aria-label="Close workspace metadata review"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </header>
+
+              <div className="max-h-[60vh] divide-y divide-slate-100 overflow-y-auto px-5 py-2 text-xs dark:divide-slate-800">
+                {batchRepairPreview.results.map(item => {
+                  const badge = getMetadataStatusBadge(item.metadata_status);
+                  return (
+                    <div key={item.paper_id} className="space-y-1.5 py-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] text-slate-400">{item.doi || item.paper_id.slice(0, 8)}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium capitalize text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                            {item.metadata_source.replace(/_/g, ' ')}
+                          </span>
+                          {badge && (
+                            <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.className}`}>
+                              {badge.label}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-slate-500 line-through decoration-slate-300 dark:text-slate-400">
+                        {item.old.title || FALLBACK_PAPER_TITLE}
+                        {item.old.year ? ` (${item.old.year})` : ''}
+                      </p>
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        {item.proposed.title || FALLBACK_PAPER_TITLE}
+                        {item.proposed.year ? ` (${item.proposed.year})` : ''}
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {item.proposed.authors?.length ? item.proposed.authors.join(', ') : 'Authors unavailable'}
+                        {item.proposed.venue ? ` · ${item.proposed.venue}` : ''}
+                      </p>
+                      <p className={`text-[10.5px] ${item.conflict_detected || item.needs_review ? 'text-amber-700 dark:text-amber-300 font-semibold' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {formatRepairReason(item.reason)}
+                        {item.changed_fields.length > 0 ? ` · Fields: ${item.changed_fields.join(', ')}` : ' · No change required'}
+                      </p>
+                    </div>
+                  );
+                })}
+                {batchRepairPreview.results.length === 0 && (
+                  <p className="py-6 text-center text-slate-400">No papers found in this workspace.</p>
+                )}
+              </div>
+
+              <footer className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => { setBatchRepairPreview(null); setRepairError(null); }}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={batchRepairPreview.changes_proposed === 0 || repairApplying}
+                  onClick={() => void handleConfirmWorkspaceMetadataRepair()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {repairApplying && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                  Apply All Repairs ({batchRepairPreview.changes_proposed})
+                </button>
+              </footer>
+            </div>
+          </div>
         )}
       </AnimatePresence>
     </div>

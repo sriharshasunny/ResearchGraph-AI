@@ -154,6 +154,7 @@ interface AppContextType {
   ) => Promise<void>;
   addPaperToWorkspaceState: (paper: Paper, workspaceId?: string, folderId?: string | null, options?: { notifySuccess?: boolean }) => Promise<void>;
   removePaperFromWorkspaceState: (paperId: string, workspaceId?: string) => Promise<void>;
+  updatePapersMetadataLocal: (updates: Array<{ id: string } & Partial<Paper>>) => void;
   refreshRemoteWorkspaces: () => Promise<void>;
   refreshActiveWorkspaceOrganizer: () => Promise<void>;
   workspaceSyncLoading: boolean;
@@ -206,6 +207,9 @@ const toFrontendPaper = (item: OwnedPaperSummary): Paper => ({
   vectorReady: Boolean(item.vector_ready),
   graphReady: Boolean(item.graph_ready),
   ingestionStatus: item.ingestion_status,
+  metadataStatus: item.metadata_status,
+  metadataSource: item.metadata_source,
+  needsReview: item.needs_review,
   processingStatus:
     item.ingestion_status === 'ready'
       ? 'indexed'
@@ -1424,6 +1428,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   }, [updateWorkspace]);
 
+  const updatePapersMetadataLocal = useCallback((updates: Array<{ id: string } & Partial<Paper>>) => {
+    if (!updates.length) return;
+    const byId = new Map(updates.map((u) => [u.id, u]));
+    updateWorkspace((prev) => ({
+      ...prev,
+      allPapers: prev.allPapers.map((paper) => {
+        const patch = byId.get(paper.id);
+        return patch ? { ...paper, ...patch } : paper;
+      }),
+    }));
+  }, [updateWorkspace]);
+
   const activeWorkspace =
     effectiveWorkspace.workspaces.find((ws) => ws.id === effectiveWorkspace.activeWorkspaceId) ||
     effectiveWorkspace.workspaces[0] ||
@@ -1488,6 +1504,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         persistChatMessageInSession,
         addPaperToWorkspaceState,
         removePaperFromWorkspaceState,
+        updatePapersMetadataLocal,
         refreshRemoteWorkspaces,
         refreshActiveWorkspaceOrganizer,
         workspaceSyncLoading,

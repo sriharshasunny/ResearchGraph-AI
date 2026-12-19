@@ -1155,7 +1155,86 @@ def stored_paper_to_metadata_dict(
     }
     if abstract_provenance:
         result["abstract_provenance"] = abstract_provenance
+    raw_metadata_status = meta.get("metadata_status")
+    if isinstance(raw_metadata_status, str) and raw_metadata_status in {"verified", "extracted_from_pdf", "needs_review"}:
+        result["metadata_status"] = raw_metadata_status
+        result["needs_review"] = raw_metadata_status == "needs_review"
+    raw_metadata_source = meta.get("metadata_source")
+    if isinstance(raw_metadata_source, str) and raw_metadata_source.strip():
+        result["metadata_source"] = raw_metadata_source.strip()[:80]
     return result
+
+
+def patch_owned_paper_metadata(
+    caller: AuthenticatedCaller,
+    paper_id: uuid.UUID | str,
+    *,
+    title: str | None = None,
+    authors: Sequence[str] | None = None,
+    publication_year: int | None = None,
+    venue: str | None = None,
+    abstract: str | None = None,
+    doi: str | None = None,
+    metadata_status: str | None = None,
+    metadata_source: str | None = None,
+    metadata_provenance: dict[str, Any] | None = None,
+    metadata_repaired_at: str | None = None,
+    existing_paper: StoredPaperRecord | None = None,
+) -> StoredPaperRecord:
+    """Safely patch bibliographic metadata on an owned paper record in place.
+
+    Preserves the canonical paper UUID, workspace attachment, private Storage
+    assets, checksums, folder assignment, reading status, and ownership.
+    """
+    caller_uuid, token = _validate_caller(caller)
+    try:
+        paper_uuid = normalize_uuid(str(paper_id))
+    except InvalidIdentifierError as exc:
+        raise IdentityValidationError("paper_id must be a valid canonical UUID.") from exc
+
+    merged_meta = dict(existing_paper.metadata) if existing_paper and isinstance(existing_paper.metadata, dict) else {}
+    if authors is not None:
+        clean_authors = [a.strip()[:120] for a in authors if isinstance(a, str) and a.strip()]
+        if clean_authors:
+            merged_meta["authors"] = [{"name": a, "id": None} for a in clean_authors]
+    if doi and doi.strip():
+        merged_meta["doi"] = doi.strip()
+    if metadata_status in {"verified", "extracted_from_pdf", "needs_review"}:
+        merged_meta["metadata_status"] = metadata_status
+    if metadata_source and metadata_source.strip():
+        merged_meta["metadata_source"] = metadata_source.strip()[:80]
+    if isinstance(metadata_provenance, dict):
+        merged_meta["metadata_provenance"] = dict(metadata_provenance)
+    if metadata_repaired_at:
+        merged_meta["metadata_repaired_at"] = metadata_repaired_at
+
+    patch: dict[str, Any] = {"metadata": merged_meta}
+    if title and title.strip():
+        patch["title"] = title.strip()[:2000]
+    if publication_year is not None and 1000 <= int(publication_year) <= 3000:
+        patch["publication_year"] = int(publication_year)
+    if venue and venue.strip():
+        patch["venue"] = venue.strip()[:400]
+    if abstract and abstract.strip():
+        patch["abstract"] = abstract.strip()[:20000]
+
+    project_url, publishable_key = _supabase_rpc_config()
+    rows = _postgrest_request(
+        "PATCH",
+        project_url=project_url,
+        publishable_key=publishable_key,
+        access_token=token,
+        resource="papers",
+        params={"id": f"eq.{paper_uuid}", "owner_id": f"eq.{caller_uuid}"},
+        json_body=patch,
+        prefer="return=representation",
+    )
+    if not rows:
+        raise PaperNotFoundError("Owned paper record not found.")
+    parsed = _parse_stored_paper_row(rows[0], caller_uuid=caller_uuid, expected_paper_uuid=paper_uuid)
+    if parsed is None:
+        raise PaperNotFoundError("Owned paper record not found.")
+    return parsed
 
 
 def _parse_workspace_row(

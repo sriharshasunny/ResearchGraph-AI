@@ -27,6 +27,9 @@ export interface Paper {
   localUpload?: boolean;
   localFileName?: string;
   extractedTextPreview?: string;
+  metadataStatus?: 'verified' | 'extracted_from_pdf' | 'needs_review';
+  metadataSource?: string;
+  needsReview?: boolean;
 }
 
 export type WorkspaceColor = 'blue' | 'violet' | 'emerald' | 'amber' | 'rose' | 'cyan';

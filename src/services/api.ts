@@ -81,8 +81,12 @@ export interface PrivatePdfUploadResponse {
     id: string;
     external_id?: string | null;
     internal_paper_id?: string;
+    source?: string | null;
     processing_status?: 'uploaded' | 'processing' | 'indexed' | 'failed';
     asset_id?: string;
+    metadata_status?: 'verified' | 'extracted_from_pdf' | 'needs_review';
+    metadata_source?: string;
+    needs_review?: boolean;
   };
   asset: PaperAssetSummary;
   duplicate_reused: boolean;
@@ -471,6 +475,9 @@ export interface OwnedPaperSummary {
   ingestion_status?: string;
   vector_ready?: boolean;
   graph_ready?: boolean;
+  metadata_status?: 'verified' | 'extracted_from_pdf' | 'needs_review';
+  metadata_source?: string;
+  needs_review?: boolean;
 }
 
 const backendRequest = async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -529,6 +536,9 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
     graph_ready?: boolean;
     ingestion_status?: string;
     graph_diagnostics?: Record<string, unknown>;
+    metadata_status?: 'verified' | 'extracted_from_pdf' | 'needs_review';
+    metadata_source?: string;
+    needs_review?: boolean;
   }>(`/api/paper?id=${encodeURIComponent(paperId)}`);
   return {
     id: data.id,
@@ -549,6 +559,9 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
     graphReady: data.graph_ready,
     ingestionStatus: data.ingestion_status,
     graphDiagnostics: data.graph_diagnostics,
+    metadataStatus: data.metadata_status,
+    metadataSource: data.metadata_source,
+    needsReview: data.needs_review,
   };
 };
 
@@ -871,6 +884,68 @@ export const retryWorkspacePaperIngestion = (workspaceId: string, paperId: strin
   }>(
     `/api/workspaces/${encodeURIComponent(workspaceId)}/papers/${encodeURIComponent(paperId)}/retry`,
     { method: 'POST' },
+  );
+
+export interface MetadataRepairSnapshot {
+  title?: string | null;
+  authors?: string[];
+  year?: number | null;
+  venue?: string | null;
+  abstract?: string | null;
+  doi?: string | null;
+  metadata_status?: 'verified' | 'extracted_from_pdf' | 'needs_review' | null;
+  metadata_source?: string | null;
+}
+
+export interface MetadataRepairResponse {
+  paper_id: string;
+  doi?: string | null;
+  old: MetadataRepairSnapshot;
+  proposed: MetadataRepairSnapshot;
+  changed_fields: string[];
+  should_update: boolean;
+  applied: boolean;
+  dry_run: boolean;
+  metadata_status: 'verified' | 'extracted_from_pdf' | 'needs_review';
+  metadata_source: string;
+  needs_review: boolean;
+  conflict_detected: boolean;
+  reason: string;
+  repaired_at?: string;
+  paper?: OwnedPaperSummary & {
+    metadata_status?: 'verified' | 'extracted_from_pdf' | 'needs_review';
+    metadata_source?: string;
+    needs_review?: boolean;
+  };
+}
+
+export interface WorkspaceMetadataRepairBatchResponse {
+  workspace_id: string;
+  dry_run: boolean;
+  total_papers: number;
+  changes_proposed: number;
+  updated_count: number;
+  needs_review_count: number;
+  results: MetadataRepairResponse[];
+}
+
+export const repairWorkspacePaperMetadata = (
+  workspaceId: string,
+  paperId: string,
+  options: { dryRun?: boolean } = {},
+) =>
+  backendRequest<MetadataRepairResponse>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/papers/${encodeURIComponent(paperId)}/repair-metadata`,
+    { method: 'POST', body: JSON.stringify({ dry_run: Boolean(options.dryRun) }) },
+  );
+
+export const repairWorkspaceMetadataBatch = (
+  workspaceId: string,
+  options: { dryRun?: boolean } = { dryRun: true },
+) =>
+  backendRequest<WorkspaceMetadataRepairBatchResponse>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/repair-metadata`,
+    { method: 'POST', body: JSON.stringify({ dry_run: options.dryRun !== false }) },
   );
 
 export const getWorkspacePaperAsset = (workspaceId: string, paperId: string, signal?: AbortSignal) =>
