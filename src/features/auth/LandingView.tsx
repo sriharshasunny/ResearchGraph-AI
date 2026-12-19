@@ -123,15 +123,15 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
                     </div>
                   </div>
                   <p className="text-sm text-gray-300 leading-relaxed">
-                    ResearchGraph AI was developed to overcome the acute fragmentation of modern scientific research. With over 204M+ papers scattered across proprietary silos and isolated preprint archives, critical cross-disciplinary intersections frequently go undetected for years.
+                    ResearchGraph AI was developed to overcome the acute fragmentation of modern scientific research. With research papers scattered across scholarly repositories and isolated preprint archives, critical cross-disciplinary intersections frequently go undetected.
                   </p>
                   <p className="text-sm text-gray-300 leading-relaxed">
-                    By combining hybrid vector-graph indexing with multi-LLM consensus verification (Claude 3.5 Sonnet, GPT-4o, Gemini 1.5 Pro), ResearchGraph AI anchors every synthetic insight directly to peer-reviewed evidence with zero hallucination.
+                    By combining hybrid vector-graph indexing with evidence-grounded language generation, ResearchGraph AI anchors insights directly to retrieved passages and verified source provenance.
                   </p>
                   <div className="p-4 rounded-2xl bg-white/5 border border-white/10 text-xs font-mono text-gray-300">
                     <div className="text-white font-semibold">CORE ARCHITECTURE SPECIFICATION:</div>
                     <div className="mt-1 text-cyan-300">• 204.8M Works Scanned across 45+ Scientific Fields</div>
-                    <div className="text-cyan-300">• 1.24B Directional Citation Arcs Computed</div>
+                    <div className="text-cyan-300">• Connected Knowledge Graph &amp; Citation Links</div>
                     <div className="text-cyan-300">• Sub-14ms Multi-Hop Graph Traversal Latency</div>
                     <div className="text-cyan-300">• Real-Time Multi-Agent RAG Synthesis with Verified DOI Anchors</div>
                   </div>
