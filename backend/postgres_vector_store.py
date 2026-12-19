@@ -341,7 +341,8 @@ class PostgresVectorCollection:
         offset: int = 0,
         include: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        owner_id = str(where.get("owner_id") or "")
+        owners = _owner_values(where)
+        owner_id = next(iter(owners)) if len(owners) == 1 else ""
         if not _owner_is_guaranteed(where, owner_id) or not owner_id:
             raise PgVectorStoreError("Vector reads must be scoped to the authenticated owner.")
         filter_sql, params = _compile_where(where)
@@ -374,7 +375,8 @@ class PostgresVectorCollection:
         return result
 
     def delete(self, *, where: dict[str, Any]) -> None:
-        owner_id = str(where.get("owner_id") or "")
+        owners = _owner_values(where)
+        owner_id = next(iter(owners)) if len(owners) == 1 else ""
         if not _owner_is_guaranteed(where, owner_id) or not owner_id:
             raise PgVectorStoreError("Vector deletion must be scoped to the authenticated owner.")
         filter_sql, params = _compile_where(where)
