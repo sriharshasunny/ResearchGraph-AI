@@ -415,3 +415,182 @@ def test_live_staging_external_ai_provider_smoke():
     assert emb.get("document_dimension") == 768
     assert emb.get("query_dimension") == 768
     assert llm.get("model") == expected_llm_model
+@pytest.mark.skipif(
+    not (has_live_staging_supabase() and os.getenv("TEST_POSTGRES_DSN", "").strip())
+    and not _strict_live_mode(),
+    reason="Live staging Supabase TEST_SUPABASE_* and TEST_POSTGRES_DSN are not configured.",
+)
+def test_live_staging_pgvector_adapter_acceptance(monkeypatch):
+    """Exercise PostgresVectorCollection directly against staging app_private.paper_chunks."""
+    target = staging_preflight.verify_non_production_staging_target(
+        require_allowlist=True,
+        require_dsn=True,
+    )
+    if not target.get("verified_non_production"):
+        pytest.fail(
+            f"Refusing pgvector adapter acceptance against an unverified target: {target.get('reason')}"
+        )
+
+    url = os.environ.get("TEST_SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+    jwt_a = os.environ.get("TEST_SUPABASE_USER_A_JWT", "").strip()
+    jwt_b = os.environ.get("TEST_SUPABASE_USER_B_JWT", "").strip()
+    dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
+    if not (url.startswith("https://") and key and jwt_a and jwt_b and dsn):
+        pytest.fail(
+            "Incomplete TEST_SUPABASE_* or TEST_POSTGRES_DSN credentials for live pgvector adapter test."
+        )
+
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "postgres")
+    monkeypatch.setenv("SUPABASE_URL", url)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", key)
+    monkeypatch.setenv("SUPABASE_DB_URL", dsn)
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
+
+    import requests
+    from backend import postgres_status_store
+    from backend.auth import verify_access_token
+    from backend.postgres_vector_store import PgVectorStoreError, PostgresVectorCollection
+
+    owner_a = str(verify_access_token(jwt_a))
+    owner_b = str(verify_access_token(jwt_b))
+    assert owner_a != owner_b, "Staging test users A and B must be distinct."
+
+    run_tag = uuid.uuid4().hex[:12]
+    paper_id: str | None = None
+    collection = PostgresVectorCollection(
+        embedding_model="gemini-embedding-001",
+        embedding_dimension=768,
+        schema_version="8c3.v1",
+    )
+    generation_id = f"gen-adapter-{run_tag}"
+    chunk_id = f"chunk-adapter-{run_tag}"
+    vec_768 = [1.0] + [0.0] * 767
+    vec_767 = [1.0] + [0.0] * 766
+
+    cleanup_error: Exception | None = None
+    try:
+        collection.heartbeat()
+
+        doi = paper_identity.normalize_doi(f"10.99999/rg-pgv-adapter-{run_tag}")
+        created = paper_identity.resolve_or_create_paper(
+            access_token=jwt_a,
+            identifiers=[doi],
+            paper=paper_identity.PaperMetadataInput(
+                title=f"Live pgvector Adapter Acceptance {run_tag}",
+                source_provider="manual_upload",
+            ),
+        )
+        paper_id = str(created.paper_id)
+        record_id = f"{owner_a}:{paper_id}:{generation_id}:{chunk_id}"
+
+        meta = {
+            "owner_id": owner_a,
+            "paper_uuid": paper_id,
+            "paper_id": paper_id,
+            "generation_id": generation_id,
+            "generation_seq": 1,
+            "chunk_id": chunk_id,
+            "chunk_index": 0,
+            "embedding_model": "gemini-embedding-001",
+            "embedding_dimension": 768,
+            "chunker_version": "section.v1",
+            "content_fingerprint": f"cf-{run_tag}",
+            "text_fingerprint": f"tf-{run_tag}",
+            "metadata_fingerprint": f"mf-{run_tag}",
+            "title": f"Live pgvector Adapter Acceptance {run_tag}",
+            "section": "Abstract",
+            "page": 1,
+        }
+        collection.upsert(
+            ids=[record_id],
+            documents=["Staging pgvector adapter acceptance evidence chunk."],
+            metadatas=[meta],
+            embeddings=[vec_768],
+        )
+
+        # Owner A can retrieve the exact inserted chunk with near-zero cosine distance.
+        res_a = collection.query(
+            query_embeddings=[vec_768],
+            n_results=5,
+            where={
+                "$and": [
+                    {"owner_id": owner_a},
+                    {"paper_uuid": paper_id},
+                    {"generation_id": generation_id},
+                ]
+            },
+            include=["documents", "metadatas", "distances"],
+        )
+        assert res_a["ids"][0] == [record_id]
+        assert res_a["documents"][0] == ["Staging pgvector adapter acceptance evidence chunk."]
+        assert abs(float(res_a["distances"][0][0])) < 1e-6
+
+        # Owner B must never retrieve Owner A's chunk.
+        res_b = collection.query(
+            query_embeddings=[vec_768],
+            n_results=5,
+            where={
+                "$and": [
+                    {"owner_id": owner_b},
+                    {"paper_uuid": paper_id},
+                    {"generation_id": generation_id},
+                ]
+            },
+            include=["documents", "metadatas", "distances"],
+        )
+        assert res_b["ids"][0] == []
+
+        # Dimension mismatch (!= 768) must be rejected before database write.
+        with pytest.raises(PgVectorStoreError, match="dimension mismatch"):
+            collection.upsert(
+                ids=[f"{record_id}:bad-dim"],
+                documents=["Invalid dimension chunk."],
+                metadatas=[meta],
+                embeddings=[vec_767],
+            )
+
+        # Scoped delete removes Owner A's chunk cleanly.
+        collection.delete(
+            where={
+                "$and": [
+                    {"owner_id": owner_a},
+                    {"paper_uuid": paper_id},
+                    {"generation_id": generation_id},
+                ]
+            }
+        )
+        after_delete = collection.query(
+            query_embeddings=[vec_768],
+            n_results=5,
+            where={
+                "$and": [
+                    {"owner_id": owner_a},
+                    {"paper_uuid": paper_id},
+                    {"generation_id": generation_id},
+                ]
+            },
+        )
+        assert after_delete["ids"][0] == []
+    finally:
+        if paper_id is not None:
+            try:
+                res = requests.delete(
+                    f"{url}/rest/v1/papers",
+                    params={"id": f"eq.{paper_id}"},
+                    headers={
+                        "apikey": key,
+                        "Authorization": f"Bearer {jwt_a}",
+                    },
+                    timeout=10,
+                )
+                if res.status_code not in (200, 204):
+                    raise AssertionError(
+                        f"Cleanup DELETE /rest/v1/papers failed with HTTP {res.status_code}."
+                    )
+            except Exception as exc:
+                cleanup_error = exc
+        postgres_status_store.close_pool()
+        if cleanup_error is not None:
+            raise cleanup_error
