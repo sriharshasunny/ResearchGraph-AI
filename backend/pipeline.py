@@ -9313,15 +9313,12 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
         config_valid = False
         config_error = str(exc)
 
-    chroma_cloud_flags = (cfg.chroma_api_key_set, cfg.chroma_tenant_set, cfg.chroma_database_set)
-    chroma_partial = any(chroma_cloud_flags) and not all(chroma_cloud_flags)
-    chroma_mode = "cloud" if cfg.chroma_api_key_set else ("http" if cfg.chroma_host else "local persistent")
-    chroma_available = False
-    chroma_reason: str | None = None
-    if chroma_partial:
-        chroma_reason = "Chroma Cloud requires CHROMA_API_KEY, CHROMA_TENANT, and CHROMA_DATABASE together."
+    pgvector_available = False
+    pgvector_reason: str | None = None
+    if not cfg.supabase_db_url:
+        pgvector_reason = "SUPABASE_DB_URL is required for the private pgvector store."
     else:
-        chroma_available, chroma_reason = _run_bounded_chroma_readiness(cfg)
+        pgvector_available, pgvector_reason = _run_bounded_pgvector_readiness(cfg)
 
     neo4j_flags = (bool(cfg.neo4j_uri), cfg.neo4j_username_set, cfg.neo4j_password_set)
     neo4j_partial = any(neo4j_flags) and not all(neo4j_flags)
@@ -9393,12 +9390,13 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
             "model": cfg.gemini_llm_model,
             "probe": "explicit_smoke_only",
         },
-        "chromadb": {
-            "configured": not chroma_partial,
-            "available": chroma_available,
+        "pgvector": {
+            "configured": bool(cfg.supabase_db_url),
+            "available": pgvector_available,
             "required": True,
-            "mode": chroma_mode,
-            "reason": chroma_reason,
+            "mode": "supabase_postgres",
+            "dimension": cfg.gemini_embedding_dimension,
+            "reason": pgvector_reason,
         },
         "neo4j": {
             "configured": neo4j_configured,
@@ -9419,8 +9417,8 @@ def _collect_dependency_health(cfg: AppSettings) -> dict[str, Any]:
     failing: list[str] = []
     if not config_valid:
         failing.append("config")
-    if not chroma_available:
-        failing.append("chromadb")
+    if not pgvector_available:
+        failing.append("pgvector")
     if (strict or supabase_auth["configured"]) and not supabase_auth["available"]:
         failing.append("supabase_auth")
     if (strict or supabase_postgrest["configured"]) and not supabase_postgrest["available"]:
