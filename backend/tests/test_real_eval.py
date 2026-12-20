@@ -844,6 +844,143 @@ def test_delete_paper_status_and_aliases_through_compat_connection(monkeypatch):
     assert all("FOR UPDATE" not in q for q in count_queries)
 
 
+def test_cleanup_eval_record_preserves_evidence_on_every_failure_boundary(monkeypatch, tmp_path):
+    """Real SQLite status store + real retire_paper_generations() across every failure boundary."""
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path / "boundary_db"))
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    pipeline._save_status(
+        owner,
+        paper,
+        status="ready",
+        vector_ready=True,
+        graph_ready=True,
+        vector_generation_id="vgen-b1",
+        graph_generation_id="ggen-b1",
+        source_vector_generation_id="vgen-b1",
+        vector_generation_seq=1,
+        graph_generation_seq=1,
+        reclaimable_vector_generations=[],
+        reclaimable_graph_generations=[],
+    )
+
+    class _Resp:
+        def __init__(self, code, body=None):
+            self.status_code = code
+            self._body = [] if body is None else body
+
+        def json(self):
+            return self._body
+
+    class _Req:
+        def __init__(self, del_code=204, get_code=200, get_body=None):
+            self.del_code = del_code
+            self.get_code = get_code
+            self.get_body = [] if get_body is None else get_body
+
+        def delete(self, *_a, **_k):
+            return _Resp(self.del_code)
+
+        def get(self, *_a, **_k):
+            return _Resp(self.get_code, self.get_body)
+
+    class _Coll:
+        def get(self, **_k):
+            return {"ids": []}
+
+    class _NeoRes:
+        def __init__(self, cnt=0):
+            self._cnt = cnt
+
+        def consume(self):
+            return None
+
+        def single(self):
+            return {"cnt": self._cnt}
+
+    class _Session:
+        def __init__(self, cnt=0):
+            self._cnt = cnt
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def run(self, _q, **_k):
+            return _NeoRes(self._cnt)
+
+    class _Driver:
+        def __init__(self, cnt=0):
+            self._cnt = cnt
+
+        def session(self):
+            return _Session(self._cnt)
+
+    rec = {"paper_id": paper, "vec_gen_id": "vgen-b1", "graph_gen_id": "ggen-b1"}
+    status_deleted = {"count": 0}
+
+    def _del_status(_o, _p):
+        status_deleted["count"] += 1
+
+    # Mock ONLY remote reconciliation return payloads (retirement uses real SQLite!)
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_vector_generations",
+        lambda *_a, **_k: {"deleted_generations": ["vgen-b1"], "already_reclaimed_generations": [], "skipped_generations": [], "remaining_generations": []},
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_graph_generations",
+        lambda *_a, **_k: {"deleted_generations": ["ggen-b1"], "already_reclaimed_generations": [], "skipped_generations": [], "remaining_generations": []},
+    )
+
+    # 1. Paper-node orphan verification failure leaves status + durable evidence intact
+    errs_orphan = run_real_eval._cleanup_eval_record(
+        rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=1),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=_del_status, requests_mod=_Req(),
+    )
+    assert any("orphan nodes" in e for e in errs_orphan)
+    assert status_deleted["count"] == 0
+    assert pipeline.get_ingestion_status(owner, paper)["retired_for_cleanup_vector_generation_id"] == "vgen-b1"
+
+    # 2. Paper-row DELETE failure leaves status + durable evidence intact
+    errs_del = run_real_eval._cleanup_eval_record(
+        rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=0),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=_del_status, requests_mod=_Req(del_code=500),
+    )
+    assert any("DELETE paper" in e for e in errs_del)
+    assert status_deleted["count"] == 0
+    assert pipeline.get_ingestion_status(owner, paper)["retired_for_cleanup_graph_generation_id"] == "ggen-b1"
+
+    # 3. Non-200 post-delete GET leaves status + durable evidence intact
+    errs_get = run_real_eval._cleanup_eval_record(
+        rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=0),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=_del_status, requests_mod=_Req(del_code=204, get_code=503),
+    )
+    assert any("HTTP 503" in e for e in errs_get)
+    assert status_deleted["count"] == 0
+    assert pipeline.get_ingestion_status(owner, paper)["retired_for_cleanup_vector_generation_id"] == "vgen-b1"
+
+    # 4. Final successful retry runs status/alias deletion ONLY after all upstream gates pass
+    errs_final = run_real_eval._cleanup_eval_record(
+        rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=0),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=_del_status, requests_mod=_Req(del_code=204, get_code=200, get_body=[]),
+    )
+    assert errs_final == []
+    assert status_deleted["count"] == 1
+
+
 def test_reconcile_domain_generations_respects_target_allowlist(monkeypatch):
     from backend import pipeline
 
@@ -996,9 +1133,9 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
         requests_mod=_FakeRequests(get_code=500),
     )
     assert any("HTTP 500" in e for e in errs_get)
-    assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
+    assert events == ["retire", "neo4j_delete_paper", "http_delete", "http_get"]
 
-    # 5. Clean full sequence produces zero errors
+    # 5. Clean full sequence produces zero errors (status_delete runs LAST)
     events.clear()
     errs_ok = run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
@@ -1007,7 +1144,7 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
         requests_mod=_FakeRequests(get_code=200, get_body=[]),
     )
     assert errs_ok == []
-    assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
+    assert events == ["retire", "neo4j_delete_paper", "http_delete", "http_get", "status_delete"]
 
     # 6. Two-attempt partial cleanup retry: vector already reclaimed on attempt 2 succeeds cleanly
     events.clear()
@@ -1038,7 +1175,7 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
         requests_mod=_FakeRequests(get_code=200, get_body=[]),
     )
     assert errs_retry == []
-    assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
+    assert events == ["retire", "neo4j_delete_paper", "http_delete", "http_get", "status_delete"]
 
 
 def test_reconcile_domain_generations_reports_already_reclaimed_only_when_evidenced(monkeypatch):

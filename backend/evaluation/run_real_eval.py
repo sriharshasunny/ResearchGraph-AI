@@ -531,14 +531,8 @@ def _cleanup_eval_record(
         errors.append(f"Neo4j Paper cleanup {pid}: {type(exc).__name__}.")
         return errors
 
-    # Gate 5: Delete owner-scoped ingestion status and aliases.
-    try:
-        delete_status_fn(owner_id, pid)
-    except Exception as exc:
-        errors.append(f"status cleanup {pid}: {type(exc).__name__}.")
-        return errors
-
-    # Gate 6: Delete paper row and require HTTP 200 empty post-delete GET.
+    # Gate 5: Delete paper row and require HTTP 200 empty post-delete GET BEFORE removing status/aliases
+    # so durable retirement evidence remains available if paper deletion or read-back fails.
     try:
         res = requests_mod.delete(
             f"{staging_url}/rest/v1/papers",
@@ -557,10 +551,20 @@ def _cleanup_eval_record(
         )
         if chk.status_code != 200:
             errors.append(f"Post-delete GET paper {pid} returned HTTP {chk.status_code}.")
-        elif chk.json():
+            return errors
+        if chk.json():
             errors.append(f"Post-delete check found remaining paper row {pid}.")
+            return errors
     except Exception as exc:
         errors.append(f"DELETE paper {pid} failed: {type(exc).__name__}.")
+        return errors
+
+    # Gate 6 (FINAL): Delete owner-scoped ingestion status and aliases only after full cleanup succeeded.
+    try:
+        delete_status_fn(owner_id, pid)
+    except Exception as exc:
+        errors.append(f"status cleanup {pid}: {type(exc).__name__}.")
+        return errors
     return errors
 
 
