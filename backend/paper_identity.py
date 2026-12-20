@@ -393,9 +393,10 @@ def _postgrest_request(
     params: dict[str, str] | None = None,
     json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
     prefer: str | None = None,
+    api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     headers = {
-        "apikey": publishable_key,
+        "apikey": api_key if api_key is not None else publishable_key,
         "Accept": "application/json",
     }
     if access_token is not None:
@@ -814,16 +815,33 @@ def list_research_activity(caller: AuthenticatedCaller, *, limit: int = 50,
         resource="research_activity_events", params=params)
 
 
+def _read_privileged_activity_key() -> str:
+    """Read the privileged server key, preferring explicit SUPABASE_SECRET_KEY.
+
+    If SUPABASE_SECRET_KEY is present in the environment (even if empty/invalid),
+    fail closed instead of silently falling back to SUPABASE_SERVICE_ROLE_KEY.
+    """
+    if "SUPABASE_SECRET_KEY" in os.environ:
+        raw = os.environ["SUPABASE_SECRET_KEY"].strip()
+        if not raw:
+            raise IdentityConfigurationError(
+                "SUPABASE_SECRET_KEY is set but empty."
+            )
+        return raw
+    return os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+
+
 def record_research_activity(caller: AuthenticatedCaller, values: dict[str, Any]) -> dict[str, Any] | None:
     caller_uuid, _caller_token = _validate_caller(caller)
     project_url, key = _supabase_rpc_config()
-    server_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    server_key = _read_privileged_activity_key()
     apikey_header, bearer_token = _resolve_server_activity_auth_headers(server_key, key)
     payload = {**values, "owner_id": caller_uuid}
     rows = _postgrest_request(
         "POST",
         project_url=project_url,
-        publishable_key=apikey_header,
+        publishable_key=key,
+        api_key=apikey_header,
         access_token=bearer_token,
         resource="research_activity_events",
         params={"select": "*"},

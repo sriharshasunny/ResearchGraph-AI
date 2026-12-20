@@ -1835,7 +1835,36 @@ def test_record_research_activity_supports_modern_secret_and_legacy_jwt_keys(mon
         assert "user-a-access-jwt" not in err_text
     assert len(captured) == calls_before
 
-    # 5. 401 and 403 responses raise IdentityAuthenticationError without leaking secret key
+    # 5. Explicit SUPABASE_SECRET_KEY takes precedence over SUPABASE_SERVICE_ROLE_KEY
+    explicit_secret = "sb_secret_explicit_env_var_value"
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", explicit_secret)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", legacy_jwt)
+    res_explicit = record_research_activity(caller, spoofed_values)
+    assert res_explicit is not None
+    req_explicit = captured[-1]
+    assert req_explicit["headers"]["apikey"] == explicit_secret
+    assert "Authorization" not in req_explicit["headers"]
+    assert req_explicit["json"]["owner_id"] == USER_A
+
+    # Invalid/empty SUPABASE_SECRET_KEY fails closed (never falls back to legacy or caller JWT)
+    calls_before_fail = len(captured)
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "   ")
+    with pytest.raises(IdentityConfigurationError):
+        record_research_activity(caller, spoofed_values)
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "invalid-format-xyz")
+    with pytest.raises(IdentityConfigurationError) as bad_exc:
+        record_research_activity(caller, spoofed_values)
+    assert "invalid-format-xyz" not in str(bad_exc.value)
+    assert len(captured) == calls_before_fail
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+
+    # 6. Absent/invalid caller fails before making any PostgREST request
+    calls_before_caller = len(captured)
+    with pytest.raises(Exception):
+        record_research_activity(None, spoofed_values)  # type: ignore[arg-type]
+    assert len(captured) == calls_before_caller
+
+    # 7. 401 and 403 responses raise IdentityAuthenticationError without leaking secret key
     monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", modern_secret)
     for status in (401, 403):
         monkeypatch.setattr(requests, "post", lambda *_a, _s=status, **_k: _FakeResp(_s, {"message": "denied"}))
