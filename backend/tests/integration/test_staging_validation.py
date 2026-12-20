@@ -734,7 +734,7 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         created_asset = private_assets.create_paper_asset_record(
             caller_a,
             paper_id=paper_id,
-            storage_path=f"{owner_a}/{paper_id}/batch-{run_tag}.pdf",
+            storage_path=private_assets.build_private_storage_path(owner_a, paper_id),
             file_name=f"batch-{run_tag}.pdf",
             byte_size=1024,
             checksum_sha256=asset_checksum,
