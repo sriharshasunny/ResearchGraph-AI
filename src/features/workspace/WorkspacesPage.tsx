@@ -49,6 +49,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp, type ReadingStatus } from '../../context/AppContext';
+import { isCurrentPaperStatusResponse, paperStatusPatch, resolvePaperIndexStatus } from '../../context/paperIndexStatus';
 import { useFeedback } from '../../context/feedbackStore';
 import type { WorkspaceItem } from '../../types';
 import {
@@ -333,6 +334,47 @@ export const WorkspacesPage: React.FC = () => {
   const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
   const pollCountRef = useRef(0);
   const ingestionNoticeKeys = useRef(new Set<string>());
+  const statusRequestSequenceRef = useRef(0);
+  const paperStatusRequestVersionsRef = useRef(new Map<string, number>());
+
+  const syncIngestionStatus = useCallback((ids: string[], status: IngestionStatus) => {
+    const canonicalId = status.canonical_paper_id || status.paper_id || ids[0];
+    const resolvedIds = [...new Set([...ids, canonicalId].filter(Boolean))];
+    for (const id of resolvedIds) {
+      paperStatusRequestVersionsRef.current.set(id, (paperStatusRequestVersionsRef.current.get(id) || 0) + 1);
+    }
+    setIngestionByPaper(prev => Object.fromEntries([
+      ...Object.entries(prev).filter(([id]) => !resolvedIds.includes(id)),
+      ...resolvedIds.map(id => [id, status] as const),
+    ]));
+    updatePapersMetadataLocal(resolvedIds.map(id => ({ id, ...paperStatusPatch(status) })));
+  }, [updatePapersMetadataLocal]);
+
+  const activePaperIdsKey = activeWorkspacePapers.map(paper => paper.id).join('|');
+  useEffect(() => {
+    const requestSequence = ++statusRequestSequenceRef.current;
+    let cancelled = false;
+    void Promise.all(activePaperIdsKey ? activePaperIdsKey.split('|').map(async (paperId) => {
+      const versionAtRequest = paperStatusRequestVersionsRef.current.get(paperId) || 0;
+      try {
+        const status = await getPaperIngestionStatus(paperId);
+        if (isCurrentPaperStatusResponse(
+          versionAtRequest,
+          paperStatusRequestVersionsRef.current.get(paperId) || 0,
+          requestSequence,
+          statusRequestSequenceRef.current,
+          !cancelled,
+        )) {
+          syncIngestionStatus([paperId], status);
+        }
+      } catch {
+        // A refresh failure keeps the last verified AppContext status intact.
+      }
+    }) : []);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspace.id, activePaperIdsKey, syncIngestionStatus]);
 
   // Inline / Top-Split Paper Examiner state
   const [examinedPaperId, setExaminedPaperId] = useState<string | null>(null);
@@ -582,9 +624,17 @@ export const WorkspacesPage: React.FC = () => {
       }
       void Promise.all(
         activeEntries.map(async ([localId, status]) => {
+          const versionAtRequest = paperStatusRequestVersionsRef.current.get(localId) || 0;
           try {
             const next = await getPaperIngestionStatus(status.canonical_paper_id || localId);
-            setIngestionByPaper(prev => ({ ...prev, [localId]: next }));
+            if (!isCurrentPaperStatusResponse(
+              versionAtRequest,
+              paperStatusRequestVersionsRef.current.get(localId) || 0,
+              0,
+              0,
+              true,
+            )) return;
+            syncIngestionStatus([localId], next);
             if (['ready', 'abstract_only', 'failed'].includes(next.status)) {
               const noticeKey = `${next.canonical_paper_id || localId}:${next.status}`;
               if (!ingestionNoticeKeys.current.has(noticeKey)) {
@@ -618,7 +668,7 @@ export const WorkspacesPage: React.FC = () => {
       );
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [ingestionByPaper, notify, refreshRemoteWorkspaces, uploadedPaperIdForStatus]);
+  }, [ingestionByPaper, notify, refreshRemoteWorkspaces, syncIngestionStatus, uploadedPaperIdForStatus]);
 
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -655,8 +705,7 @@ export const WorkspacesPage: React.FC = () => {
       if (!matchesQuery) return false;
       if (statusFilter === 'all') return true;
       if (statusFilter === 'indexed') {
-        const live = ingestionByPaper[paper.id];
-        return Boolean(paper.vectorReady || live?.vector_ready || live?.status === 'ready');
+        return resolvePaperIndexStatus(paper).vectorReady;
       }
       return (paperReadingStatus[paper.id] || 'to_read') === statusFilter;
     });
@@ -677,8 +726,8 @@ export const WorkspacesPage: React.FC = () => {
         const sb = paperReadingStatus[b.id] || 'to_read';
         cmp = sa.localeCompare(sb);
       } else if (matrixSortField === 'index') {
-        const ia = Number(Boolean(a.vectorReady || ingestionByPaper[a.id]?.vector_ready));
-        const ib = Number(Boolean(b.vectorReady || ingestionByPaper[b.id]?.vector_ready));
+        const ia = Number(resolvePaperIndexStatus(a).vectorReady);
+        const ib = Number(resolvePaperIndexStatus(b).vectorReady);
         cmp = ia - ib;
       }
       return matrixSortDir === 'asc' ? cmp : -cmp;
@@ -686,7 +735,6 @@ export const WorkspacesPage: React.FC = () => {
   }, [
     folderFilteredPapers,
     folderNameById,
-    ingestionByPaper,
     localViewMode,
     matrixSortDir,
     matrixSortField,
@@ -717,9 +765,9 @@ export const WorkspacesPage: React.FC = () => {
     let completedCount = 0;
     let readingCount = 0;
     for (const paper of activeWorkspacePapers) {
-      const live = ingestionByPaper[paper.id];
-      if (paper.vectorReady || live?.vector_ready || live?.status === 'ready') vectorCount += 1;
-      if (paper.graphReady || live?.graph_ready) graphCount += 1;
+      const status = resolvePaperIndexStatus(paper);
+      if (status.vectorReady) vectorCount += 1;
+      if (status.graphReady) graphCount += 1;
       const st = paperReadingStatus[paper.id];
       if (st === 'completed') completedCount += 1;
       if (st === 'reading') readingCount += 1;
@@ -727,7 +775,7 @@ export const WorkspacesPage: React.FC = () => {
     const total = activeWorkspacePapers.length;
     const progressPct = total > 0 ? Math.round((completedCount / total) * 100) : 0;
     return { total, vectorCount, graphCount, completedCount, readingCount, progressPct };
-  }, [activeWorkspacePapers, ingestionByPaper, paperReadingStatus]);
+  }, [activeWorkspacePapers, paperReadingStatus]);
 
   const handleCreateWorkspace = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1288,7 +1336,7 @@ export const WorkspacesPage: React.FC = () => {
       };
 
       setUploadedPaperIdForStatus(canonicalId);
-      setIngestionByPaper(prev => ({ ...prev, [canonicalId]: res.ingestion }));
+      syncIngestionStatus([canonicalId], res.ingestion);
       setUploadPhase(
         res.processing_status === 'indexed'
           ? 'indexed'
@@ -1326,7 +1374,7 @@ export const WorkspacesPage: React.FC = () => {
     setUploadError(null);
     try {
       const res = await retryWorkspacePaperIngestion(activeWorkspace.id, paper.id);
-      setIngestionByPaper(prev => ({ ...prev, [paper.id]: res.ingestion, [res.paper_id]: res.ingestion }));
+      syncIngestionStatus([paper.id, res.paper_id], res.ingestion);
       setUploadedPaperIdForStatus(res.paper_id);
       setUploadPhase('processing');
     } catch (error) {
@@ -1411,7 +1459,7 @@ export const WorkspacesPage: React.FC = () => {
         vectorReady: Boolean(status.vector_ready),
         graphReady: Boolean(status.graph_ready),
       };
-      setIngestionByPaper(prev => ({ ...prev, [canonicalId]: status }));
+      syncIngestionStatus([cleaned, canonicalId], status);
       await attachPaperAndFolder(importedPaper);
       setIsExaminerOpen(true);
       setIdentifierInput('');
@@ -1453,7 +1501,7 @@ export const WorkspacesPage: React.FC = () => {
           vectorReady: Boolean(status.vector_ready),
           graphReady: Boolean(status.graph_ready),
         };
-        setIngestionByPaper(prev => ({ ...prev, [canonicalId]: status }));
+        syncIngestionStatus([paper.id, canonicalId], status);
         await attachPaperAndFolder(syncedPaper);
       } else {
         await attachPaperAndFolder(paper);
@@ -1472,7 +1520,7 @@ export const WorkspacesPage: React.FC = () => {
       const targetId = paper.doi || paper.id;
       const status = await ingestPaper(targetId);
       const canonicalId = status.canonical_paper_id || paper.id;
-      setIngestionByPaper(prev => ({ ...prev, [paper.id]: status, [canonicalId]: status }));
+      syncIngestionStatus([paper.id, canonicalId], status);
       if (canonicalId !== paper.id) {
         await addPaperToWorkspaceState(
           {
@@ -2898,8 +2946,8 @@ export const WorkspacesPage: React.FC = () => {
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {filteredWorkspacePapers.map(paper => {
-                      const live = ingestionByPaper[paper.id];
-                      const isVectorReady = Boolean(paper.vectorReady || live?.vector_ready || live?.status === 'ready');
+                      const status = resolvePaperIndexStatus(paper);
+                      const isVectorReady = status.vectorReady;
                       return (
                         <tr key={paper.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                           <td className="py-2.5 pl-4 pr-2">
@@ -2985,11 +3033,10 @@ export const WorkspacesPage: React.FC = () => {
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredWorkspacePapers.map(paper => {
                   const liveStatus = ingestionByPaper[paper.id];
-                  const isVectorReady = Boolean(paper.vectorReady || liveStatus?.vector_ready || liveStatus?.status === 'ready');
-                  const isGraphReady = Boolean(paper.graphReady || liveStatus?.graph_ready);
-                  const isProcessing = Boolean(
-                    liveStatus && ['metadata_available', 'downloading', 'extracting', 'indexing'].includes(liveStatus.status),
-                  );
+                  const resolvedStatus = resolvePaperIndexStatus(paper);
+                  const isVectorReady = resolvedStatus.vectorReady;
+                  const isGraphReady = resolvedStatus.graphReady;
+                  const isProcessing = resolvedStatus.processing;
                   const isSelected = selectedIds.includes(paper.id);
                   const isExamined = isExaminerOpen && examinedPaper?.id === paper.id;
                   const readingState = paperReadingStatus[paper.id] || 'to_read';
@@ -3081,7 +3128,7 @@ export const WorkspacesPage: React.FC = () => {
                                 <FileUp className="h-3 w-3" /> Private Upload{paper.localFileName ? `: ${paper.localFileName}` : ''}
                               </span>
                             )}
-                            {(liveStatus?.status === 'failed' || paper.processingStatus === 'failed' || paper.ingestionStatus === 'failed') && (
+                            {resolvedStatus.failed && (
                               <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 dark:bg-rose-950/60 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
                                 <AlertTriangle className="h-3 w-3" /> Indexing Failed
                               </span>
@@ -3150,7 +3197,7 @@ export const WorkspacesPage: React.FC = () => {
                                   ? 'Starting...'
                                   : isProcessing
                                     ? 'Processing...'
-                                    : liveStatus?.status === 'failed' || paper.processingStatus === 'failed' || paper.ingestionStatus === 'failed'
+                                    : resolvedStatus.action === 'retry'
                                       ? 'Retry Indexing'
                                       : 'Index'}
                               </button>
