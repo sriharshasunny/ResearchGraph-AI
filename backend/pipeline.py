@@ -509,7 +509,13 @@ class _LeaseHeartbeat:
         self._thread: threading.Thread | None = None
 
     def _run(self) -> None:
-        while not self._stop.wait(self._interval_seconds):
+        hb_logger = logging.getLogger("researchgraph.ingestion")
+        retry_delay = min(0.05, max(0.01, self._interval_seconds * 0.5))
+        first_tick = True
+        while not self._stop.is_set():
+            if not first_tick and self._stop.wait(self._interval_seconds):
+                return
+            first_tick = False
             try:
                 _renew_lease(
                     self._owner_id,
@@ -517,9 +523,25 @@ class _LeaseHeartbeat:
                     expected_job_id=self._job_id,
                     lease_seconds=self._lease_seconds,
                 )
-            except Exception:
+            except LeaseLostError as exc:
+                hb_logger.warning(
+                    "event=lease_heartbeat_lost paper_id=%s job_id=%s reason=%s",
+                    self._paper_id,
+                    self._job_id,
+                    exc,
+                )
                 self._lost.set()
                 return
+            except Exception as exc:
+                hb_logger.warning(
+                    "event=lease_heartbeat_transient_error paper_id=%s job_id=%s exc=%s",
+                    self._paper_id,
+                    self._job_id,
+                    exc.__class__.__name__,
+                )
+                if self._stop.wait(retry_delay):
+                    return
+                first_tick = True
 
     def ensure_valid(self) -> None:
         if self._lost.is_set():

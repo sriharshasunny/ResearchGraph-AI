@@ -1379,6 +1379,60 @@ def test_active_heartbeat_prevents_preemption_during_slow_worker(monkeypatch, tm
     assert final_status["job_id"] == job_id
 
 
+def test_lease_heartbeat_retries_transient_error_and_stops_on_lease_lost(monkeypatch):
+    import threading
+
+    calls = {"count": 0}
+    got_success_after_transient = threading.Event()
+    got_lease_lost = threading.Event()
+
+    def fake_renew(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("transient database lock")
+        if calls["count"] == 2:
+            got_success_after_transient.set()
+            return {"status": "extracting"}
+        got_lease_lost.set()
+        raise pipeline.LeaseLostError("lease replaced by newer job")
+
+    monkeypatch.setattr(pipeline, "_renew_lease", fake_renew)
+
+    with pipeline._LeaseHeartbeat(
+        USER_A,
+        "paper-hb-1",
+        "job-hb-1",
+        lease_seconds=0.5,
+        interval_seconds=0.05,
+    ) as hb:
+        assert got_success_after_transient.wait(timeout=1.5)
+        assert not hb._lost.is_set()
+        assert got_lease_lost.wait(timeout=1.5)
+        assert hb._lost.wait(timeout=1.0)
+
+
+def test_lease_heartbeat_renews_immediately_on_start(monkeypatch):
+    import threading
+
+    renewed = threading.Event()
+
+    def fake_renew(*_args, **_kwargs):
+        renewed.set()
+        return {"status": "extracting"}
+
+    monkeypatch.setattr(pipeline, "_renew_lease", fake_renew)
+
+    # Use a long interval (5s) — immediate first tick must still fire well under 0.5s.
+    with pipeline._LeaseHeartbeat(
+        USER_A,
+        "paper-hb-2",
+        "job-hb-2",
+        lease_seconds=1.0,
+        interval_seconds=5.0,
+    ):
+        assert renewed.wait(timeout=0.5)
+
+
 def test_pre_chroma_and_pre_neo4j_lease_checks_abort_stale_worker(monkeypatch, tmp_path):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     paper_uuid = "44444444-4444-4444-8444-444444444444"
