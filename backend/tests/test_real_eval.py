@@ -575,6 +575,185 @@ def test_retire_paper_generations_guards_pointers_and_preserves_sequences(monkey
     assert any(e["generation_id"] == "vgen-1" for e in updated["reclaimable_vector_generations"])
     assert any(e["generation_id"] == "ggen-1" for e in updated["reclaimable_graph_generations"])
 
+    # Idempotent retry succeeds when pointers are already cleared and exact IDs are reclaimable
+    retry_out = pipeline.retire_paper_generations(
+        owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
+    )
+    assert retry_out["already_retired"] is True
+
+    # Retry is refused if an active pending generation conflict exists
+    stored[(owner, paper)]["pending_vector_generations"] = [{"generation_id": "vgen-NEW"}]
+    with pytest.raises(pipeline.PipelineError, match="Refusing idempotent retirement"):
+        pipeline.retire_paper_generations(
+            owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
+        )
+
+
+def test_reconcile_domain_generations_respects_target_allowlist(monkeypatch):
+    from backend import pipeline
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    remote = {"gen-eval": 1, "gen-unrelated": 1}
+    deleted_calls: list[str] = []
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_ingestion_status",
+        lambda _o, _p: {
+            "vector_generation_seq": 2,
+            "vector_generation_id": None,
+            "reclaimable_vector_generations": [{"generation_id": "gen-eval"}],
+        },
+    )
+    monkeypatch.setattr(pipeline, "_pre_delete_generation_recheck", lambda *_a, **_k: True)
+    monkeypatch.setattr(pipeline, "_finalize_reclaimable_generation_tracking", lambda *_a, **_k: [])
+
+    res = pipeline._reconcile_domain_generations(
+        owner,
+        paper,
+        "vector",
+        list_remote_fn=lambda: dict(remote),
+        delete_remote_fn=lambda gid: (deleted_calls.append(gid), remote.pop(gid, None)),
+        grace_seconds=0,
+        target_generation_ids=["gen-eval"],
+    )
+    assert deleted_calls == ["gen-eval"]
+    assert res["deleted_generations"] == ["gen-eval"]
+    assert res["remaining_generations"] == ["gen-unrelated"]
+    assert "gen-unrelated" in res["protected_generations"]
+
+
+def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monkeypatch):
+    from backend import pipeline
+
+    events: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, code: int, body=None):
+            self.status_code = code
+            self._body = [] if body is None else body
+
+        def json(self):
+            return self._body
+
+    class _FakeRequests:
+        def __init__(self, get_code=200, get_body=None):
+            self.get_code = get_code
+            self.get_body = [] if get_body is None else get_body
+
+        def delete(self, *_a, **_k):
+            events.append("http_delete")
+            return _FakeResp(204)
+
+        def get(self, *_a, **_k):
+            events.append("http_get")
+            return _FakeResp(self.get_code, self.get_body)
+
+    class _FakeColl:
+        def get(self, **_k):
+            return {"ids": []}
+
+    class _FakeNeoResult:
+        def consume(self):
+            return None
+
+        def single(self):
+            return {"cnt": 0}
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def run(self, q, **_k):
+            if "DETACH DELETE" in q:
+                events.append("neo4j_delete_paper")
+            return _FakeNeoResult()
+
+    class _FakeDriver:
+        def session(self):
+            return _FakeSession()
+
+    rec = {"paper_id": "p-1", "vec_gen_id": "vgen-1", "graph_gen_id": "ggen-1"}
+
+    # 1. Retirement failure stops all dependent cleanup
+    monkeypatch.setattr(pipeline, "retire_paper_generations", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("retire boom")))
+    errs = run_real_eval._cleanup_eval_record(
+        rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=lambda *_a: events.append("status_delete"),
+        requests_mod=_FakeRequests(),
+    )
+    assert any("Generation retirement" in e for e in errs)
+    assert events == []
+
+    # 2. Vector reconciliation incomplete stops graph, Paper, status, and paper-row deletion
+    monkeypatch.setattr(pipeline, "retire_paper_generations", lambda *_a, **_k: events.append("retire"))
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_vector_generations",
+        lambda *_a, **_k: {"deleted_generations": [], "skipped_generations": ["vgen-1"], "remaining_generations": ["vgen-1"]},
+    )
+    errs_v = run_real_eval._cleanup_eval_record(
+        rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=lambda *_a: events.append("status_delete"),
+        requests_mod=_FakeRequests(),
+    )
+    assert any("Vector reconciliation incomplete" in e for e in errs_v)
+    assert events == ["retire"]
+
+    # 3. Graph reconciliation incomplete stops Paper, status, and paper-row deletion
+    events.clear()
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_vector_generations",
+        lambda *_a, **_k: {"deleted_generations": ["vgen-1"], "skipped_generations": [], "remaining_generations": []},
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_graph_generations",
+        lambda *_a, **_k: {"deleted_generations": [], "skipped_generations": [], "remaining_generations": ["ggen-1"]},
+    )
+    errs_g = run_real_eval._cleanup_eval_record(
+        rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=lambda *_a: events.append("status_delete"),
+        requests_mod=_FakeRequests(),
+    )
+    assert any("Graph reconciliation incomplete" in e for e in errs_g)
+    assert events == ["retire"]
+
+    # 4. Non-200 post-delete GET produces cleanup error
+    events.clear()
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_graph_generations",
+        lambda *_a, **_k: {"deleted_generations": ["ggen-1"], "skipped_generations": [], "remaining_generations": []},
+    )
+    errs_get = run_real_eval._cleanup_eval_record(
+        rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=lambda *_a: events.append("status_delete"),
+        requests_mod=_FakeRequests(get_code=500),
+    )
+    assert any("HTTP 500" in e for e in errs_get)
+    assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
+
+    # 5. Clean full sequence produces zero errors
+    events.clear()
+    errs_ok = run_real_eval._cleanup_eval_record(
+        rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=lambda *_a: events.append("status_delete"),
+        requests_mod=_FakeRequests(get_code=200, get_body=[]),
+    )
+    assert errs_ok == []
+    assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
+
 
 def test_claim_ingestion_status_requires_provider_metadata_and_returns_tuple():
     import inspect

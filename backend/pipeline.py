@@ -4903,9 +4903,15 @@ def _reconcile_domain_generations(
     delete_remote_fn: Callable[[str], None],
     grace_seconds: float | None = None,
     before_delete_cb: Callable[[str], Any] | None = None,
+    target_generation_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     legacy_grace = _configured_legacy_grace_seconds()
     reclaim_grace = _configured_reclaim_grace_seconds(grace_seconds)
+    target_allowlist = (
+        {str(g).strip() for g in target_generation_ids if str(g).strip()}
+        if target_generation_ids is not None
+        else None
+    )
 
     snapshot = get_ingestion_status(owner_id, paper_uuid)
     now_utc = _utc_now()
@@ -4916,6 +4922,9 @@ def _reconcile_domain_generations(
     candidates: list[str] = []
     skipped: list[str] = []
     for gid, gseq in sorted(discovered.items(), key=lambda item: (item[1] or 0, item[0])):
+        if target_allowlist is not None and gid not in target_allowlist:
+            protected.add(gid)
+            continue
         if gid in protected:
             continue
         if gseq is not None and gseq > snapshot_seq:
@@ -4995,6 +5004,29 @@ def retire_paper_generations(
         row = json.loads(raw_data) if isinstance(raw_data, str) else dict(raw_data)
         current_vec = str(row.get("vector_generation_id") or "").strip()
         current_graph = str(row.get("graph_generation_id") or "").strip()
+        reclaimable_vecs = list(row.get("reclaimable_vector_generations") or [])
+        reclaimable_graphs = list(row.get("reclaimable_graph_generations") or [])
+        vec_already_reclaimable = any(
+            isinstance(e, dict) and e.get("generation_id") == exp_vec for e in reclaimable_vecs
+        )
+        graph_already_reclaimable = any(
+            isinstance(e, dict) and e.get("generation_id") == exp_graph for e in reclaimable_graphs
+        )
+        has_pending_conflict = bool(
+            row.get("pending_vector_generations") or row.get("pending_graph_generations")
+        )
+        if not current_vec and not current_graph:
+            if vec_already_reclaimable and graph_already_reclaimable and not has_pending_conflict:
+                return {
+                    "owner_id": owner_id,
+                    "paper_uuid": paper_uuid,
+                    "retired_vector_generation_id": exp_vec,
+                    "retired_graph_generation_id": exp_graph,
+                    "already_retired": True,
+                }
+            raise PipelineError(
+                f"Refusing idempotent retirement for {paper_uuid}: expected generations are not both reclaimable or pending conflict exists."
+            )
         if current_vec != exp_vec:
             raise PipelineError(
                 f"Refusing to retire vector generation: expected {exp_vec!r}, found {current_vec!r}."
@@ -5004,11 +5036,9 @@ def retire_paper_generations(
                 f"Refusing to retire graph generation: expected {exp_graph!r}, found {current_graph!r}."
             )
 
-        reclaimable_vecs = list(row.get("reclaimable_vector_generations") or [])
-        if not any(isinstance(e, dict) and e.get("generation_id") == exp_vec for e in reclaimable_vecs):
+        if not vec_already_reclaimable:
             reclaimable_vecs.append({"generation_id": exp_vec, "retired_at": now_iso})
-        reclaimable_graphs = list(row.get("reclaimable_graph_generations") or [])
-        if not any(isinstance(e, dict) and e.get("generation_id") == exp_graph for e in reclaimable_graphs):
+        if not graph_already_reclaimable:
             reclaimable_graphs.append({"generation_id": exp_graph, "retired_at": now_iso})
 
         updated = {
@@ -5039,6 +5069,7 @@ def reconcile_vector_generations(
     grace_seconds: float | None = None,
     page_size: int = 200,
     before_delete_cb: Callable[[str], Any] | None = None,
+    target_generation_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Discover and idempotently reclaim unprotected ChromaDB vector generations for one paper."""
     owner_id = _require_owner_id(owner_id)
@@ -5052,6 +5083,7 @@ def reconcile_vector_generations(
         delete_remote_fn=lambda gid: _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, gid),
         grace_seconds=grace_seconds,
         before_delete_cb=before_delete_cb,
+        target_generation_ids=target_generation_ids,
     )
 
 
@@ -5062,6 +5094,7 @@ def reconcile_graph_generations(
     driver: Any | None = None,
     grace_seconds: float | None = None,
     before_delete_cb: Callable[[str], Any] | None = None,
+    target_generation_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Discover and idempotently reclaim unprotected Neo4j graph generations for one paper."""
     owner_id = _require_owner_id(owner_id)
@@ -5077,6 +5110,7 @@ def reconcile_graph_generations(
             delete_remote_fn=lambda gid: _delete_graph_generation_in_neo4j(active_driver, owner_id, paper_uuid, gid),
             grace_seconds=grace_seconds,
             before_delete_cb=before_delete_cb,
+            target_generation_ids=target_generation_ids,
         )
     finally:
         if owns_driver:

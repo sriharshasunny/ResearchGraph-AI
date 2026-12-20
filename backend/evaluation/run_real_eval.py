@@ -302,6 +302,7 @@ def _verify_citations_against_chunks(
             "verified": False,
             "citation_count": 0,
             "matched_count": 0,
+            "rejected_count": 0,
             "unmatched_chunk_ids": [],
             "provenance_failures": ["No citations returned."],
         }
@@ -364,6 +365,7 @@ def _verify_citations_against_chunks(
         "verified": len(unmatched) == 0 and len(provenance_failures) == 0 and matched > 0,
         "citation_count": len(citations),
         "matched_count": matched,
+        "rejected_count": len(citations) - matched,
         "unmatched_chunk_ids": unmatched,
         "provenance_failures": provenance_failures,
     }
@@ -427,6 +429,137 @@ def _verify_graph_read_after_write(
         "evidence_count": evidence_count,
         "failures": failures,
     }
+
+
+def _cleanup_eval_record(
+    rec: dict[str, str],
+    *,
+    owner_id: str,
+    collection: Any,
+    neo4j_driver: Any,
+    staging_url: str,
+    staging_key: str,
+    jwt_a: str,
+    delete_status_fn: Any,
+    requests_mod: Any,
+) -> list[str]:
+    """Strictly sequential, failure-gated cleanup for a single evaluation paper record."""
+    errors: list[str] = []
+    pid = str(rec.get("paper_id") or "").strip()
+    vec_gen = str(rec.get("vec_gen_id") or "").strip()
+    graph_gen = str(rec.get("graph_gen_id") or "").strip()
+    if not owner_id or not pid or not vec_gen or not graph_gen:
+        errors.append(f"Cleanup gate refused incomplete identity for paper {pid or '<missing>'}.")
+        return errors
+
+    # Gate 1: Safely retire expected published generations. Stop on failure.
+    try:
+        pipeline.retire_paper_generations(
+            owner_id,
+            pid,
+            expected_vector_generation_id=vec_gen,
+            expected_graph_generation_id=graph_gen,
+        )
+    except Exception as exc:
+        errors.append(f"Generation retirement {pid}: {type(exc).__name__}.")
+        return errors
+
+    # Gate 2: Reconcile ONLY the exact evaluation vector generation. Stop on failure.
+    try:
+        vec_rec = pipeline.reconcile_vector_generations(
+            owner_id,
+            pid,
+            collection=collection,
+            grace_seconds=0,
+            target_generation_ids=[vec_gen],
+        )
+        deleted_v = set(vec_rec.get("deleted_generations") or [])
+        remaining_v = set(vec_rec.get("remaining_generations") or [])
+        skipped_v = set(vec_rec.get("skipped_generations") or [])
+        if vec_gen not in deleted_v or vec_gen in remaining_v or vec_gen in skipped_v:
+            errors.append(f"Vector reconciliation incomplete for {vec_gen}.")
+            return errors
+        rem = collection.get(
+            where={"$and": [{"owner_id": owner_id}, {"paper_uuid": pid}, {"generation_id": vec_gen}]}
+        )
+        if rem.get("ids"):
+            errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {vec_gen}.")
+            return errors
+    except Exception as exc:
+        errors.append(f"pgvector reconciliation {vec_gen}: {type(exc).__name__}.")
+        return errors
+
+    # Gate 3: Reconcile ONLY the exact evaluation graph generation. Stop on failure.
+    try:
+        graph_rec = pipeline.reconcile_graph_generations(
+            owner_id,
+            pid,
+            driver=neo4j_driver,
+            grace_seconds=0,
+            target_generation_ids=[graph_gen],
+        )
+        deleted_g = set(graph_rec.get("deleted_generations") or [])
+        remaining_g = set(graph_rec.get("remaining_generations") or [])
+        skipped_g = set(graph_rec.get("skipped_generations") or [])
+        if graph_gen not in deleted_g or graph_gen in remaining_g or graph_gen in skipped_g:
+            errors.append(f"Graph reconciliation incomplete for {graph_gen}.")
+            return errors
+    except Exception as exc:
+        errors.append(f"Graph reconciliation {graph_gen}: {type(exc).__name__}.")
+        return errors
+
+    # Gate 4: Remove evaluation Paper node only; shared ResearchEntity nodes stay intact.
+    try:
+        with neo4j_driver.session() as session:
+            session.run(
+                "MATCH (p:Paper {owner_id: $owner_id, paper_uuid: $paper_uuid}) DETACH DELETE p",
+                owner_id=owner_id,
+                paper_uuid=pid,
+            ).consume()
+            leftover = session.run(
+                "MATCH (n) WHERE n.owner_id = $owner_id AND n.paper_uuid = $paper_uuid "
+                "AND (n:Paper OR n:Chunk OR n:Evidence) RETURN count(n) AS cnt",
+                owner_id=owner_id,
+                paper_uuid=pid,
+            ).single()
+            if leftover and int(leftover["cnt"] or 0) > 0:
+                errors.append(f"Neo4j cleanup left {leftover['cnt']} orphan nodes for {pid}.")
+                return errors
+    except Exception as exc:
+        errors.append(f"Neo4j Paper cleanup {pid}: {type(exc).__name__}.")
+        return errors
+
+    # Gate 5: Delete owner-scoped ingestion status and aliases.
+    try:
+        delete_status_fn(owner_id, pid)
+    except Exception as exc:
+        errors.append(f"status cleanup {pid}: {type(exc).__name__}.")
+        return errors
+
+    # Gate 6: Delete paper row and require HTTP 200 empty post-delete GET.
+    try:
+        res = requests_mod.delete(
+            f"{staging_url}/rest/v1/papers",
+            params={"id": f"eq.{pid}"},
+            headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
+            timeout=10,
+        )
+        if res.status_code not in (200, 204):
+            errors.append(f"DELETE paper {pid} returned HTTP {res.status_code}.")
+            return errors
+        chk = requests_mod.get(
+            f"{staging_url}/rest/v1/papers",
+            params={"id": f"eq.{pid}", "select": "id"},
+            headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
+            timeout=10,
+        )
+        if chk.status_code != 200:
+            errors.append(f"Post-delete GET paper {pid} returned HTTP {chk.status_code}.")
+        elif chk.json():
+            errors.append(f"Post-delete check found remaining paper row {pid}.")
+    except Exception as exc:
+        errors.append(f"DELETE paper {pid} failed: {type(exc).__name__}.")
+    return errors
 
 
 def _evaluate_exit_code(full_eval: dict[str, Any]) -> int:
@@ -746,92 +879,21 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                     pdf_copy_path.unlink(missing_ok=True)
             except Exception as exc:
                 cleanup_errors.append(f"temp PDF cleanup failed: {type(exc).__name__}.")
-        # Clean ONLY records created by the current run via safe retirement + reconciliation.
+        # Clean ONLY records created by the current run via strictly gated retirement + reconciliation.
         for rec in created_records:
-            pid = rec["paper_id"]
-            if rec.get("vec_gen_id") and rec.get("graph_gen_id"):
-                try:
-                    pipeline.retire_paper_generations(
-                        active_owner_id,
-                        pid,
-                        expected_vector_generation_id=rec["vec_gen_id"],
-                        expected_graph_generation_id=rec["graph_gen_id"],
-                    )
-                except Exception as exc:
-                    cleanup_errors.append(f"Generation retirement {pid}: {type(exc).__name__}.")
-            if collection is not None and rec.get("vec_gen_id"):
-                try:
-                    vec_rec = pipeline.reconcile_vector_generations(
-                        active_owner_id, pid, collection=collection, grace_seconds=0
-                    )
-                    if rec["vec_gen_id"] not in set(vec_rec.get("deleted") or []):
-                        cleanup_errors.append(
-                            f"reconcile_vector_generations did not delete {rec['vec_gen_id']}."
-                        )
-                    rem = collection.get(
-                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
-                    )
-                    if rem.get("ids"):
-                        cleanup_errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {rec['vec_gen_id']}.")
-                except Exception as exc:
-                    cleanup_errors.append(f"pgvector reconciliation {rec['vec_gen_id']}: {type(exc).__name__}.")
-            if neo4j_driver is not None:
-                try:
-                    if rec.get("graph_gen_id"):
-                        graph_rec = pipeline.reconcile_graph_generations(
-                            active_owner_id, pid, driver=neo4j_driver, grace_seconds=0
-                        )
-                        if rec["graph_gen_id"] not in set(graph_rec.get("deleted") or []):
-                            cleanup_errors.append(
-                                f"reconcile_graph_generations did not delete {rec['graph_gen_id']}."
-                            )
-                    # Remove evaluation Paper node only after reconciliation; shared ResearchEntity nodes remain untouched.
-                    with neo4j_driver.session() as session:
-                        session.run(
-                            "MATCH (p:Paper {owner_id: $owner_id, paper_uuid: $paper_uuid}) "
-                            "DETACH DELETE p",
-                            owner_id=active_owner_id,
-                            paper_uuid=pid,
-                        ).consume()
-                        leftover = session.run(
-                            "MATCH (n) WHERE n.owner_id = $owner_id AND n.paper_uuid = $paper_uuid "
-                            "AND (n:Paper OR n:Chunk OR n:Evidence) RETURN count(n) AS cnt",
-                            owner_id=active_owner_id,
-                            paper_uuid=pid,
-                        ).single()
-                        if leftover and int(leftover["cnt"] or 0) > 0:
-                            cleanup_errors.append(
-                                f"Neo4j cleanup left {leftover['cnt']} orphan nodes for {pid}."
-                            )
-                except Exception as exc:
-                    cleanup_errors.append(f"Neo4j cleanup {pid}: {type(exc).__name__}.")
-            if live_staging_ready:
-                try:
-                    postgres_status_store.delete_paper_status_and_aliases(active_owner_id, pid)
-                except Exception as exc:
-                    cleanup_errors.append(f"status cleanup {pid}: {type(exc).__name__}.")
-            try:
-                res = _requests.delete(
-                    f"{staging_url}/rest/v1/papers",
-                    params={"id": f"eq.{pid}"},
-                    headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
-                    timeout=10,
+            cleanup_errors.extend(
+                _cleanup_eval_record(
+                    rec,
+                    owner_id=active_owner_id,
+                    collection=collection,
+                    neo4j_driver=neo4j_driver,
+                    staging_url=staging_url,
+                    staging_key=staging_key,
+                    jwt_a=jwt_a,
+                    delete_status_fn=postgres_status_store.delete_paper_status_and_aliases,
+                    requests_mod=_requests,
                 )
-                if res.status_code not in (200, 204):
-                    cleanup_errors.append(f"DELETE paper {pid} returned HTTP {res.status_code}.")
-                else:
-                    chk = _requests.get(
-                        f"{staging_url}/rest/v1/papers",
-                        params={"id": f"eq.{pid}", "select": "id"},
-                        headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
-                        timeout=10,
-                    )
-                    if chk.status_code != 200:
-                        cleanup_errors.append(f"Post-delete GET paper {pid} returned HTTP {chk.status_code}.")
-                    elif chk.json():
-                        cleanup_errors.append(f"Post-delete check found remaining paper row {pid}.")
-            except Exception as exc:
-                cleanup_errors.append(f"DELETE paper {pid} failed: {type(exc).__name__}.")
+            )
         if live_staging_ready:
             postgres_status_store.close_pool()
 
