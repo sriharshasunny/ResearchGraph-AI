@@ -33,12 +33,12 @@ h1{margin:0;font-size:clamp(42px,5.2vw,72px);line-height:1.02;letter-spacing:-.0
 h1 span,h2 span{background:linear-gradient(135deg,#38bdf8 20%,#a855f7 70%,#ec4899 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
 .lead{font-size:clamp(15px,1.2vw,17.5px);color:#cbd5e1;margin:18px 0 24px;max-width:510px;line-height:1.65}
 .cta{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:22px}
-.feat{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:22px}
-.feat div{padding:10px 12px;border-radius:12px;background:rgba(8,16,42,.85);border:1px solid rgba(56,189,248,.18);font-size:12px;color:var(--mu)}
+.feat{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:22px;width:100%}
+.feat div{padding:11px 13px;border-radius:14px;background:rgba(10,19,44,.48);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(148,184,255,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.06);font-size:12px;color:var(--mu)}
 .feat small{display:block;font:700 8.5px ui-monospace,monospace;letter-spacing:.1em;color:#38bdf8;margin-bottom:3px}
-.feat b{display:block;color:#fff;font:700 16px "Space Grotesk";line-height:1.1}
-.feat span{font-size:11px;color:#94a3b8}
-.ask{display:flex;align-items:center;gap:10px;padding:6px 6px 6px 14px;border-radius:16px;background:rgba(6,12,32,.9);border:1px solid rgba(56,189,248,.35);box-shadow:0 0 24px rgba(56,189,248,.12);max-width:530px}
+.feat b{display:block;color:#f8fafc;font:700 15px "Space Grotesk";line-height:1.15}
+.feat span{font-size:11.5px;color:#94a3b8}
+.ask{display:flex;align-items:center;gap:10px;padding:6px 6px 6px 14px;border-radius:16px;background:rgba(8,15,36,.62);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(125,211,252,.28);box-shadow:inset 0 1px 0 rgba(255,255,255,.07),0 14px 36px rgba(0,0,0,.28);max-width:560px}
 .ask:focus-within{border-color:var(--cy);box-shadow:0 0 30px rgba(56,189,248,.25)}
 .ask-prefix{display:flex;align-items:center;gap:6px;font:700 9px ui-monospace,monospace;color:#38bdf8;background:rgba(56,189,248,.12);padding:4px 8px;border-radius:6px;border:1px solid rgba(56,189,248,.25)}
 .ask-prefix i{font-style:normal;font-size:11px}
@@ -53,8 +53,15 @@ h1 span,h2 span{background:linear-gradient(135deg,#38bdf8 20%,#a855f7 70%,#ec489
 .toast{display:flex;gap:10px;padding:10px 14px;border-radius:14px;background:rgba(6,14,36,.88);border:1px solid #2a6a5a;opacity:0;transform:translateY(12px);transition:.4s}.toast.in{opacity:1;transform:none}
 .toast i{width:22px;height:22px;border-radius:50%;background:#19e6c4;color:#02121a;display:grid;place-items:center;font:700 13px sans-serif;flex:none;font-style:normal}
 .toast small{display:block;font:600 9.5px ui-monospace,monospace;letter-spacing:.1em;color:#19e6c4}.toast b{display:block;font:600 13px/1.3 Inter;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:230px}.toast span{font-size:11.5px;color:var(--mu)}
-.mq{position:relative;z-index:5;width:100%;overflow:hidden;padding:16px 0;border-block:1px solid var(--bd);mask-image:linear-gradient(90deg,transparent,#000 10%,#000 90%,transparent);background:rgba(4,8,22,.45)}
-.mq div{display:flex;gap:48px;width:max-content;animation:mq 30s linear infinite}.mq span{font:700 16px "Space Grotesk";color:#7dd3fc;white-space:nowrap}@keyframes mq{to{transform:translateX(-50%)}}
+.sources-band{position:relative;z-index:5;width:100%;padding:28px 0;border-block:1px solid rgba(148,184,255,.14);background:rgba(5,10,26,.48);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+.sources-grid{width:min(1180px,calc(100% - 64px));margin:0 auto;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0}
+.src-item{display:flex;flex-direction:column;gap:4px;padding:10px 16px;border-left:1px solid rgba(148,184,255,.14)}
+.src-item:first-child{border-left:0}
+.src-head{display:flex;align-items:center;gap:8px;color:#f1f5f9;font:700 13.5px "Space Grotesk";line-height:1.2}
+.src-ic{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:8px;font-size:12px;color:#38bdf8;background:linear-gradient(135deg,rgba(56,189,248,.16),rgba(139,92,246,.16));border:1px solid rgba(125,211,252,.22);flex:none}
+.src-item small{font-size:11.5px;color:#94a3b8;line-height:1.35}
+@media(max-width:1100px){.sources-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.src-item{border-left:0;border-radius:12px;background:rgba(12,22,48,.36);border:1px solid rgba(148,184,255,.12)}}
+@media(max-width:600px){.sources-grid{width:calc(100% - 32px);grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
 .sec{position:relative;z-index:5;padding:88px 0;pointer-events:none}.sec .W>*{pointer-events:auto}.W{width:min(1140px,calc(100% - 64px));margin:0 auto;position:relative;z-index:5}
 .eyebrow{display:block;text-align:center;font:700 11.5px ui-monospace,monospace;letter-spacing:.18em;color:var(--cy);margin-bottom:12px}
 .sec h2{font-size:clamp(30px,3.8vw,50px);margin:0 0 12px;letter-spacing:-.03em;line-height:1.08;text-align:center}.sec p.s{color:var(--mu);margin:0 auto 40px;max-width:600px;text-align:center;font-size:16px}
@@ -135,7 +142,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     .L{width:min(620px,calc(100% - 40px));margin-left:20px}
     h1{font-size:clamp(28px,6vw,40px)}
     .lead{max-width:520px}
-    .feat{grid-template-columns:repeat(3,minmax(0,1fr))}
+    .feat{grid-template-columns:repeat(2,minmax(0,1fr))}
     #feed{left:12px;right:12px;bottom:12px;width:auto;max-width:320px}
     .chip{display:none!important}
     .synthesizer-tag{font-size:8px}
@@ -211,7 +218,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     h1{font-size:clamp(42px,6.5vw,56px);line-height:1.04;letter-spacing:-.04em}
     .tag{margin-bottom:16px}
     .lead{max-width:100%;font-size:14.5px;margin:15px 0 18px}
-    .feat{grid-template-columns:repeat(3,minmax(0,1fr));width:100%;gap:7px}
+    .feat{grid-template-columns:repeat(2,minmax(0,1fr));width:100%;gap:8px}
     .feat div{padding:9px 8px}
     .feat b{font-size:14px}
     .feat span{font-size:9.5px}
@@ -250,23 +257,33 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <nav><a href="#top">Cockpit</a><a href="#how">RAG Pipeline</a><a href="#features">Knowledge Graph</a><a href="#sources">Data Sources</a></nav>
 <div class="hr"><a class="btn" href="#">Log in</a><a class="btn c" href="#">Launch Cockpit →</a></div></header>
 <section class="hero" id="top"><div class="L">
-<span class="tag"><span>⬡</span> KNOWLEDGE GRAPH · SEMANTIC RETRIEVAL · GROUNDED AI</span>
-<h1>The Knowledge<br>Graph for<br><span>Research.</span></h1>
-<p class="lead">Connect research papers, build knowledge graphs, and get reliable AI insights.</p>
+<span class="tag"><span>⬡</span> FIND · CONNECT · UNDERSTAND RESEARCH</span>
+<h1>The Knowledge<br>Graph for<br><span>Research Discovery.</span></h1>
+<p class="lead">Connect research papers, build knowledge graphs, and get evidence-grounded AI insights with citations and source provenance.</p>
 <div class="cta"><a class="btn p" href="#"><span>⌬</span> Open Research Workspace →</a><a class="btn" href="#features">Explore Capabilities</a></div>
 <div class="feat">
-<div><small>DISCOVERY</small><b>Paper Search</b><span>Scholarly sources</span></div>
-<div><small>TOPOLOGY</small><b>Knowledge Graph</b><span>Linked concepts</span></div>
-<div><small>GROUNDING</small><b>Cited Answers</b><span>Source evidence</span></div>
+<div><small>DISCOVERY</small><b>Paper Search</b><span>OpenAlex and arXiv.</span></div>
+<div><small>TOPOLOGY</small><b>Knowledge Graph</b><span>Linked concepts.</span></div>
+<div><small>RETRIEVAL</small><b>Semantic Retrieval</b><span>Hybrid search.</span></div>
+<div><small>WORKSPACE</small><b>Research Workspace</b><span>Organize, compare, synthesize.</span></div>
 </div>
 <div class="ask">
 <div class="ask-prefix"><i>⌕</i><span>PROMPT</span></div>
-<input id="askInput" aria-label="Ask an academic question" placeholder="Ask anything about academic papers...">
+<input id="askInput" aria-label="Ask anything about academic papers" placeholder="Ask anything about academic papers...">
 <a class="btn c" href="#">Ask AI →</a>
 </div>
-<div class="live"><i></i><span>Research papers connected via semantic retrieval &amp; knowledge graphs</span></div>
+<div class="live"><i></i><span>Evidence-grounded answers with citations and source provenance</span></div>
 </div></section>
-<div class="mq" id="sources"><div><span>OpenAlex</span><span>arXiv</span><span>Private PDF Uploads</span><span>Hybrid Semantic Retrieval</span><span>Knowledge Graphs</span><span>Evidence-Grounded RAG</span><span>Source Provenance</span><span>Research Workspaces</span><span>OpenAlex</span><span>arXiv</span><span>Private PDF Uploads</span><span>Hybrid Semantic Retrieval</span><span>Knowledge Graphs</span><span>Evidence-Grounded RAG</span><span>Source Provenance</span><span>Research Workspaces</span></div></div>
+<section class="sources-band" id="sources" aria-label="Sources and core capabilities">
+<div class="sources-grid">
+<div class="src-item"><div class="src-head"><span class="src-ic" aria-hidden="true">◎</span><span>OpenAlex</span></div><small>Scholarly paper discovery</small></div>
+<div class="src-item"><div class="src-head"><span class="src-ic" aria-hidden="true">∆</span><span>arXiv</span></div><small>Preprint &amp; DOI metadata</small></div>
+<div class="src-item"><div class="src-head"><span class="src-ic" aria-hidden="true">▤</span><span>Private PDF Uploads</span></div><small>Isolated document storage</small></div>
+<div class="src-item"><div class="src-head"><span class="src-ic" aria-hidden="true">⌕</span><span>Hybrid Semantic Retrieval</span></div><small>Vector &amp; keyword search</small></div>
+<div class="src-item"><div class="src-head"><span class="src-ic" aria-hidden="true">◈</span><span>Evidence-Grounded RAG</span></div><small>Cited passage provenance</small></div>
+<div class="src-item"><div class="src-head"><span class="src-ic" aria-hidden="true">⌬</span><span>User Research Workspaces</span></div><small>Organize &amp; compare papers</small></div>
+</div>
+</section>
 <section class="sec" id="how"><div class="W">
 <span class="eyebrow">RESEARCH RAG PIPELINE</span>
 <h2>From Raw Papers to <span>Connected Knowledge</span></h2>
