@@ -275,16 +275,86 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     );
   }
 </style>
+<style id="rg-ultra-cosmic-sections">
+  body.nogl{background:radial-gradient(ellipse at 72% 38%,rgba(14,116,144,.32),transparent 52%),radial-gradient(ellipse at 20% 70%,rgba(91,33,182,.26),transparent 55%),#030712}
+  body.nogl #c{display:none}
+  nav a.active{background:rgba(56,189,248,.18);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.14)}
+  .cosmic-sub{margin:0 auto 32px;max-width:640px;text-align:center;color:var(--mu);font-size:15px;line-height:1.6}
+  .diag-stack{display:grid;gap:20px}
+  .diag-card{padding:22px 24px;border-radius:20px;background:rgba(6,13,34,.72);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid rgba(148,184,255,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 18px 40px rgba(0,0,0,.35)}
+  .diag-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+  .diag-head h3{margin:0;font:700 17px "Space Grotesk",Inter,sans-serif;color:#f8fafc}
+  .diag-pill{font:700 9px ui-monospace,monospace;letter-spacing:.11em;padding:3px 9px;border-radius:99px;border:1px solid rgba(56,189,248,.32);background:rgba(56,189,248,.1);color:#7dd3fc}
+  .diag-svg{width:100%;height:auto;display:block;overflow:visible}
+  .flow-dash{stroke-dasharray:6 6;animation:rgDash 1.8s linear infinite}
+  @keyframes rgDash{to{stroke-dashoffset:-24}}
+  .kg-layout{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);gap:18px;align-items:stretch}
+  .kg-canvas{padding:16px;border-radius:20px;background:rgba(5,11,30,.78);border:1px solid rgba(125,211,252,.18);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+  .kg-node{cursor:pointer;transition:opacity .2s ease}
+  .kg-node circle,.kg-node rect{transition:filter .2s ease,stroke-width .2s ease}
+  .kg-node:hover circle,.kg-node.sel circle{filter:drop-shadow(0 0 10px rgba(56,189,248,.8));stroke-width:2.6}
+  .kg-edge{transition:opacity .2s ease,stroke-width .2s ease}
+  .kg-panel{display:flex;flex-direction:column;gap:12px;padding:20px;border-radius:20px;background:rgba(8,16,40,.8);border:1px solid rgba(139,92,246,.26);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+  .kg-type{display:inline-flex;align-self:flex-start;font:700 9.5px ui-monospace,monospace;letter-spacing:.12em;padding:3px 9px;border-radius:99px;border:1px solid rgba(56,189,248,.35);background:rgba(56,189,248,.12);color:#7dd3fc;text-transform:uppercase}
+  .kg-panel h3{margin:0;font:700 20px "Space Grotesk",Inter,sans-serif;color:#fff}
+  .kg-panel p{margin:0;font-size:13.5px;line-height:1.6;color:#cbd5e1}
+  .kg-rels{display:flex;flex-direction:column;gap:7px;margin-top:auto;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)}
+  .kg-rel{font:500 11.5px ui-monospace,monospace;color:#93c5fd;background:rgba(56,189,248,.07);border:1px solid rgba(56,189,248,.16);border-radius:8px;padding:6px 9px}
+  .kg-legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;font-size:11px;color:#94a3b8}
+  .kg-legend span{display:inline-flex;align-items:center;gap:6px}
+  .kg-legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .prov-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:22px}
+  .prov-step{position:relative;padding:14px 12px;border-radius:14px;background:rgba(8,16,40,.72);border:1px solid rgba(125,211,252,.18);text-align:left}
+  .prov-step small{display:block;font:700 8.5px ui-monospace,monospace;letter-spacing:.1em;color:#38bdf8;margin-bottom:4px}
+  .prov-step b{display:block;font:700 13px "Space Grotesk",Inter,sans-serif;color:#fff;margin-bottom:3px}
+  .prov-step span{display:block;font-size:11px;line-height:1.4;color:#94a3b8}
+  .cmp-wrap{overflow-x:auto;border-radius:18px;border:1px solid rgba(148,184,255,.16);background:rgba(5,11,28,.72)}
+  .cmp-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:620px}
+  .cmp-table th,.cmp-table td{padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.07);text-align:left;vertical-align:top}
+  .cmp-table th{font:700 10.5px ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#7dd3fc;background:rgba(12,24,52,.7)}
+  .cmp-table td{color:#cbd5e1}
+  .cmp-table td:first-child{font-weight:600;color:#f8fafc;width:155px}
+  .show-tabs{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-bottom:18px}
+  .show-tab{padding:8px 14px;border-radius:99px;border:1px solid rgba(148,184,255,.18);background:rgba(10,19,44,.6);color:#cbd5e1;font:600 12.5px Inter,sans-serif;cursor:pointer;transition:.2s}
+  .show-tab:hover{border-color:rgba(56,189,248,.45);color:#fff}
+  .show-tab.active{background:linear-gradient(135deg,rgba(14,165,233,.28),rgba(139,92,246,.28));border-color:rgba(56,189,248,.58);color:#fff}
+  .show-frame{border-radius:20px;overflow:hidden;border:1px solid rgba(125,211,252,.22);background:rgba(4,9,24,.88);box-shadow:0 24px 60px rgba(0,0,0,.45)}
+  .show-bar{display:flex;align-items:center;gap:7px;padding:10px 16px;border-bottom:1px solid rgba(255,255,255,.08);background:rgba(10,18,40,.9)}
+  .show-bar i{width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,.18);display:inline-block}
+  .show-bar i:nth-child(1){background:#f87171}.show-bar i:nth-child(2){background:#fbbf24}.show-bar i:nth-child(3){background:#34d399}
+  .show-url{margin-left:10px;font:500 11px ui-monospace,monospace;color:#94a3b8}
+  .show-body{padding:22px;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(240px,1fr);gap:18px;align-items:center}
+  .show-mock{padding:16px;border-radius:14px;background:linear-gradient(145deg,rgba(12,24,54,.85),rgba(6,12,30,.92));border:1px solid rgba(125,211,252,.16)}
+  .show-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.06);margin-bottom:8px;font-size:12px;color:#e2e8f0}
+  .show-row:last-child{margin-bottom:0}
+  .show-chip{font:700 9px ui-monospace,monospace;padding:2px 7px;border-radius:99px;background:rgba(52,211,153,.14);color:#6ee7b7;border:1px solid rgba(52,211,153,.3);white-space:nowrap}
+  .show-copy h3{margin:0 0 8px;font:700 22px "Space Grotesk",Inter,sans-serif;color:#fff}
+  .show-copy p{margin:0 0 12px;font-size:14px;line-height:1.65;color:#cbd5e1}
+  .wf-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+  .wf-card{padding:20px;border-radius:18px;background:rgba(8,16,40,.72);border:1px solid rgba(148,184,255,.16);position:relative}
+  .wf-card small{display:block;font:700 9.5px ui-monospace,monospace;letter-spacing:.12em;color:#38bdf8;margin-bottom:6px}
+  .wf-card h3{margin:0 0 6px;font:700 17px "Space Grotesk",Inter,sans-serif;color:#fff}
+  .wf-card p{margin:0;font-size:13px;line-height:1.55;color:#94a3b8}
+  .vault-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.25fr);gap:20px;align-items:center}
+  .vault-vis{padding:22px;border-radius:20px;background:radial-gradient(circle at 50% 45%,rgba(56,189,248,.16),transparent 65%),rgba(5,11,28,.82);border:1px solid rgba(56,189,248,.22)}
+  .vault-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .vault-item{padding:15px;border-radius:14px;background:rgba(10,19,44,.65);border:1px solid rgba(148,184,255,.15)}
+  .vault-item b{display:block;font:700 13.5px "Space Grotesk",Inter,sans-serif;color:#f8fafc;margin-bottom:4px}
+  .vault-item span{display:block;font-size:12px;line-height:1.5;color:#94a3b8}
+  @media(max-width:1024px){.kg-layout,.show-body,.vault-grid{grid-template-columns:1fr}.prov-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.wf-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:640px){.prov-grid,.wf-grid,.vault-list{grid-template-columns:1fr}}
+  @media(prefers-reduced-motion:reduce){.flow-dash{animation:none!important}}
+</style>
 </head><body>
 <canvas id="c" aria-hidden="true"></canvas><div id="ui"></div><div id="feed"></div>
 <header><a class="logo" href="#top"><span class="mark">⚛</span>ResearchGraph <em>AI</em></a>
-<nav><a href="#top">Cockpit</a><a href="#how">RAG Pipeline</a><a href="#features">Knowledge Graph</a><a href="#sources">Data Sources</a></nav>
+<nav aria-label="Primary navigation"><a href="#top" class="active">Cockpit</a><a href="#how">RAG Pipeline</a><a href="#kg">Knowledge Graph</a><a href="#showcase">Showcase</a><a href="#sources">Data Sources</a><a href="#security">Security</a></nav>
 <div class="hr"><a class="btn" href="#">Log in</a><a class="btn c" href="#">Launch Cockpit →</a></div></header>
 <section class="hero" id="top"><div class="L">
-<span class="tag"><span>⬡</span> FIND · CONNECT · UNDERSTAND RESEARCH</span>
-<h1>The Knowledge Graph<br>for <span>Research Discovery.</span></h1>
-<p class="lead">Connect research papers, build knowledge graphs, and get evidence-grounded AI insights with citations and source provenance.</p>
-<div class="cta"><a class="btn p" href="#"><span>⌬</span> Open Research Workspace →</a><a class="btn" href="#features">Explore Capabilities</a></div>
+<span class="tag"><span>⬡</span> INTELLIGENT RESEARCH · CONNECTED KNOWLEDGE · GROUNDED AI</span>
+<h1>Turn Papers Into<br><span>Connected Knowledge.</span></h1>
+<p class="lead">Discover scholarly research, connect ideas across publications, and explore evidence-grounded answers with citations and source provenance.</p>
+<div class="cta"><a class="btn p" href="#"><span>⌬</span> Open Research Workspace →</a><a class="btn" href="#how">Explore the Platform</a></div>
 <div class="hero-flow" aria-label="Research pipeline flow">
   <div class="hf-card"><span class="hf-dot" aria-hidden="true"></span><div class="hf-body"><small>01 · INGEST</small><b>OpenAlex · arXiv · PDF</b></div><span class="hf-bar" aria-hidden="true"><i></i></span></div>
   <div class="hf-card"><span class="hf-dot" aria-hidden="true"></span><div class="hf-body"><small>02 · VERIFY</small><b>DOI &amp; Metadata Grounded</b></div><span class="hf-bar" aria-hidden="true"><i></i></span></div>
@@ -314,28 +384,182 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 </div>
 </section>
 <section class="sec" id="how"><div class="W">
-<span class="eyebrow">RESEARCH RAG PIPELINE</span>
-<h2>From Raw Papers to <span>Connected Knowledge</span></h2>
-<p class="s">Import scholarly papers from OpenAlex and arXiv or upload private PDFs, index structured passages, and explore connected concepts with cited answers.</p>
-<div class="g3">
-<div class="card rv" style="--i:0">
-<em>01</em>
-<div class="card-hd"><span class="step-badge">INGESTION</span><h3>Paper Discovery &amp; Private PDF Upload</h3></div>
-<p>Search OpenAlex and arXiv or upload private PDFs into user-specific workspaces, parsing text sections, page metadata, and bibliographic metadata and available DOI identifiers.</p>
-<div class="card-ft"><span>SOURCE INGESTION</span><span class="st-live">● AVAILABLE</span></div>
+<span class="eyebrow">SCIENTIFIC ARCHITECTURE</span>
+<h2>From Scholarly Sources to <span>Cited Answers</span></h2>
+<p class="cosmic-sub">Every stage preserves canonical identity, workspace isolation, and traceable passage provenance.</p>
+<div class="diag-stack">
+  <div class="diag-card">
+    <div class="diag-head"><h3>Diagram 1 — Research Discovery &amp; Metadata Resolution</h3><span class="diag-pill">DOI-FIRST IDENTITY</span></div>
+    <svg class="diag-svg" viewBox="0 0 980 120" role="img" aria-label="Research discovery flow from OpenAlex and arXiv through metadata resolution, canonical identity, workspace, and paper collection">
+      <defs><linearGradient id="rgG1" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22d3ee"/><stop offset=".5" stop-color="#3b82f6"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs>
+      <rect x="8" y="18" width="150" height="38" rx="10" fill="rgba(14,165,233,.14)" stroke="#22d3ee" stroke-opacity=".55"/><text x="83" y="42" text-anchor="middle" fill="#e0f2fe" font-size="13" font-family="Space Grotesk, sans-serif" font-weight="700">OpenAlex API</text>
+      <rect x="8" y="66" width="150" height="38" rx="10" fill="rgba(139,92,246,.14)" stroke="#a78bfa" stroke-opacity=".55"/><text x="83" y="90" text-anchor="middle" fill="#ede9fe" font-size="13" font-family="Space Grotesk, sans-serif" font-weight="700">arXiv Atom API</text>
+      <path d="M158 37 H198 V60 H226 M158 85 H198 V60" stroke="url(#rgG1)" stroke-width="2" fill="none" class="flow-dash"/>
+      <rect x="226" y="34" width="170" height="52" rx="12" fill="rgba(15,23,42,.88)" stroke="#38bdf8" stroke-opacity=".5"/><text x="311" y="57" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-family="Space Grotesk, sans-serif" font-weight="700">Metadata Resolution</text><text x="311" y="75" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="Inter, sans-serif">DOI · Authors · Year</text>
+      <path d="M396 60 H442" stroke="url(#rgG1)" stroke-width="2" fill="none" class="flow-dash"/>
+      <rect x="442" y="34" width="166" height="52" rx="12" fill="rgba(15,23,42,.88)" stroke="#60a5fa" stroke-opacity=".5"/><text x="525" y="57" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-family="Space Grotesk, sans-serif" font-weight="700">Canonical Identity</text><text x="525" y="75" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="Inter, sans-serif">Deduped Owner UUID</text>
+      <path d="M608 60 H654" stroke="url(#rgG1)" stroke-width="2" fill="none" class="flow-dash"/>
+      <rect x="654" y="34" width="150" height="52" rx="12" fill="rgba(15,23,42,.88)" stroke="#8b5cf6" stroke-opacity=".55"/><text x="729" y="57" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-family="Space Grotesk, sans-serif" font-weight="700">Workspace</text><text x="729" y="75" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="Inter, sans-serif">Isolated Folders</text>
+      <path d="M804 60 H840" stroke="url(#rgG1)" stroke-width="2" fill="none" class="flow-dash"/>
+      <rect x="840" y="34" width="132" height="52" rx="12" fill="rgba(16,185,129,.12)" stroke="#34d399" stroke-opacity=".55"/><text x="906" y="57" text-anchor="middle" fill="#ecfdf5" font-size="12.5" font-family="Space Grotesk, sans-serif" font-weight="700">Collection</text><text x="906" y="75" text-anchor="middle" fill="#6ee7b7" font-size="10.5" font-family="Inter, sans-serif">Ready to Index</text>
+    </svg>
+  </div>
+  <div class="diag-card">
+    <div class="diag-head"><h3>Diagram 2 — Evidence-Grounded RAG Pipeline</h3><span class="diag-pill">GEMINI + PGVECTOR</span></div>
+    <svg class="diag-svg" viewBox="0 0 980 110" role="img" aria-label="RAG pipeline from documents through extraction, chunking, embeddings, vector retrieval, aggregation, Gemini LLM, and cited response">
+      <rect x="4" y="28" width="108" height="54" rx="10" fill="rgba(14,165,233,.13)" stroke="#22d3ee" stroke-opacity=".5"/><text x="58" y="52" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Documents</text><text x="58" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">PDF · OA</text>
+      <path d="M112 55 H130" stroke="#38bdf8" stroke-width="2" class="flow-dash"/>
+      <rect x="130" y="28" width="108" height="54" rx="10" fill="rgba(15,23,42,.88)" stroke="#38bdf8" stroke-opacity=".45"/><text x="184" y="52" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Extraction</text><text x="184" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">Pages · Sec.</text>
+      <path d="M238 55 H256" stroke="#38bdf8" stroke-width="2" class="flow-dash"/>
+      <rect x="256" y="28" width="100" height="54" rx="10" fill="rgba(15,23,42,.88)" stroke="#60a5fa" stroke-opacity=".45"/><text x="306" y="52" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Chunking</text><text x="306" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">Overlap</text>
+      <path d="M356 55 H374" stroke="#60a5fa" stroke-width="2" class="flow-dash"/>
+      <rect x="374" y="28" width="112" height="54" rx="10" fill="rgba(15,23,42,.88)" stroke="#818cf8" stroke-opacity=".5"/><text x="430" y="52" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Embeddings</text><text x="430" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">768-dim</text>
+      <path d="M486 55 H504" stroke="#818cf8" stroke-width="2" class="flow-dash"/>
+      <rect x="504" y="28" width="110" height="54" rx="10" fill="rgba(15,23,42,.88)" stroke="#a78bfa" stroke-opacity=".5"/><text x="559" y="52" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Retrieval</text><text x="559" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">pgvector</text>
+      <path d="M614 55 H632" stroke="#a78bfa" stroke-width="2" class="flow-dash"/>
+      <rect x="632" y="28" width="110" height="54" rx="10" fill="rgba(15,23,42,.88)" stroke="#c084fc" stroke-opacity=".5"/><text x="687" y="52" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Aggregation</text><text x="687" y="69" text-anchor="middle" fill="#94a3b8" font-size="10">Context</text>
+      <path d="M742 55 H760" stroke="#c084fc" stroke-width="2" class="flow-dash"/>
+      <rect x="760" y="28" width="96" height="54" rx="10" fill="rgba(139,92,246,.2)" stroke="#a855f7" stroke-opacity=".65"/><text x="808" y="52" text-anchor="middle" fill="#f5f3ff" font-size="11.5" font-weight="700">Gemini LLM</text><text x="808" y="69" text-anchor="middle" fill="#ddd6fe" font-size="10">Grounded</text>
+      <path d="M856 55 H874" stroke="#34d399" stroke-width="2" class="flow-dash"/>
+      <rect x="874" y="28" width="102" height="54" rx="10" fill="rgba(16,185,129,.15)" stroke="#34d399" stroke-opacity=".6"/><text x="925" y="52" text-anchor="middle" fill="#ecfdf5" font-size="11.5" font-weight="700">Response</text><text x="925" y="69" text-anchor="middle" fill="#6ee7b7" font-size="10">With Citations</text>
+    </svg>
+  </div>
 </div>
-<div class="card rv" style="--i:1">
-<em>02</em>
-<div class="card-hd"><span class="step-badge">INDEXING</span><h3>Hybrid Retrieval &amp; Graph Extraction</h3></div>
-<p>Chunked passages are indexed for semantic vector retrieval while evidence-validated entities and relationships populate your knowledge graph.</p>
-<div class="card-ft"><span>GRAPH EXTRACTION</span><span>STRUCTURED TRIPLES</span></div>
+</div></section>
+<section class="sec" id="kg" style="padding-top:0"><div class="W">
+<span class="eyebrow">INTERACTIVE KNOWLEDGE GRAPH</span>
+<h2>See How Research <span>Connects</span></h2>
+<p class="cosmic-sub">Click any node below to inspect its category, relationships, and evidence links inside a structured research graph.</p>
+<div class="kg-layout">
+  <div class="kg-canvas">
+    <svg id="kgInteractiveSvg" class="diag-svg" viewBox="0 0 640 310" role="img" aria-label="Interactive research knowledge graph showing Paper, Author, Method, Dataset, Concept, Evidence, and Chunk nodes">
+      <g id="kgEdges" font-size="9" font-family="ui-monospace, monospace" fill="#94a3b8" text-anchor="middle">
+        <line class="kg-edge" data-from="paper" data-to="author" x1="320" y1="155" x2="120" y2="75" stroke="#38bdf8" stroke-opacity=".55" stroke-width="1.8"/><text x="215" y="106">WRITTEN BY</text>
+        <line class="kg-edge" data-from="paper" data-to="method" x1="320" y1="155" x2="520" y2="75" stroke="#a78bfa" stroke-opacity=".55" stroke-width="1.8"/><text x="425" y="106">USES</text>
+        <line class="kg-edge" data-from="paper" data-to="dataset" x1="320" y1="155" x2="535" y2="215" stroke="#34d399" stroke-opacity=".55" stroke-width="1.8"/><text x="435" y="198">EVALUATED ON</text>
+        <line class="kg-edge" data-from="paper" data-to="concept" x1="320" y1="155" x2="115" y2="220" stroke="#f59e0b" stroke-opacity=".55" stroke-width="1.8"/><text x="212" y="200">EXPLORES</text>
+        <line class="kg-edge" data-from="paper" data-to="evidence" x1="320" y1="155" x2="320" y2="262" stroke="#f472b6" stroke-opacity=".6" stroke-width="1.8"/><text x="366" y="218">SUPPORTS</text>
+        <line class="kg-edge" data-from="evidence" data-to="chunk" x1="320" y1="262" x2="195" y2="275" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.6" stroke-dasharray="4 4"/>
+        <line class="kg-edge" data-from="method" data-to="concept" x1="520" y1="75" x2="320" y2="48" stroke="#60a5fa" stroke-opacity=".45" stroke-width="1.4"/>
+      </g>
+      <g class="kg-node sel" data-node="paper" transform="translate(320,155)"><circle r="34" fill="rgba(14,165,233,.22)" stroke="#38bdf8" stroke-width="2.4"/><text y="4" text-anchor="middle" fill="#fff" font-size="11.5" font-weight="700">Paper</text></g>
+      <g class="kg-node" data-node="author" transform="translate(120,75)"><circle r="26" fill="rgba(59,130,246,.2)" stroke="#60a5fa" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#e0f2fe" font-size="11" font-weight="600">Author</text></g>
+      <g class="kg-node" data-node="method" transform="translate(520,75)"><circle r="26" fill="rgba(139,92,246,.22)" stroke="#a78bfa" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#ede9fe" font-size="11" font-weight="600">Method</text></g>
+      <g class="kg-node" data-node="dataset" transform="translate(535,215)"><circle r="26" fill="rgba(16,185,129,.2)" stroke="#34d399" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#d1fae5" font-size="10.5" font-weight="600">Dataset</text></g>
+      <g class="kg-node" data-node="concept" transform="translate(115,220)"><circle r="26" fill="rgba(245,158,11,.18)" stroke="#fbbf24" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#fef3c7" font-size="10.5" font-weight="600">Concept</text></g>
+      <g class="kg-node" data-node="evidence" transform="translate(320,262)"><circle r="26" fill="rgba(244,114,182,.18)" stroke="#f472b6" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#fce7f3" font-size="10" font-weight="600">Evidence</text></g>
+      <g class="kg-node" data-node="chunk" transform="translate(195,275)"><circle r="21" fill="rgba(148,163,184,.18)" stroke="#94a3b8" stroke-width="1.6"/><text y="4" text-anchor="middle" fill="#f1f5f9" font-size="9.5" font-weight="600">Chunk</text></g>
+      <g class="kg-node" data-node="concept" transform="translate(320,48)"><circle r="19" fill="rgba(96,165,250,.18)" stroke="#60a5fa" stroke-width="1.4"/><text y="4" text-anchor="middle" fill="#dbeafe" font-size="8.5" font-weight="600">Domain</text></g>
+    </svg>
+    <div class="kg-legend">
+      <span><i style="background:#38bdf8"></i>Paper</span>
+      <span><i style="background:#60a5fa"></i>Author</span>
+      <span><i style="background:#a78bfa"></i>Method</span>
+      <span><i style="background:#34d399"></i>Dataset</span>
+      <span><i style="background:#fbbf24"></i>Concept</span>
+      <span><i style="background:#f472b6"></i>Evidence</span>
+      <span><i style="background:#94a3b8"></i>Chunk</span>
+    </div>
+  </div>
+  <aside class="kg-panel" aria-live="polite">
+    <span class="kg-type" id="kgPanelType">PAPER NODE</span>
+    <h3 id="kgPanelTitle">Canonical Research Paper</h3>
+    <p id="kgPanelDesc">Central owner-scoped record linked to normalized DOI/arXiv/OpenAlex identifiers, private PDF assets, and verified bibliographic metadata.</p>
+    <div class="kg-rels" id="kgPanelRels">
+      <div class="kg-rel">Paper → WRITTEN BY → Author</div>
+      <div class="kg-rel">Paper → USES → Method</div>
+      <div class="kg-rel">Paper → EVALUATED ON → Dataset</div>
+      <div class="kg-rel">Paper → EXPLORES → Concept</div>
+    </div>
+  </aside>
 </div>
-<div class="card rv" style="--i:2">
-<em>03</em>
-<div class="card-hd"><span class="step-badge">SYNTHESIS</span><h3>Evidence-Grounded Answers</h3></div>
-<p>Ask focused or cross-paper questions and receive answers anchored to retrieved passages with direct page, section, and source provenance.</p>
-<div class="card-ft"><span>EVIDENCE SYNTHESIS</span><span>CITED SOURCES</span></div>
+</div></section>
+<section class="sec" id="provenance" style="padding-top:0"><div class="W">
+<span class="eyebrow">EVIDENCE TRACEABILITY</span>
+<h2>Every Answer Linked to <span>Source Evidence</span></h2>
+<p class="cosmic-sub">Trace a response step by step from the user's question back to the exact source passage and citation reference.</p>
+<div class="prov-grid">
+  <div class="prov-step"><small>STEP 01</small><b>Question</b><span>User asks a single- or cross-paper query.</span></div>
+  <div class="prov-step"><small>STEP 02</small><b>Retrieved Paper</b><span>Owner-scoped workspace records searched.</span></div>
+  <div class="prov-step"><small>STEP 03</small><b>Source Passage</b><span>Top semantic chunks with page numbers.</span></div>
+  <div class="prov-step"><small>STEP 04</small><b>Evidence Record</b><span>Validated entity &amp; relation grounding.</span></div>
+  <div class="prov-step"><small>STEP 05</small><b>Grounded Answer</b><span>Generated strictly from retrieved context.</span></div>
+  <div class="prov-step"><small>STEP 06</small><b>Citation Ref</b><span>Inspectable DOI, page &amp; snippet trail.</span></div>
 </div>
+<div class="cmp-wrap">
+  <table class="cmp-table" aria-label="Illustrative paper comparison matrix layout">
+    <thead><tr><th>Dimension</th><th>Paper A (Sample)</th><th>Paper B (Sample)</th><th>Paper C (Sample)</th></tr></thead>
+    <tbody>
+      <tr><td>Objectives</td><td>Extracted study goal</td><td>Extracted study goal</td><td>Extracted study goal</td></tr>
+      <tr><td>Methodologies</td><td>Core architecture &amp; training</td><td>Retrieval / graph method</td><td>Baseline comparison setup</td></tr>
+      <tr><td>Datasets</td><td>Referenced benchmark</td><td>Domain corpus</td><td>Evaluation split</td></tr>
+      <tr><td>Limitations</td><td>Author-stated caveats</td><td>Scope constraints</td><td>Open research questions</td></tr>
+    </tbody>
+  </table>
+</div>
+</div></section>
+<section class="sec" id="showcase" style="padding-top:0"><div class="W">
+<span class="eyebrow">PRODUCT PREVIEW</span>
+<h2>Explore Your <span>Research Universe</span></h2>
+<p class="cosmic-sub">Illustrative interface previews of the authenticated ResearchGraph AI workspace.</p>
+<div class="show-tabs" role="tablist" aria-label="Product showcase views">
+  <button type="button" class="show-tab active" data-show="workspace" role="tab" aria-selected="true">Workspace</button>
+  <button type="button" class="show-tab" data-show="discovery" role="tab" aria-selected="false">Discovery</button>
+  <button type="button" class="show-tab" data-show="assistant" role="tab" aria-selected="false">Assistant</button>
+  <button type="button" class="show-tab" data-show="graph" role="tab" aria-selected="false">Knowledge Graph</button>
+  <button type="button" class="show-tab" data-show="compare" role="tab" aria-selected="false">Comparison</button>
+  <button type="button" class="show-tab" data-show="review" role="tab" aria-selected="false">Literature Review</button>
+</div>
+<div class="show-frame">
+  <div class="show-bar"><i></i><i></i><i></i><span class="show-url" id="showUrl">researchgraph-ai.vercel.app/app/workspace</span></div>
+  <div class="show-body">
+    <div class="show-mock" id="showMock">
+      <div class="show-row"><span>Core Literature · Active Folder</span><span class="show-chip">Isolated</span></div>
+      <div class="show-row"><span>Uploaded PDF · DOI Verified</span><span class="show-chip">Indexed</span></div>
+      <div class="show-row"><span>Metadata Repair Preview</span><span class="show-chip">Safe In-Place</span></div>
+    </div>
+    <div class="show-copy">
+      <h3 id="showTitle">Personal Research Workspace</h3>
+      <p id="showDesc">Organize imported papers and private PDFs in isolated folders with reading statuses, notes, checksum deduplication, and safe metadata repair previews.</p>
+      <a class="btn c" href="#">Open Research Workspace →</a>
+    </div>
+  </div>
+</div>
+</div></section>
+<section class="sec" id="workflow" style="padding-top:0"><div class="W">
+<span class="eyebrow">RESEARCH WORKFLOW</span>
+<h2>From Discovery to <span>Research Intelligence</span></h2>
+<div class="wf-grid">
+  <div class="wf-card"><small>01 — DISCOVER</small><h3>Search Publications</h3><p>Find scholarly works via OpenAlex and arXiv with normalized DOI and identifier resolution.</p></div>
+  <div class="wf-card"><small>02 — ORGANIZE</small><h3>Build Collections</h3><p>Upload private PDFs and sort papers into user-scoped workspaces, folders, and reading stages.</p></div>
+  <div class="wf-card"><small>03 — CONNECT</small><h3>Explore Relationships</h3><p>Inspect evidence-validated entities, methods, datasets, and shared concepts across papers.</p></div>
+  <div class="wf-card"><small>04 — UNDERSTAND</small><h3>Ask &amp; Compare</h3><p>Synthesize answers grounded in retrieved source passages with inspectable citations.</p></div>
+</div>
+</div></section>
+<section class="sec" id="security" style="padding-top:0"><div class="W">
+<span class="eyebrow">PRIVATE RESEARCH VAULT</span>
+<h2>Your Research. Your Workspace. <span>Your Control.</span></h2>
+<p class="cosmic-sub">Built with authenticated access, Row Level Security, and owner-scoped storage so your private documents stay isolated.</p>
+<div class="vault-grid">
+  <div class="vault-vis">
+    <svg class="diag-svg" viewBox="0 0 420 200" role="img" aria-label="Isolated user workspace security vault diagram">
+      <rect x="145" y="54" width="130" height="92" rx="18" fill="rgba(14,165,233,.14)" stroke="#38bdf8" stroke-width="2"/>
+      <text x="210" y="96" text-anchor="middle" fill="#fff" font-size="13" font-weight="700" font-family="Space Grotesk, sans-serif">Private Vault</text>
+      <text x="210" y="116" text-anchor="middle" fill="#7dd3fc" font-size="10" font-family="ui-monospace, monospace">RLS · OWNER SCOPED</text>
+      <rect x="14" y="24" width="96" height="48" rx="12" fill="rgba(15,23,42,.9)" stroke="#60a5fa"/><text x="62" y="53" text-anchor="middle" fill="#e0f2fe" font-size="11" font-weight="600">User A JWT</text>
+      <rect x="14" y="128" width="96" height="48" rx="12" fill="rgba(15,23,42,.9)" stroke="#a78bfa"/><text x="62" y="157" text-anchor="middle" fill="#ede9fe" font-size="11" font-weight="600">User B JWT</text>
+      <path d="M110 48 H145 V82 M110 152 H145 V118" stroke="#38bdf8" stroke-width="1.8" fill="none" class="flow-dash"/>
+      <rect x="310" y="24" width="96" height="48" rx="12" fill="rgba(16,185,129,.14)" stroke="#34d399"/><text x="358" y="53" text-anchor="middle" fill="#d1fae5" font-size="11" font-weight="600">PDF Bucket</text>
+      <rect x="310" y="128" width="96" height="48" rx="12" fill="rgba(139,92,246,.16)" stroke="#a78bfa"/><text x="358" y="157" text-anchor="middle" fill="#ede9fe" font-size="11" font-weight="600">Vector + KG</text>
+      <path d="M275 82 H310 V48 M275 118 H310 V152" stroke="#34d399" stroke-width="1.8" fill="none" class="flow-dash"/>
+    </svg>
+  </div>
+  <div class="vault-list">
+    <div class="vault-item"><b>Authenticated Access</b><span>Supabase JWT verification protects every workspace API endpoint.</span></div>
+    <div class="vault-item"><b>Workspace Isolation</b><span>Row Level Security ensures each user accesses only their own workspaces.</span></div>
+    <div class="vault-item"><b>Private PDF Storage</b><span>Uploaded PDFs live in private storage and are never sent to public metadata APIs.</span></div>
+    <div class="vault-item"><b>Owner-Scoped Records</b><span>Papers, chunks, graph entities, and citations stay strictly scoped per owner.</span></div>
+  </div>
 </div>
 </div></section>
 <section class="sec" id="features" style="padding-top:0"><div class="W">
@@ -383,10 +607,10 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 </div></div></section>
 <section class="sec" style="padding-top:0"><div class="W"><div class="cta2 rv">
 <span class="eyebrow" style="color:#38bdf8">EXPLORE YOUR RESEARCH</span>
-<h2>Connect Your Papers Inside <span>ResearchGraph AI</span></h2>
-<p>Open a private workspace to discover papers, upload PDFs, explore knowledge graphs, and ask evidence-grounded questions.</p>
-<div class="cta" style="margin:0"><a class="btn p" href="#">Open Research Workspace →</a><a class="btn" href="#top">Return to Top ↑</a></div>
-<div class="cta-telemetry"><span>RESEARCH PAPER DISCOVERY</span> · <span>KNOWLEDGE GRAPH EXPLORATION</span> · <span>EVIDENCE-GROUNDED ANSWERS</span></div>
+<h2>Your Next Research Discovery <span>Starts Here.</span></h2>
+<p>Bring your papers, ideas, and research questions together in one intelligent workspace.</p>
+<div class="cta" style="margin:0"><a class="btn p" href="#">Open Research Workspace →</a><a class="btn" href="#how">Explore Platform Capabilities</a></div>
+<div class="cta-telemetry"><span>OPENALEX &amp; ARXIV</span> · <span>KNOWLEDGE GRAPH EXPLORATION</span> · <span>EVIDENCE-GROUNDED ANSWERS</span></div>
 </div></div></section>
 <footer>© 2026 ResearchGraph AI · Research, Connected.</footer>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/CopyShader.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/LuminosityHighPassShader.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/EffectComposer.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/ShaderPass.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/RenderPass.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/UnrealBloomPass.js"></script>
@@ -1263,6 +1487,82 @@ window.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         notifyParent('SEARCH', askInput.value);
       }
+    });
+  }
+
+  // Interactive Knowledge Graph node selection
+  const kgInfo = {
+    paper: { type: 'PAPER NODE', title: 'Canonical Research Paper', desc: 'Central owner-scoped record linked to normalized DOI/arXiv/OpenAlex identifiers, private PDF assets, and verified bibliographic metadata.', rels: ['Paper → WRITTEN BY → Author', 'Paper → USES → Method', 'Paper → EVALUATED ON → Dataset', 'Paper → EXPLORES → Concept'] },
+    author: { type: 'AUTHOR NODE', title: 'Verified Author Record', desc: 'Ordered author names resolved from Crossref, OpenAlex, arXiv, or filtered page-1 PDF metadata.', rels: ['Author → WROTE → Paper', 'Generic labels automatically filtered'] },
+    method: { type: 'METHOD NODE', title: 'Research Methodology', desc: 'Extracted techniques, architectures, and workflows grounded directly in cited chunk text.', rels: ['Paper → USES → Method', 'Method → LINKED TO → Domain'] },
+    dataset: { type: 'DATASET NODE', title: 'Evaluation Dataset', desc: 'Benchmarks and corpora referenced inside the exact evidence passage of an indexed paper.', rels: ['Paper → EVALUATED ON → Dataset'] },
+    concept: { type: 'CONCEPT NODE', title: 'Shared Concept', desc: 'Domain ideas and technical terms connecting multiple papers inside your workspace.', rels: ['Paper → EXPLORES → Concept', 'Links cross-paper comparisons'] },
+    evidence: { type: 'EVIDENCE NODE', title: 'Grounded Evidence', desc: 'Every extracted relationship must verify both endpoints and its supporting quotation in the exact chunk.', rels: ['Paper → SUPPORTS → Evidence', 'Evidence → SUPPORTED BY → Chunk'] },
+    chunk: { type: 'CHUNK NODE', title: 'Source Passage Chunk', desc: 'Indexed text segment preserving page number, section name, and owner-scoped pgvector embedding.', rels: ['Evidence → SUPPORTED BY → Chunk'] },
+  };
+  document.querySelectorAll('#kgInteractiveSvg .kg-node').forEach((node) => {
+    node.addEventListener('click', () => {
+      const key = node.getAttribute('data-node') || 'paper';
+      const data = kgInfo[key] || kgInfo.paper;
+      document.querySelectorAll('#kgInteractiveSvg .kg-node').forEach((n) => n.classList.toggle('sel', n.getAttribute('data-node') === key));
+      document.querySelectorAll('#kgInteractiveSvg .kg-edge').forEach((edge) => {
+        const hit = edge.getAttribute('data-from') === key || edge.getAttribute('data-to') === key;
+        edge.setAttribute('stroke-opacity', hit ? '0.95' : '0.18');
+        edge.setAttribute('stroke-width', hit ? '2.4' : '1.2');
+      });
+      const t = document.getElementById('kgPanelType');
+      const h = document.getElementById('kgPanelTitle');
+      const d = document.getElementById('kgPanelDesc');
+      const r = document.getElementById('kgPanelRels');
+      if (t) t.textContent = data.type;
+      if (h) h.textContent = data.title;
+      if (d) d.textContent = data.desc;
+      if (r) r.innerHTML = data.rels.map((txt) => `<div class="kg-rel">${txt}</div>`).join('');
+    });
+  });
+
+  // Interactive Product Showcase tabs
+  const showData = {
+    workspace: { url: 'researchgraph-ai.vercel.app/app/workspace', title: 'Personal Research Workspace', desc: 'Organize imported papers and private PDFs in isolated folders with reading statuses, notes, checksum deduplication, and safe metadata repair previews.', rows: [['Core Literature · Active Folder', 'Isolated'], ['Uploaded PDF · DOI Verified', 'Indexed'], ['Metadata Repair Preview', 'Safe In-Place']] },
+    discovery: { url: 'researchgraph-ai.vercel.app/app/search', title: 'Academic Paper Discovery', desc: 'Search scholarly publications across OpenAlex and arXiv with normalized DOI handling and one-click saving into your private library.', rows: [['OpenAlex Work Search', 'REST API'], ['arXiv Atom & DOI Resolution', 'Direct'], ['Duplicate Identity Protection', 'Canonical']] },
+    assistant: { url: 'researchgraph-ai.vercel.app/app/chat', title: 'Evidence-Grounded Assistant', desc: 'Ask focused or multi-paper questions across selected documents and inspect supporting source passages with page and section citations.', rows: [['Semantic Context Retrieval', 'pgvector'], ['Gemini Grounded Synthesis', 'Cited'], ['Persistent Chat Sessions', 'Scoped']] },
+    graph: { url: 'researchgraph-ai.vercel.app/app/graph', title: 'Interactive Knowledge Graph', desc: 'Explore extracted papers, authors, methods, datasets, and concepts connected by evidence-validated relationships.', rows: [['Entity & Relation Extraction', 'Validated'], ['Cross-Paper Concept Links', 'Interactive'], ['Safe Graph Rebuild', 'Versioned']] },
+    compare: { url: 'researchgraph-ai.vercel.app/app/compare', title: 'Cross-Paper Comparison', desc: 'Compare selected workspace papers side by side across objectives, methodologies, datasets, results, and shared concepts.', rows: [['Explicit Paper Selection', 'Persisted'], ['Grounded Cell Citations', 'Per-Paper'], ['Shared Concept Summary', 'Graph-Backed']] },
+    review: { url: 'researchgraph-ai.vercel.app/app/literature', title: 'Literature Review Workspace', desc: 'Synthesize structured sections from your selected workspace papers with traceable citations and exportable notes.', rows: [['Structured Review Drafts', 'User-Scoped'], ['Source Provenance Links', 'Verified'], ['Markdown & BibTeX Export', 'Built-in']] },
+  };
+  document.querySelectorAll('.show-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-show') || 'workspace';
+      const item = showData[key] || showData.workspace;
+      document.querySelectorAll('.show-tab').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      const u = document.getElementById('showUrl');
+      const h = document.getElementById('showTitle');
+      const d = document.getElementById('showDesc');
+      const m = document.getElementById('showMock');
+      if (u) u.textContent = item.url;
+      if (h) h.textContent = item.title;
+      if (d) d.textContent = item.desc;
+      if (m) m.innerHTML = item.rows.map(([label, badge]) => `<div class="show-row"><span>${label}</span><span class="show-chip">${badge}</span></div>`).join('');
+    });
+  });
+
+  // Active nav section tracking on scroll
+  const navLinks = Array.from(document.querySelectorAll('header nav a[href^="#"]'));
+  if ('IntersectionObserver' in window && navLinks.length) {
+    const secObs = new IntersectionObserver((entries) => {
+      entries.forEach((en) => {
+        if (!en.isIntersecting) return;
+        const id = '#' + en.target.id;
+        navLinks.forEach((a) => a.classList.toggle('active', a.getAttribute('href') === id));
+      });
+    }, { rootMargin: '-35% 0px -55% 0px' });
+    navLinks.forEach((a) => {
+      const el = document.querySelector(a.getAttribute('href'));
+      if (el) secObs.observe(el);
     });
   }
 });
