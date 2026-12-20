@@ -1089,7 +1089,6 @@ function loop(){
   halo.material.opacity=0.16+flash*0.18;
   atmoMat.uniforms.k.value=0.72+flash*0.22;
   flash*=0.9;
-  if(typeof rgElegantRings!=='undefined'){rgElegantRings.forEach(o=>{o.m.rotation.z+=o.spd*dt;});}
 
   paperUpdate(dt,t);
   birdUpdate(dt,t);
@@ -1159,19 +1158,6 @@ layout();
 S.traverse(o=>{
   const m=o.material;
   if(m&&m.isMeshStandardMaterial&&m.envMapIntensity===1)m.envMapIntensity=0.7;
-});
-const rgElegantRings=[
-  {r:RG*1.46,rx:1.28,rz:0.18,color:0x38bdf8,op:0.22,spd:0.012},
-  {r:RG*1.74,rx:1.42,rz:-0.32,color:0x60a5fa,op:0.17,spd:-0.008},
-  {r:RG*2.04,rx:1.18,rz:0.46,color:0x8b5cf6,op:0.14,spd:0.006},
-].map(cfg=>{
-  const rm=new T.Mesh(
-    new T.TorusGeometry(cfg.r,0.022,12,160),
-    new T.MeshBasicMaterial({color:cfg.color,transparent:true,opacity:cfg.op,depthWrite:false})
-  );
-  rm.rotation.set(cfg.rx,0,cfg.rz);
-  G.add(rm);
-  return {m:rm,spd:cfg.spd};
 });
 window.__rg={S,C,B,U,papers,planets,bird,ufo,G,V,get merged(){return merged;},loop,step:loop};
 loop();
