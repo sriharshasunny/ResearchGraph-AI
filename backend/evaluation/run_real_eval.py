@@ -80,34 +80,77 @@ def inspect_real_corpus_readiness(
 
 
 def _download_manifest_pdfs_to_temp(manifest_path: Path = MANIFEST_PATH) -> tuple[Path, list[dict[str, Any]]]:
-    """Download manifest open-access PDFs to a temporary directory outside Git."""
+    """Download manifest open-access PDFs to a temporary directory outside Git.
+
+    Always removes the temporary directory if any download or checksum check fails.
+    """
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     temp_dir = Path(tempfile.mkdtemp(prefix="rg_real_eval_"))
     staged: list[dict[str, Any]] = []
-    for entry in manifest.get("papers") or []:
-        pkey = str(entry.get("paper_key") or "")
-        pdf_url = str(entry.get("pdf_url") or "").strip()
-        if not pdf_url.startswith("https://"):
-            raise ValueError(f"{pkey}: pdf_url must be HTTPS.")
-        out_path = temp_dir / f"{pkey}.pdf"
-        req = urllib.request.Request(pdf_url, headers={"User-Agent": "ResearchGraph-AI-Eval/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as response:
-            data = response.read()
-        out_path.write_bytes(data)
-        sha = hashlib.sha256(data).hexdigest()
-        expected_sha = entry.get("pdf_sha256")
-        if expected_sha and expected_sha != sha:
-            raise ValueError(f"{pkey}: SHA-256 mismatch (expected={expected_sha}, actual={sha}).")
-        staged.append(
-            {
-                "paper_key": pkey,
-                "title": entry.get("title") or pkey,
-                "path": str(out_path),
-                "bytes": len(data),
-                "sha256": sha,
-            }
-        )
+    try:
+        for entry in manifest.get("papers") or []:
+            pkey = str(entry.get("paper_key") or "")
+            pdf_url = str(entry.get("pdf_url") or "").strip()
+            if not pdf_url.startswith("https://"):
+                raise ValueError(f"{pkey}: pdf_url must be HTTPS.")
+            out_path = temp_dir / f"{pkey}.pdf"
+            req = urllib.request.Request(pdf_url, headers={"User-Agent": "ResearchGraph-AI-Eval/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                data = response.read()
+            out_path.write_bytes(data)
+            sha = hashlib.sha256(data).hexdigest()
+            expected_sha = entry.get("pdf_sha256")
+            if expected_sha and expected_sha != sha:
+                raise ValueError(f"{pkey}: SHA-256 mismatch (expected={expected_sha}, actual={sha}).")
+            staged.append(
+                {
+                    "paper_key": pkey,
+                    "title": entry.get("title") or pkey,
+                    "path": str(out_path),
+                    "bytes": len(data),
+                    "sha256": sha,
+                    "checksum_verified": True,
+                }
+            )
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
     return temp_dir, staged
+
+
+def _build_readiness_from_staged(
+    staged: list[dict[str, Any]],
+    *,
+    manifest_path: Path = MANIFEST_PATH,
+    gold_path: Path = GOLD_PATH,
+    downloaded_to_temp: bool = False,
+) -> dict[str, Any]:
+    """Compute corpus readiness from already-staged, checksum-verified entries."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    gold = json.loads(gold_path.read_text(encoding="utf-8"))
+    papers = manifest.get("papers") or []
+    staged_keys = {str(item.get("paper_key") or "") for item in staged}
+    blockers: list[str] = []
+    for entry in papers:
+        pkey = str(entry.get("paper_key") or "")
+        if pkey not in staged_keys:
+            blockers.append(
+                f"{pkey}: PDF not locally staged (source_url={entry.get('source_url')})."
+            )
+    has_emb_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    if not has_emb_key:
+        blockers.append("GEMINI_API_KEY is not configured in environment.")
+    return {
+        "dataset_version": manifest.get("dataset_version"),
+        "manifest_paper_count": len(papers),
+        "staged_pdf_count": len(staged),
+        "checksum_verified_count": sum(1 for item in staged if item.get("checksum_verified", True)),
+        "gold_query_count": len(gold.get("queries") or []),
+        "downloaded_to_temp": downloaded_to_temp,
+        "ready_for_full_real_eval": bool(staged) and len(staged) == len(papers) and has_emb_key,
+        "staged": staged,
+        "blockers": blockers,
+    }
 
 
 def run_real_extraction_smoke(staged_papers: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -309,9 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.download:
             temp_dir, staged = _download_manifest_pdfs_to_temp()
-            readiness = inspect_real_corpus_readiness()
-            readiness["staged_pdf_count"] = len(staged)
-            readiness["downloaded_to_temp"] = True
+            readiness = _build_readiness_from_staged(staged, downloaded_to_temp=True)
         else:
             readiness = inspect_real_corpus_readiness()
             staged = readiness["staged"]
