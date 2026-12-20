@@ -216,8 +216,45 @@ def run_real_extraction_smoke(staged_papers: list[dict[str, Any]]) -> list[dict[
     return results
 
 
+def _verify_citations_against_chunks(
+    citations: list[dict[str, Any]],
+    retrieved_chunk_ids: set[str],
+) -> dict[str, Any]:
+    """Verify every returned RAG citation references an actually retrieved chunk ID."""
+    if not citations:
+        return {"verified": False, "citation_count": 0, "matched_count": 0, "unmatched_chunk_ids": []}
+    matched = 0
+    unmatched: list[str] = []
+    for cit in citations:
+        cid = str(cit.get("chunk_id") or "").strip()
+        if cid and cid in retrieved_chunk_ids:
+            matched += 1
+        else:
+            unmatched.append(cid or "<missing>")
+    return {
+        "verified": len(unmatched) == 0 and matched > 0,
+        "citation_count": len(citations),
+        "matched_count": matched,
+        "unmatched_chunk_ids": unmatched,
+    }
+
+
+def _evaluate_exit_code(full_eval: dict[str, Any]) -> int:
+    """Return 0 only when every mandatory stage PASSED and cleanup_errors is empty."""
+    stages = full_eval.get("stages") or {}
+    cleanup_errors = full_eval.get("cleanup_errors") or []
+    if cleanup_errors:
+        return 1
+    if not stages:
+        return 1
+    for info in stages.values():
+        if str(info.get("status") or "").upper() != "PASSED":
+            return 1
+    return 0
+
+
 def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
-    """Execute available real pipeline stages honestly; mark unconfigured stages BLOCKED."""
+    """Execute real production pipeline stages honestly; require all live creds for staging writes."""
     stages: dict[str, Any] = {}
     per_paper: list[dict[str, Any]] = []
 
@@ -252,17 +289,25 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
             "cleanup_errors": [],
         }
 
-    # Resolve real authenticated staging owner when live staging persistence is requested.
-    live_staging_ready = has_gemini and has_staging_pg and has_staging_auth
+    # All four live credential sets are mandatory before any persistent staging write.
+    live_staging_ready = has_gemini and has_staging_pg and has_staging_auth and has_neo4j
     staging_owner_id: str | None = None
     collection: Any = None
+    neo4j_driver: Any = None
     cleanup_errors: list[str] = []
-    created_paper_ids: list[str] = []
+    created_records: list[dict[str, str]] = []
+    staging_url = ""
+    staging_key = ""
+    jwt_a = ""
+
     if live_staging_ready:
         from backend import paper_identity, postgres_status_store, staging_preflight
         from backend.auth import verify_access_token
         from backend.identifiers import normalize_doi
         from backend.postgres_vector_store import PostgresVectorCollection
+
+        if any(item.get("checksum_verified") is not True for item in staged_papers):
+            raise RuntimeError("Refusing live evaluation: one or more PDFs lack SHA-256 verification.")
 
         target = staging_preflight.verify_non_production_staging_target(
             require_allowlist=True,
@@ -276,6 +321,11 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
         staging_key = os.environ["TEST_SUPABASE_PUBLISHABLE_KEY"].strip()
         jwt_a = os.environ["TEST_SUPABASE_USER_A_JWT"].strip()
         staging_owner_id = str(verify_access_token(jwt_a))
+        os.environ["NEO4J_URI"] = os.environ["TEST_NEO4J_URI"].strip()
+        os.environ["NEO4J_USERNAME"] = os.environ["TEST_NEO4J_USER"].strip()
+        os.environ["NEO4J_PASSWORD"] = os.environ["TEST_NEO4J_PASSWORD"].strip()
+        neo4j_driver = pipeline._neo4j_driver()
+        neo4j_driver.verify_connectivity()
         collection = PostgresVectorCollection(
             embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
             or "gemini-embedding-001",
@@ -283,10 +333,6 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
             schema_version="8c3.v1",
         )
         collection.heartbeat()
-    else:
-        staging_url = ""
-        staging_key = ""
-        jwt_a = ""
 
     import uuid as _uuid
     import requests as _requests
@@ -320,9 +366,12 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                 "embeddings": {"status": "BLOCKED", "count": 0, "reason": "GEMINI_API_KEY not configured."},
                 "vector_storage_and_retrieval": {
                     "status": "BLOCKED",
-                    "reason": "Requires GEMINI_API_KEY, TEST_POSTGRES_DSN, RG_STAGING_PROJECT_ALLOWLIST, and staging Auth.",
+                    "reason": "Requires GEMINI_API_KEY, TEST_POSTGRES_DSN, RG_STAGING_PROJECT_ALLOWLIST, staging Auth, and Neo4j.",
                 },
                 "graph_extraction": {"status": "BLOCKED", "entities": 0, "relations": 0},
+                "neo4j_persistence": {"status": "BLOCKED"},
+                "rag_qa": {"status": "BLOCKED"},
+                "workflow": {"status": "BLOCKED"},
             }
 
             vecs: list[list[float]] = []
@@ -349,69 +398,6 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         "error_type": type(exc).__name__,
                     }
 
-            # Live staging pgvector persistence + real semantic retrieval using authenticated owner
-            if live_staging_ready and collection is not None and provider is not None and paper_result["embeddings"]["status"] == "PASSED":
-                gen_id = f"gen-real-eval-{pkey}-{run_tag}"
-                try:
-                    doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
-                    created = paper_identity.resolve_or_create_paper(
-                        access_token=jwt_a,
-                        identifiers=[doi],
-                        paper=paper_identity.PaperMetadataInput(
-                            title=str(item.get("title") or pkey),
-                            source_provider="manual_upload",
-                        ),
-                    )
-                    pid = str(created.paper_id)
-                    created_paper_ids.append(pid)
-                    ids = [f"{active_owner_id}:{pid}:{gen_id}:c{i}" for i in range(len(sample_texts))]
-                    metas = [
-                        {
-                            "owner_id": active_owner_id,
-                            "paper_uuid": pid,
-                            "paper_id": pid,
-                            "generation_id": gen_id,
-                            "generation_seq": 1,
-                            "chunk_id": f"c{i}",
-                            "chunk_index": i,
-                            "embedding_model": collection.embedding_model,
-                            "embedding_dimension": 768,
-                            "chunker_version": "section.v1",
-                            "content_fingerprint": f"cf-{run_tag}",
-                            "text_fingerprint": f"tf-{run_tag}-{i}",
-                            "metadata_fingerprint": f"mf-{run_tag}",
-                            "title": str(item.get("title") or pkey),
-                        }
-                        for i in range(len(sample_texts))
-                    ]
-                    collection.upsert(ids=ids, documents=sample_texts, metadatas=metas, embeddings=vecs)
-                    q_vec = provider.embed(
-                        [f"What is the main method and contribution of {item.get('title') or pkey}?"],
-                        task_type="RETRIEVAL_QUERY",
-                        expected_dimension=768,
-                    )[0]
-                    hits = collection.query(
-                        query_embeddings=[q_vec],
-                        n_results=3,
-                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": gen_id}]},
-                        include=["documents", "metadatas", "distances"],
-                    )
-                    returned_ids = hits["ids"][0] if hits.get("ids") else []
-                    paper_result["vector_storage_and_retrieval"] = {
-                        "status": "PASSED" if len(returned_ids) > 0 else "FAILED",
-                        "stored_count": len(ids),
-                        "retrieved_count": len(returned_ids),
-                        "generation_id": gen_id,
-                    }
-                    collection.delete(
-                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": gen_id}]}
-                    )
-                except Exception as exc:
-                    paper_result["vector_storage_and_retrieval"] = {
-                        "status": "FAILED",
-                        "error_type": type(exc).__name__,
-                    }
-
             if has_gemini:
                 try:
                     entities, relations, diagnostics = pipeline.extract_graph_with_diagnostics(metadata, chunks)
@@ -422,6 +408,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         "diagnostics": diagnostics,
                     }
                 except Exception as exc:
+                    entities, relations = [], []
                     paper_result["graph_extraction"] = {
                         "status": "FAILED",
                         "entities": 0,
@@ -429,11 +416,134 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         "error_type": type(exc).__name__,
                     }
             else:
+                entities, relations = [], []
                 paper_result["graph_extraction"]["reason"] = "GEMINI_API_KEY not configured."
+
+            if live_staging_ready and collection is not None and provider is not None and neo4j_driver is not None:
+                if paper_result["embeddings"]["status"] == "PASSED" and paper_result["graph_extraction"]["status"] == "PASSED":
+                    vec_gen_id = f"gen-eval-vec-{pkey}-{run_tag}"
+                    graph_gen_id = f"gen-eval-graph-{pkey}-{run_tag}"
+                    try:
+                        doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
+                        created = paper_identity.resolve_or_create_paper(
+                            access_token=jwt_a,
+                            identifiers=[doi],
+                            paper=paper_identity.PaperMetadataInput(
+                                title=str(item.get("title") or pkey),
+                                source_provider="manual_upload",
+                            ),
+                        )
+                        pid = str(created.paper_id)
+                        created_records.append(
+                            {"paper_id": pid, "vec_gen_id": vec_gen_id, "graph_gen_id": graph_gen_id}
+                        )
+                        chunk_ids = [f"c{i}" for i in range(len(sample_texts))]
+                        ids = [f"{active_owner_id}:{pid}:{vec_gen_id}:{cid}" for cid in chunk_ids]
+                        metas = [
+                            {
+                                "owner_id": active_owner_id,
+                                "paper_uuid": pid,
+                                "paper_id": pid,
+                                "generation_id": vec_gen_id,
+                                "generation_seq": 1,
+                                "chunk_id": cid,
+                                "chunk_index": i,
+                                "embedding_model": collection.embedding_model,
+                                "embedding_dimension": 768,
+                                "chunker_version": "section.v1",
+                                "content_fingerprint": f"cf-{run_tag}",
+                                "text_fingerprint": f"tf-{run_tag}-{i}",
+                                "metadata_fingerprint": f"mf-{run_tag}",
+                                "title": str(item.get("title") or pkey),
+                            }
+                            for i, cid in enumerate(chunk_ids)
+                        ]
+                        collection.upsert(ids=ids, documents=sample_texts, metadatas=metas, embeddings=vecs)
+
+                        # Real semantic retrieval (vectors stay live until AFTER RAG completes)
+                        q_text = f"What is the main method and contribution of {item.get('title') or pkey}?"
+                        q_vec = provider.embed([q_text], task_type="RETRIEVAL_QUERY", expected_dimension=768)[0]
+                        hits = collection.query(
+                            query_embeddings=[q_vec],
+                            n_results=5,
+                            where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": vec_gen_id}]},
+                            include=["documents", "metadatas", "distances"],
+                        )
+                        returned_ids = hits["ids"][0] if hits.get("ids") else []
+                        retrieved_chunk_ids = {
+                            str((m or {}).get("chunk_id") or "")
+                            for m in ((hits.get("metadatas") or [[]])[0])
+                        }
+                        paper_result["vector_storage_and_retrieval"] = {
+                            "status": "PASSED" if len(returned_ids) > 0 else "FAILED",
+                            "stored_count": len(ids),
+                            "retrieved_count": len(returned_ids),
+                            "generation_id": vec_gen_id,
+                        }
+
+                        # Real Neo4j canonical graph persistence using unique generation_id
+                        paper_meta = {**metadata, "id": pid, "paper_uuid": pid}
+                        graph_stats = pipeline._write_canonical_graph(
+                            active_owner_id,
+                            pid,
+                            paper_meta,
+                            chunks,
+                            entities,
+                            relations,
+                            generation_id=graph_gen_id,
+                            generation_seq=1,
+                            source_vector_generation_id=vec_gen_id,
+                            driver=neo4j_driver,
+                        )
+                        paper_result["neo4j_persistence"] = {
+                            "status": "PASSED",
+                            "generation_id": graph_gen_id,
+                            "stats": graph_stats,
+                        }
+
+                        # Real production RAG answer generation and citation verification
+                        rag_resp = pipeline.query_research(active_owner_id, q_text, paper_ids=[pid])
+                        citations = list(rag_resp.get("citations") or [])
+                        prov = _verify_citations_against_chunks(citations, retrieved_chunk_ids)
+                        paper_result["rag_qa"] = {
+                            "status": "PASSED" if prov["verified"] and str(rag_resp.get("answer") or "").strip() else "FAILED",
+                            "answer_type": rag_resp.get("answer_type"),
+                            "provenance": prov,
+                        }
+
+                        all_ok = (
+                            paper_result["vector_storage_and_retrieval"]["status"] == "PASSED"
+                            and paper_result["neo4j_persistence"]["status"] == "PASSED"
+                            and paper_result["rag_qa"]["status"] == "PASSED"
+                        )
+                        paper_result["workflow"] = {"status": "PASSED" if all_ok else "FAILED"}
+                    except Exception as exc:
+                        paper_result["workflow"] = {"status": "FAILED", "error_type": type(exc).__name__}
 
             per_paper.append(paper_result)
     finally:
-        for pid in created_paper_ids:
+        # Clean ONLY records created by the current run; report every failure explicitly.
+        for rec in created_records:
+            pid = rec["paper_id"]
+            if neo4j_driver is not None:
+                try:
+                    pipeline._delete_graph_generation_in_neo4j(
+                        neo4j_driver, active_owner_id, pid, rec["graph_gen_id"]
+                    )
+                except Exception as exc:
+                    cleanup_errors.append(f"Neo4j cleanup {rec['graph_gen_id']}: {type(exc).__name__}.")
+            if collection is not None:
+                try:
+                    collection.delete(
+                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
+                    )
+                    rem = collection.get(
+                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
+                    )
+                    if rem.get("ids"):
+                        cleanup_errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {rec['vec_gen_id']}.")
+                except Exception as exc:
+                    cleanup_errors.append(f"pgvector cleanup {rec['vec_gen_id']}: {type(exc).__name__}.")
             try:
                 res = _requests.delete(
                     f"{staging_url}/rest/v1/papers",
@@ -448,6 +558,14 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
         if live_staging_ready:
             postgres_status_store.close_pool()
 
+    def _agg(field: str, missing_reason: str) -> dict[str, Any]:
+        statuses = [str(p[field]["status"]) for p in per_paper]
+        if all(s == "PASSED" for s in statuses):
+            return {"status": "PASSED"}
+        if any(s == "FAILED" for s in statuses):
+            return {"status": "FAILED"}
+        return {"status": "BLOCKED", "reason": missing_reason}
+
     stages["pdf_extraction_and_chunking"] = {"status": "PASSED", "total_chunks": extracted_all}
     stages["gemini_embeddings_768d"] = (
         {"status": "PASSED", "total_embeddings": embedded_all, "dimension": 768}
@@ -458,40 +576,23 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
             else {"status": "FAILED", "total_embeddings": embedded_all}
         )
     )
-    stages["vector_storage_and_retrieval"] = (
-        {"status": "PASSED"}
-        if live_staging_ready and all(p["vector_storage_and_retrieval"]["status"] == "PASSED" for p in per_paper)
-        else (
-            {"status": "BLOCKED", "reason": "Requires GEMINI_API_KEY, TEST_POSTGRES_DSN, RG_STAGING_PROJECT_ALLOWLIST, and staging Auth."}
-            if not live_staging_ready
-            else {"status": "FAILED"}
-        )
+    stages["graph_extraction"] = _agg("graph_extraction", "GEMINI_API_KEY is not configured.")
+    stages["vector_storage_and_retrieval"] = _agg(
+        "vector_storage_and_retrieval",
+        "Requires GEMINI_API_KEY, TEST_POSTGRES_DSN, RG_STAGING_PROJECT_ALLOWLIST, staging Auth, and Neo4j.",
     )
-    stages["graph_extraction"] = (
-        {"status": "PASSED"}
-        if has_gemini and all(p["graph_extraction"]["status"] == "PASSED" for p in per_paper)
-        else (
-            {"status": "BLOCKED", "reason": "GEMINI_API_KEY is not configured."}
-            if not has_gemini
-            else {"status": "FAILED"}
-        )
+    stages["neo4j_persistence_and_consistency"] = _agg(
+        "neo4j_persistence",
+        "Requires TEST_NEO4J_URI, TEST_NEO4J_USER, TEST_NEO4J_PASSWORD, and full live staging config.",
     )
-    stages["rag_qa_and_provenance"] = {
-        "status": "BLOCKED",
-        "reason": "Requires GEMINI_API_KEY and live non-production pgvector retrieval with workspace-scoped query_research().",
-    }
-    stages["neo4j_persistence_and_consistency"] = {
-        "status": "BLOCKED",
-        "reason": (
-            "TEST_NEO4J_URI, TEST_NEO4J_USER, and TEST_NEO4J_PASSWORD are not configured."
-            if not has_neo4j
-            else "Verified separately by test_live_staging_neo4j_connectivity_and_constraints."
-        ),
-    }
-    stages["workflow_evaluation"] = {
-        "status": "BLOCKED",
-        "reason": "Requires live staging RAG Q&A, Neo4j persistence, and GEMINI_API_KEY together.",
-    }
+    stages["rag_qa_and_provenance"] = _agg(
+        "rag_qa",
+        "Requires full live staging config (Gemini, pgvector, Auth, Neo4j).",
+    )
+    stages["workflow_evaluation"] = _agg(
+        "workflow",
+        "Requires full live staging config (Gemini, pgvector, Auth, Neo4j).",
+    )
     return {"stages": stages, "per_paper": per_paper, "cleanup_errors": cleanup_errors}
 
 
@@ -505,11 +606,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Execute available production pipeline stages and report BLOCKED honestly for missing credentials.",
+        help="Execute full production pipeline stages; exits non-zero if any stage is BLOCKED/FAILED or cleanup fails.",
     )
     args = parser.parse_args(argv)
 
     temp_dir: Path | None = None
+    exit_code = 0
     try:
         if args.download:
             temp_dir, staged = _download_manifest_pdfs_to_temp()
@@ -524,14 +626,16 @@ def main(argv: list[str] | None = None) -> int:
             "extraction_smoke": [],
         }
         if args.full:
-            report["full_evaluation"] = run_full_real_eval(staged)
+            full_eval = run_full_real_eval(staged)
+            report["full_evaluation"] = full_eval
+            exit_code = _evaluate_exit_code(full_eval)
         elif staged:
             report["extraction_smoke"] = run_real_extraction_smoke(staged)
         print(json.dumps(report, indent=2))
     finally:
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

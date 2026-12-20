@@ -178,3 +178,70 @@ def test_run_full_real_eval_marks_unconfigured_live_stages_blocked(monkeypatch):
     res = run_real_eval.run_full_real_eval([])
     for stage_name, info in res["stages"].items():
         assert info["status"] == "BLOCKED", f"{stage_name} must be BLOCKED when unconfigured"
+    assert run_real_eval._evaluate_exit_code(res) == 1
+
+
+def test_verify_citations_against_retrieved_chunks():
+    ok = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0"}, {"chunk_id": "c2"}],
+        {"c0", "c1", "c2"},
+    )
+    assert ok == {"verified": True, "citation_count": 2, "matched_count": 2, "unmatched_chunk_ids": []}
+
+    bad = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0"}, {"chunk_id": "fabricated-99"}],
+        {"c0", "c1"},
+    )
+    assert bad["verified"] is False
+    assert bad["matched_count"] == 1
+    assert bad["unmatched_chunk_ids"] == ["fabricated-99"]
+
+    empty = run_real_eval._verify_citations_against_chunks([], {"c0"})
+    assert empty["verified"] is False
+    assert empty["citation_count"] == 0
+
+
+def test_evaluate_exit_code_enforces_all_passed_and_no_cleanup_errors():
+    all_passed = {
+        "stages": {
+            "pdf_extraction_and_chunking": {"status": "PASSED"},
+            "rag_qa_and_provenance": {"status": "PASSED"},
+            "neo4j_persistence_and_consistency": {"status": "PASSED"},
+        },
+        "cleanup_errors": [],
+    }
+    assert run_real_eval._evaluate_exit_code(all_passed) == 0
+
+    with_cleanup_err = {**all_passed, "cleanup_errors": ["pgvector cleanup left 2 rows"]}
+    assert run_real_eval._evaluate_exit_code(with_cleanup_err) == 1
+
+    with_blocked = {
+        "stages": {**all_passed["stages"], "workflow_evaluation": {"status": "BLOCKED"}},
+        "cleanup_errors": [],
+    }
+    assert run_real_eval._evaluate_exit_code(with_blocked) == 1
+
+    with_failed = {
+        "stages": {**all_passed["stages"], "workflow_evaluation": {"status": "FAILED"}},
+        "cleanup_errors": [],
+    }
+    assert run_real_eval._evaluate_exit_code(with_failed) == 1
+
+
+def test_cli_full_mode_exits_nonzero_when_stages_blocked(monkeypatch):
+    monkeypatch.setattr(
+        run_real_eval,
+        "inspect_real_corpus_readiness",
+        lambda: {
+            "dataset_version": "test.v1",
+            "manifest_paper_count": 3,
+            "staged_pdf_count": 0,
+            "checksum_verified_count": 0,
+            "gold_query_count": 2,
+            "downloaded_to_temp": False,
+            "ready_for_full_real_eval": False,
+            "staged": [],
+            "blockers": ["No PDFs staged."],
+        },
+    )
+    assert run_real_eval.main(["--full"]) == 1
