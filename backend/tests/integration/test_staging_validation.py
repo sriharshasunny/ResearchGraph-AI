@@ -745,26 +745,58 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         )
         assert got_fail["ids"] == []
 
-        # 3b. Real PostgreSQL transaction rollback inside write_transaction()
+        # 3b. Genuine PostgreSQL UniqueViolation mid-batch through PostgresVectorCollection.upsert()
+        # Row 0 & Row 1 pass all Python validation and insert into gen_failed.
+        # Row 2 uses a distinct PK (gen_failed, 'dup_record') so ON CONFLICT (owner_id, paper_uuid,
+        # generation_id, chunk_id) does NOT match, but reuses single_id (already owned by
+        # gen_published:c0) which triggers PostgreSQL's UNIQUE constraint on record_id.
+        import psycopg
+
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            collection.upsert(
+                ids=[
+                    f"{owner_a}:{paper_id}:{gen_failed}:ok0",
+                    f"{owner_a}:{paper_id}:{gen_failed}:ok1",
+                    single_id,
+                ],
+                documents=[
+                    "Must roll back row 0.",
+                    "Must roll back row 1.",
+                    "Triggers genuine Postgres UNIQUE(record_id) violation.",
+                ],
+                metadatas=[
+                    _meta(paper_id, gen_failed, 2, "ok0", 0),
+                    _meta(paper_id, gen_failed, 2, "ok1", 1),
+                    _meta(paper_id, gen_failed, 2, "dup_record", 2),
+                ],
+                embeddings=[_vec(0), _vec(1), _vec(2)],
+            )
+        got_constraint_fail = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_failed}]},
+        )
+        assert got_constraint_fail["ids"] == []
+
+        # 3c. Explicit SQL transaction rollback inside write_transaction() using exact migration columns
         from backend import postgres_status_store as _pg_db
         with pytest.raises(RuntimeError, match="forced mid-batch rollback"):
             with _pg_db.write_transaction() as tx:
                 tx.execute(
                     "INSERT INTO app_private.paper_chunks ("
-                    "record_id, owner_id, paper_id, generation_id, generation_seq, chunk_id, chunk_index, "
-                    "document, metadata, embedding, embedding_model, embedding_dimension, chunker_version, "
-                    "content_fingerprint, text_fingerprint, metadata_fingerprint"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::extensions.vector(768), ?, ?, ?, ?, ?, ?)",
+                    "owner_id, paper_uuid, generation_id, generation_seq, record_id, chunk_id, "
+                    "chunk_index, content, embedding, embedding_model, embedding_dimension, chunker_version, "
+                    "content_fingerprint, text_fingerprint, metadata_fingerprint, metadata"
+                    ") VALUES ("
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?::extensions.vector, ?, ?, ?, ?, ?, ?, ?::jsonb"
+                    ")",
                     (
-                        f"{owner_a}:{paper_id}:{gen_failed}:txrow",
                         owner_a,
                         paper_id,
                         gen_failed,
                         2,
+                        f"{owner_a}:{paper_id}:{gen_failed}:txrow",
                         "txrow",
                         0,
                         "Should roll back.",
-                        '{"section":"Rollback","page":1}',
                         "[" + ",".join(str(x) for x in _vec(0)) + "]",
                         "gemini-embedding-001",
                         768,
@@ -772,6 +804,7 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
                         f"cf-{run_tag}",
                         f"tf-{run_tag}-tx",
                         f"mf-{run_tag}",
+                        '{"section":"Rollback","page":1}',
                     ),
                 )
                 raise RuntimeError("forced mid-batch rollback")
@@ -780,11 +813,16 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         )
         assert got_tx_fail["ids"] == []
 
-        # 4. Published generation remains completely intact after failed batch
+        # 4. Published generation remains completely intact with original content & metadata
         got_pub_after = collection.get(
             where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_published}]},
+            include=["documents", "metadatas"],
         )
         assert sorted(got_pub_after["ids"]) == sorted(batch_ids)
+        after_by_id = dict(zip(got_pub_after["ids"], zip(got_pub_after["documents"], got_pub_after["metadatas"])))
+        assert after_by_id[single_id][0] == "Updated c0 chunk."
+        assert after_by_id[single_id][1]["section"] == "Introduction"
+        assert after_by_id[single_id][1]["page"] == 2
 
         # 5. Large batch (60 rows) + two-owner isolation
         large_n = 60
