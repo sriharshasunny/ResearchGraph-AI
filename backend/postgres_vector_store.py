@@ -291,8 +291,11 @@ class PostgresVectorCollection:
             ))
 
         with database.write_transaction() as connection:
-            for row in prepared:
-                connection.execute(statement, row)
+            if hasattr(connection, "executemany") and len(prepared) > 1:
+                connection.executemany(statement, prepared)
+            else:
+                for row in prepared:
+                    connection.execute(statement, row)
 
     def query(
         self,
@@ -398,16 +401,14 @@ class PostgresVectorCollection:
                 "WHERE attrelid = 'app_private.paper_chunks'::regclass AND attname = 'embedding' "
                 "AND NOT attisdropped) AS embedding_type"
             ).fetchone()
-        if not row or not row["vector_version"] or not row["chunks_table"]:
-            raise PgVectorStoreError(
-                "Supabase pgvector is not ready. Apply the pgvector extension and paper_chunks schema migration."
-            )
-        if row["embedding_type"] != "vector(768)":
-            raise PgVectorStoreError(
-                f"Supabase paper_chunks embedding type is {row['embedding_type']!r}; expected vector(768)."
-            )
-
-        with database.readonly_connection() as connection:
+            if not row or not row["vector_version"] or not row["chunks_table"]:
+                raise PgVectorStoreError(
+                    "Supabase pgvector is not ready. Apply the pgvector extension and paper_chunks schema migration."
+                )
+            if row["embedding_type"] != "vector(768)":
+                raise PgVectorStoreError(
+                    f"Supabase paper_chunks embedding type is {row['embedding_type']!r}; expected vector(768)."
+                )
             privilege = connection.execute(
                 "SELECT has_table_privilege(current_user, 'app_private.paper_chunks', 'SELECT') "
                 "AS can_select, has_schema_privilege(current_user, 'app_private', 'USAGE') "

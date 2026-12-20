@@ -1490,12 +1490,17 @@ def _arxiv_metadata(value: str) -> dict[str, Any] | None:
     if not arxiv_id:
         return None
     _, input_arxiv_doi = _arxiv_doi_from_value(value)
+    response = None
     try:
         response = _session().get(ARXIV_API, params={"id_list": arxiv_id}, timeout=(5, 30))
         response.raise_for_status()
         root = ET.fromstring(response.text)
     except (requests.RequestException, ET.ParseError) as exc:
         raise PipelineError("arXiv metadata could not be retrieved.") from exc
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            close_fn()
     ns = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
     entry = root.find("a:entry", ns)
     if entry is None or entry.findtext("a:id", default="", namespaces=ns).endswith("/api/errors"):

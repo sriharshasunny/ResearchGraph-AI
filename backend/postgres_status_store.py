@@ -31,6 +31,10 @@ def _pool():
                 conninfo=dsn,
                 min_size=1,
                 max_size=max(1, int(os.getenv("RG_STATUS_DB_POOL_SIZE", "8"))),
+                timeout=float(os.getenv("RG_STATUS_DB_POOL_TIMEOUT_SECONDS", "10")),
+                max_lifetime=1800.0,
+                max_idle=300.0,
+                check=ConnectionPool.check_connection,
                 kwargs={"prepare_threshold": None, "row_factory": dict_row},
                 open=True,
             )
@@ -106,6 +110,11 @@ class _CompatConnection:
             if not re.search(r"\bFOR\s+UPDATE\b", translated, re.I):
                 translated = translated.rstrip().rstrip(";") + " FOR UPDATE"
         return self._connection.execute(translated, params)
+
+    def executemany(self, sql: str, params_seq: Any) -> None:
+        translated = self._sql(sql)
+        with self._connection.cursor() as cursor:
+            cursor.executemany(translated, params_seq)
 
     def lock_keys(self, owner_id: str, paper_ids: list[str]) -> None:
         for paper_id in sorted(set(paper_ids)):

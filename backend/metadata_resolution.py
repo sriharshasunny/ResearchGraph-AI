@@ -214,13 +214,17 @@ def fetch_crossref_doi_metadata(
     url = f"{CROSSREF_API_BASE}/{quote(requested_doi, safe='')}"
     headers = {"Accept": "application/json", "User-Agent": DEFAULT_USER_AGENT}
     getter = http_get or _default_http_get
+    response = None
     try:
         response = getter(url, headers, float(timeout))
+        payload = _safe_json_from_response(response)
     except Exception as exc:
         logger.debug("Crossref DOI lookup failed for %s: %s", requested_doi, type(exc).__name__)
         return None
-
-    payload = _safe_json_from_response(response)
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            close_fn()
     if not payload:
         return None
     message = payload.get("message")
@@ -279,13 +283,17 @@ def fetch_openalex_doi_metadata(
     url = f"{OPENALEX_API_BASE}/{quote(doi_url, safe=':/')}"
     headers = {"Accept": "application/json", "User-Agent": DEFAULT_USER_AGENT}
     getter = http_get or _default_http_get
+    response = None
     try:
         response = getter(url, headers, float(timeout))
+        payload = _safe_json_from_response(response)
     except Exception as exc:
         logger.debug("OpenAlex DOI lookup failed for %s: %s", requested_doi, type(exc).__name__)
         return None
-
-    payload = _safe_json_from_response(response)
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            close_fn()
     if not payload:
         return None
 
