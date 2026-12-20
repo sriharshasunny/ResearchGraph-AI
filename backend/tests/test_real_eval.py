@@ -581,12 +581,19 @@ def test_retire_paper_generations_guards_pointers_and_preserves_sequences(monkey
     )
     assert retry_out["already_retired"] is True
 
-    # Retry is refused if an active pending generation conflict exists
-    stored[(owner, paper)]["pending_vector_generations"] = [{"generation_id": "vgen-NEW"}]
-    with pytest.raises(pipeline.PipelineError, match="Refusing idempotent retirement"):
-        pipeline.retire_paper_generations(
-            owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
-        )
+    # Retry is refused for each active pending conflict field without mutating state
+    for conflict_field, conflict_val in (
+        ("active_pending_vector_generation_id", "vgen-ACTIVE"),
+        ("active_pending_graph_generation_id", "ggen-ACTIVE"),
+        ("pending_vector_generations", [{"generation_id": "vgen-NEW"}]),
+        ("pending_graph_generations", [{"generation_id": "ggen-NEW"}]),
+    ):
+        stored[(owner, paper)][conflict_field] = conflict_val
+        with pytest.raises(pipeline.PipelineError, match="Refusing idempotent retirement"):
+            pipeline.retire_paper_generations(
+                owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
+            )
+        stored[(owner, paper)].pop(conflict_field, None)
 
 
 def test_reconcile_domain_generations_respects_target_allowlist(monkeypatch):
@@ -754,6 +761,84 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
     assert errs_ok == []
     assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
 
+    # 6. Two-attempt partial cleanup retry: vector already reclaimed on attempt 2 succeeds cleanly
+    events.clear()
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_vector_generations",
+        lambda *_a, **_k: {
+            "deleted_generations": [],
+            "already_reclaimed_generations": ["vgen-1"],
+            "skipped_generations": [],
+            "remaining_generations": [],
+        },
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reconcile_graph_generations",
+        lambda *_a, **_k: {
+            "deleted_generations": ["ggen-1"],
+            "already_reclaimed_generations": [],
+            "skipped_generations": [],
+            "remaining_generations": [],
+        },
+    )
+    errs_retry = run_real_eval._cleanup_eval_record(
+        rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+        staging_url="https://s", staging_key="k", jwt_a="j",
+        delete_status_fn=lambda *_a: events.append("status_delete"),
+        requests_mod=_FakeRequests(get_code=200, get_body=[]),
+    )
+    assert errs_retry == []
+    assert events == ["retire", "neo4j_delete_paper", "status_delete", "http_delete", "http_get"]
+
+
+def test_reconcile_domain_generations_reports_already_reclaimed_only_when_evidenced(monkeypatch):
+    from backend import pipeline
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+
+    # Evidenced: pointer cleared, generation absent remotely, listed in reclaimable_vector_generations
+    monkeypatch.setattr(
+        pipeline,
+        "get_ingestion_status",
+        lambda _o, _p: {
+            "vector_generation_seq": 2,
+            "vector_generation_id": None,
+            "reclaimable_vector_generations": [{"generation_id": "vgen-ev"}],
+        },
+    )
+    monkeypatch.setattr(pipeline, "_finalize_reclaimable_generation_tracking", lambda *_a, **_k: [])
+    res_ok = pipeline._reconcile_domain_generations(
+        owner, paper, "vector",
+        list_remote_fn=lambda: {},
+        delete_remote_fn=lambda _g: None,
+        grace_seconds=0,
+        target_generation_ids=["vgen-ev"],
+    )
+    assert res_ok["deleted_generations"] == []
+    assert res_ok["already_reclaimed_generations"] == ["vgen-ev"]
+
+    # Unevidenced: absent remotely AND NOT listed as reclaimable -> must NOT be reported already_reclaimed
+    monkeypatch.setattr(
+        pipeline,
+        "get_ingestion_status",
+        lambda _o, _p: {
+            "vector_generation_seq": 2,
+            "vector_generation_id": None,
+            "reclaimable_vector_generations": [],
+        },
+    )
+    res_no_ev = pipeline._reconcile_domain_generations(
+        owner, paper, "vector",
+        list_remote_fn=lambda: {},
+        delete_remote_fn=lambda _g: None,
+        grace_seconds=0,
+        target_generation_ids=["vgen-unknown"],
+    )
+    assert res_no_ev["already_reclaimed_generations"] == []
+
 
 def test_claim_ingestion_status_requires_provider_metadata_and_returns_tuple():
     import inspect
@@ -776,25 +861,48 @@ def test_delete_paper_status_and_aliases_validates_and_is_owner_scoped(monkeypat
     calls: list[tuple[str, tuple]] = []
 
     class _Cur:
-        rowcount = 1
+        def __init__(self, rowcount=1, cnt=0):
+            self.rowcount = rowcount
+            self._cnt = cnt
+
+        def fetchone(self):
+            return {"cnt": self._cnt}
 
     class _Tx:
+        def __init__(self, remaining_cnt=0):
+            self._remaining_cnt = remaining_cnt
+
         def execute(self, sql, params=()):
             calls.append((sql, params))
-            return _Cur()
+            return _Cur(rowcount=1, cnt=self._remaining_cnt)
 
     @contextmanager
     def _fake_tx():
-        yield _Tx()
+        yield _Tx(remaining_cnt=0)
 
     monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx)
     result = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
-    assert result == {"aliases_deleted": 1, "statuses_deleted": 1}
-    assert len(calls) == 2
+    assert result == {
+        "aliases_deleted": 1,
+        "statuses_deleted": 1,
+        "aliases_remaining": 0,
+        "statuses_remaining": 0,
+    }
+    assert len(calls) == 4
     assert "paper_ingestion_runtime_aliases" in calls[0][0]
     assert calls[0][1] == ("owner-a", "paper-a")
     assert "paper_ingestion_runtime_state" in calls[1][0]
     assert calls[1][1] == ("owner-a", "paper-a")
+    assert "SELECT COUNT(*)" in calls[2][0]
+    assert "SELECT COUNT(*)" in calls[3][0]
+
+    @contextmanager
+    def _fake_tx_leftover():
+        yield _Tx(remaining_cnt=1)
+
+    monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx_leftover)
+    with pytest.raises(RuntimeError, match="left remaining rows"):
+        postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
 
 
 def test_evaluate_exit_code_enforces_all_passed_and_no_cleanup_errors():

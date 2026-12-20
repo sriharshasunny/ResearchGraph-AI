@@ -139,7 +139,7 @@ def write_transaction() -> Iterator[_CompatConnection]:
 
 
 def delete_paper_status_and_aliases(owner_id: str, paper_id: str) -> dict[str, int]:
-    """Delete owner-scoped runtime status and aliases for a single paper in one transaction."""
+    """Delete owner-scoped runtime status and aliases for a single paper and verify zero remaining."""
     clean_owner = str(owner_id or "").strip()
     clean_paper = str(paper_id or "").strip()
     if not clean_owner or not clean_paper:
@@ -155,9 +155,27 @@ def delete_paper_status_and_aliases(owner_id: str, paper_id: str) -> dict[str, i
             "WHERE owner_id = ? AND paper_id = ?",
             (clean_owner, clean_paper),
         )
+        alias_rem_row = tx.execute(
+            "SELECT COUNT(*) AS cnt FROM app_private.paper_ingestion_runtime_aliases "
+            "WHERE owner_id = ? AND canonical_paper_id = ?",
+            (clean_owner, clean_paper),
+        ).fetchone()
+        state_rem_row = tx.execute(
+            "SELECT COUNT(*) AS cnt FROM app_private.paper_ingestion_runtime_state "
+            "WHERE owner_id = ? AND paper_id = ?",
+            (clean_owner, clean_paper),
+        ).fetchone()
+        alias_rem = int((alias_rem_row["cnt"] if isinstance(alias_rem_row, dict) else alias_rem_row[0]) or 0)
+        state_rem = int((state_rem_row["cnt"] if isinstance(state_rem_row, dict) else state_rem_row[0]) or 0)
+        if alias_rem > 0 or state_rem > 0:
+            raise RuntimeError(
+                f"Status/alias cleanup left remaining rows (aliases={alias_rem}, statuses={state_rem})."
+            )
     return {
         "aliases_deleted": int(getattr(alias_cur, "rowcount", 0) or 0),
         "statuses_deleted": int(getattr(state_cur, "rowcount", 0) or 0),
+        "aliases_remaining": alias_rem,
+        "statuses_remaining": state_rem,
     }
 
 

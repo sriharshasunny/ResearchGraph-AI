@@ -474,9 +474,10 @@ def _cleanup_eval_record(
             target_generation_ids=[vec_gen],
         )
         deleted_v = set(vec_rec.get("deleted_generations") or [])
+        already_v = set(vec_rec.get("already_reclaimed_generations") or [])
         remaining_v = set(vec_rec.get("remaining_generations") or [])
         skipped_v = set(vec_rec.get("skipped_generations") or [])
-        if vec_gen not in deleted_v or vec_gen in remaining_v or vec_gen in skipped_v:
+        if vec_gen not in (deleted_v | already_v) or vec_gen in remaining_v or vec_gen in skipped_v:
             errors.append(f"Vector reconciliation incomplete for {vec_gen}.")
             return errors
         rem = collection.get(
@@ -499,9 +500,10 @@ def _cleanup_eval_record(
             target_generation_ids=[graph_gen],
         )
         deleted_g = set(graph_rec.get("deleted_generations") or [])
+        already_g = set(graph_rec.get("already_reclaimed_generations") or [])
         remaining_g = set(graph_rec.get("remaining_generations") or [])
         skipped_g = set(graph_rec.get("skipped_generations") or [])
-        if graph_gen not in deleted_g or graph_gen in remaining_g or graph_gen in skipped_g:
+        if graph_gen not in (deleted_g | already_g) or graph_gen in remaining_g or graph_gen in skipped_g:
             errors.append(f"Graph reconciliation incomplete for {graph_gen}.")
             return errors
     except Exception as exc:

@@ -4949,6 +4949,28 @@ def _reconcile_domain_generations(
     post_scan = list_remote_fn()
     fresh_status = get_ingestion_status(owner_id, paper_uuid)
     fresh_protected = _protected_generations_for_domain(fresh_status, domain, _utc_now(), legacy_grace)
+    spec = _GENERATION_DOMAIN_CONFIG[domain]
+    reclaimable_entries = (
+        list((fresh_status or {}).get(spec["reclaimable_list_field"]) or [])
+        if isinstance(fresh_status, dict)
+        else []
+    )
+    reclaimable_ids = {
+        str(e.get("generation_id") or "").strip()
+        for e in reclaimable_entries
+        if isinstance(e, dict) and str(e.get("generation_id") or "").strip()
+    }
+    already_reclaimed: list[str] = []
+    if target_allowlist is not None:
+        for gid in sorted(target_allowlist):
+            if (
+                gid not in discovered
+                and gid not in post_scan
+                and gid not in deleted
+                and gid not in fresh_protected
+                and gid in reclaimable_ids
+            ):
+                already_reclaimed.append(gid)
     pruned = _finalize_reclaimable_generation_tracking(
         owner_id,
         paper_uuid,
@@ -4964,6 +4986,7 @@ def _reconcile_domain_generations(
         "discovered_generations": sorted(discovered.keys()),
         "protected_generations": sorted(protected),
         "deleted_generations": deleted,
+        "already_reclaimed_generations": already_reclaimed,
         "skipped_generations": skipped,
         "remaining_generations": sorted(post_scan.keys()),
         "pruned_reclaimable_generations": pruned,
@@ -5013,7 +5036,10 @@ def retire_paper_generations(
             isinstance(e, dict) and e.get("generation_id") == exp_graph for e in reclaimable_graphs
         )
         has_pending_conflict = bool(
-            row.get("pending_vector_generations") or row.get("pending_graph_generations")
+            row.get("active_pending_vector_generation_id")
+            or row.get("active_pending_graph_generation_id")
+            or row.get("pending_vector_generations")
+            or row.get("pending_graph_generations")
         )
         if not current_vec and not current_graph:
             if vec_already_reclaimable and graph_already_reclaimable and not has_pending_conflict:
