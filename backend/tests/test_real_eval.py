@@ -260,14 +260,46 @@ def test_verify_graph_read_after_write_checks_consistency_and_generation():
             "graph_consistent": True,
             "source_vector_generation_id": "vgen-1",
             "nodes": [{"id": "n1"}],
-            "edges": [{"paper_uuid": "p-1", "generation_id": "ggen-1"}],
+            "edges": [{"paperId": "p-1", "generationId": "ggen-1", "chunkId": "c0"}],
         },
         expected_paper_id="p-1",
         expected_graph_generation_id="ggen-1",
         expected_vector_generation_id="vgen-1",
+        published_chunk_ids={"c0", "c1"},
     )
     assert good["status"] == "PASSED"
+    assert good["evidence_count"] == 1
     assert good["failures"] == []
+
+    missing_props = run_real_eval._verify_graph_read_after_write(
+        {
+            "indexed": True,
+            "graph_consistent": True,
+            "nodes": [{"id": "n1"}],
+            "edges": [{"generationId": "ggen-1", "chunkId": "c0"}],
+        },
+        expected_paper_id="p-1",
+        expected_graph_generation_id="ggen-1",
+        expected_vector_generation_id="vgen-1",
+        published_chunk_ids={"c0"},
+    )
+    assert missing_props["status"] == "FAILED"
+    assert any("missing required paperId" in f for f in missing_props["failures"])
+
+    unknown_chunk = run_real_eval._verify_graph_read_after_write(
+        {
+            "indexed": True,
+            "graph_consistent": True,
+            "nodes": [{"id": "n1"}],
+            "edges": [{"paperId": "p-1", "generationId": "ggen-1", "chunkId": "c-UNKNOWN"}],
+        },
+        expected_paper_id="p-1",
+        expected_graph_generation_id="ggen-1",
+        expected_vector_generation_id="vgen-1",
+        published_chunk_ids={"c0"},
+    )
+    assert unknown_chunk["status"] == "FAILED"
+    assert any("unknown chunkId" in f for f in unknown_chunk["failures"])
 
     inconsistent = run_real_eval._verify_graph_read_after_write(
         {"indexed": True, "graph_consistent": False, "nodes": [{"id": "n1"}], "edges": []},
@@ -283,14 +315,123 @@ def test_verify_graph_read_after_write_checks_consistency_and_generation():
             "indexed": True,
             "graph_consistent": True,
             "nodes": [{"id": "n1"}],
-            "edges": [{"paper_uuid": "p-1", "generation_id": "ggen-OLD"}],
+            "edges": [{"paperId": "p-1", "generationId": "ggen-OLD", "chunkId": "c0"}],
         },
         expected_paper_id="p-1",
         expected_graph_generation_id="ggen-1",
         expected_vector_generation_id="vgen-1",
+        published_chunk_ids={"c0"},
     )
     assert wrong_gen["status"] == "FAILED"
-    assert any("generation mismatch" in f for f in wrong_gen["failures"])
+    assert any("generationId mismatch" in f for f in wrong_gen["failures"])
+
+
+def test_verify_terminal_ingestion_status_rejects_empty_source_vector_gen():
+    base = {
+        "owner_id": "owner-a",
+        "paper_id": "p-1",
+        "status": "ready",
+        "vector_ready": True,
+        "graph_ready": True,
+        "vector_generation_id": "vgen-1",
+        "graph_generation_id": "ggen-1",
+        "source_vector_generation_id": "vgen-1",
+    }
+    assert run_real_eval._verify_terminal_ingestion_status(
+        base,
+        expected_owner_id="owner-a",
+        expected_paper_id="p-1",
+        published_vector_map={"p-1": "vgen-1"},
+    ) == ("vgen-1", "ggen-1")
+
+    with pytest.raises(RuntimeError, match="source_vector_generation_id is empty"):
+        run_real_eval._verify_terminal_ingestion_status(
+            {**base, "source_vector_generation_id": ""},
+            expected_owner_id="owner-a",
+            expected_paper_id="p-1",
+            published_vector_map={"p-1": "vgen-1"},
+        )
+
+    with pytest.raises(RuntimeError, match="Expected terminal status 'ready'"):
+        run_real_eval._verify_terminal_ingestion_status(
+            {**base, "status": "failed"},
+            expected_owner_id="owner-a",
+            expected_paper_id="p-1",
+            published_vector_map={"p-1": "vgen-1"},
+        )
+
+
+def test_verify_citations_enforces_vector_evidence_url_and_access_type():
+    auth_map = {
+        "c0": {
+            "chunk_id": "c0",
+            "owner_id": "owner-a",
+            "generation_id": "vgen-1",
+            "page": 3,
+            "section": "Results",
+            "source_url": "https://arxiv.org/abs/1706.03762",
+            "access_type": "private_upload",
+        }
+    }
+    not_in_ev = run_real_eval._verify_citations_against_chunks(
+        [
+            {
+                "chunk_id": "c0",
+                "paper_uuid": "p-1",
+                "page": 3,
+                "section": "Results",
+                "url": "https://arxiv.org/abs/1706.03762",
+                "access_type": "private_upload",
+            }
+        ],
+        auth_map,
+        expected_owner_id="owner-a",
+        expected_paper_id="p-1",
+        expected_vector_generation_id="vgen-1",
+        evidence_chunk_ids={"c99"},
+    )
+    assert not_in_ev["verified"] is False
+    assert any("vector_evidence" in f for f in not_in_ev["provenance_failures"])
+
+    bad_url = run_real_eval._verify_citations_against_chunks(
+        [
+            {
+                "chunk_id": "c0",
+                "paper_uuid": "p-1",
+                "page": 3,
+                "section": "Results",
+                "url": "https://evil.example/other",
+                "access_type": "private_upload",
+            }
+        ],
+        auth_map,
+        expected_owner_id="owner-a",
+        expected_paper_id="p-1",
+        expected_vector_generation_id="vgen-1",
+        evidence_chunk_ids={"c0"},
+    )
+    assert bad_url["verified"] is False
+    assert any("url mismatch" in f for f in bad_url["provenance_failures"])
+
+    bad_access = run_real_eval._verify_citations_against_chunks(
+        [
+            {
+                "chunk_id": "c0",
+                "paper_uuid": "p-1",
+                "page": 3,
+                "section": "Results",
+                "url": "https://arxiv.org/abs/1706.03762",
+                "access_type": "public",
+            }
+        ],
+        auth_map,
+        expected_owner_id="owner-a",
+        expected_paper_id="p-1",
+        expected_vector_generation_id="vgen-1",
+        evidence_chunk_ids={"c0"},
+    )
+    assert bad_access["verified"] is False
+    assert any("access_type mismatch" in f for f in bad_access["provenance_failures"])
 
 
 def test_claim_ingestion_status_requires_provider_metadata_and_returns_tuple():
