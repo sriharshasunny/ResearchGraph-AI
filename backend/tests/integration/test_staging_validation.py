@@ -908,3 +908,95 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         postgres_status_store.close_pool()
         if cleanup_error is not None:
             raise cleanup_error
+
+
+@pytest.mark.skipif(
+    not (
+        has_live_staging_supabase()
+        and bool(
+            (
+                os.getenv("TEST_SUPABASE_SECRET_KEY", "").strip()
+                or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+            )
+        )
+    )
+    and not _strict_live_mode(),
+    reason="Live staging TEST_SUPABASE_* and TEST_SUPABASE_SECRET_KEY are not configured.",
+)
+def test_live_staging_research_activity_write_read_delete_and_isolation(monkeypatch):
+    """Verify real staging activity writes via modern secret key, owner enforcement, and cleanup."""
+    target = staging_preflight.verify_non_production_staging_target(
+        require_allowlist=True,
+        require_dsn=True,
+    )
+    if not target.get("verified_non_production"):
+        pytest.fail(
+            f"Refusing live activity write test against an unverified target: {target.get('reason')}"
+        )
+
+    url = os.environ.get("TEST_SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+    jwt_a = os.environ.get("TEST_SUPABASE_USER_A_JWT", "").strip()
+    jwt_b = os.environ.get("TEST_SUPABASE_USER_B_JWT", "").strip()
+    secret_key = (
+        os.environ.get("TEST_SUPABASE_SECRET_KEY", "").strip()
+        or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    )
+    if not (url.startswith("https://") and key and jwt_a and jwt_b and secret_key):
+        pytest.fail(
+            "Incomplete TEST_SUPABASE_* or TEST_SUPABASE_SECRET_KEY credentials for live activity write test."
+        )
+
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("SUPABASE_URL", url)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", key)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", secret_key)
+
+    from backend.auth import AuthenticatedCaller, verify_access_token
+
+    owner_a = str(verify_access_token(jwt_a))
+    owner_b = str(verify_access_token(jwt_b))
+    assert owner_a != owner_b, "Staging test users A and B must be distinct."
+    caller_a = AuthenticatedCaller(user_id=owner_a, access_token=jwt_a)
+    caller_b = AuthenticatedCaller(user_id=owner_b, access_token=jwt_b)
+
+    run_tag = uuid.uuid4().hex[:12]
+    event_id: str | None = None
+    cleanup_error: Exception | None = None
+    try:
+        # Attempt to spoof owner_id=owner_b; record_research_activity must enforce caller_a's owner_id.
+        created = paper_identity.record_research_activity(
+            caller_a,
+            {
+                "owner_id": owner_b,
+                "event_type": "search_executed",
+                "category": "search",
+                "title": f"Staging Activity Verification {run_tag}",
+                "status": "completed",
+                "metadata": {"source": "staging_verification", "run_tag": run_tag},
+                "idempotency_key": f"rg-staging-activity-{run_tag}",
+            },
+        )
+        assert created is not None
+        event_id = str(created["id"])
+        assert created["owner_id"] == owner_a
+        assert created["owner_id"] != owner_b
+
+        # Caller A reads the persisted event through the caller-scoped RLS read path.
+        events_a = paper_identity.list_research_activity(caller_a, limit=50)
+        assert any(str(row.get("id")) == event_id for row in events_a)
+
+        # Caller B must never see Caller A's activity event.
+        events_b = paper_identity.list_research_activity(caller_b, limit=50)
+        assert not any(str(row.get("id")) == event_id for row in events_b)
+    finally:
+        if event_id is not None:
+            try:
+                deleted = paper_identity.delete_research_activity(caller_a, event_id)
+                assert deleted == 1, f"Expected 1 deleted activity event, got {deleted}."
+                remaining_a = paper_identity.list_research_activity(caller_a, limit=50)
+                assert not any(str(row.get("id")) == event_id for row in remaining_a)
+            except Exception as exc:
+                cleanup_error = exc
+        if cleanup_error is not None:
+            raise cleanup_error

@@ -1,7 +1,9 @@
 """Transactional Supabase paper identity resolution service."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
+import json
 import os
 import re
 from typing import Any, Literal, Sequence
@@ -319,12 +321,37 @@ _PAPERS_SELECT_COLUMNS = (
 _LEGACY_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 
 
+def _decode_legacy_jwt_payload(token: str) -> dict[str, Any]:
+    """Decode the payload segment of a legacy 3-segment JWT without leaking secrets."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise IdentityConfigurationError(
+            "SUPABASE_SERVICE_ROLE_KEY must be a Supabase secret key (sb_secret_...) "
+            "or a legacy service-role JWT."
+        )
+    payload_b64 = parts[1]
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise IdentityConfigurationError(
+            "SUPABASE_SERVICE_ROLE_KEY has a malformed legacy JWT payload."
+        ) from None
+    if not isinstance(parsed, dict):
+        raise IdentityConfigurationError(
+            "SUPABASE_SERVICE_ROLE_KEY has a malformed legacy JWT payload."
+        )
+    return parsed
+
+
 def _resolve_server_activity_auth_headers(server_key: str, publishable_key: str) -> tuple[str, str | None]:
     """Return ``(apikey, bearer_token)`` for trusted server-side Supabase writes.
 
     Supports both modern Supabase secret API keys (``sb_secret_...`` sent in
-    ``apikey`` without ``Authorization: Bearer``) and legacy service-role JWTs
-    (sent in ``Authorization: Bearer`` alongside the publishable ``apikey``).
+    ``apikey`` without ``Authorization: Bearer`` and never decoded as JWTs) and
+    legacy service-role JWTs (validated for ``role == 'service_role'`` and sent
+    in ``Authorization: Bearer`` alongside the publishable ``apikey``).
     Never reveals key material in errors.
     """
     cleaned = server_key.strip() if isinstance(server_key, str) else ""
@@ -344,6 +371,11 @@ def _resolve_server_activity_auth_headers(server_key: str, publishable_key: str)
             )
         return cleaned, None
     if _LEGACY_JWT_RE.match(cleaned):
+        payload = _decode_legacy_jwt_payload(cleaned)
+        if payload.get("role") != "service_role":
+            raise IdentityConfigurationError(
+                "SUPABASE_SERVICE_ROLE_KEY legacy JWT must have role 'service_role'."
+            )
         return publishable_key, cleaned
     raise IdentityConfigurationError(
         "SUPABASE_SERVICE_ROLE_KEY must be a Supabase secret key (sb_secret_...) "

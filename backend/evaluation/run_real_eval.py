@@ -69,9 +69,16 @@ def inspect_real_corpus_readiness(
 def run_real_extraction_smoke(staged_papers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Run deterministic PDF extraction + chunking metrics on locally staged PDFs (zero LLM cost)."""
     results: list[dict[str, Any]] = []
+    eval_owner_id = "00000000-0000-0000-0000-000000000001"
     for item in staged_papers:
         pages = pipeline._extract_pdf(Path(item["path"]))
-        chunks = pipeline._chunks(pages, "real-eval-paper", item["paper_key"])
+        metadata = {
+            "id": item["paper_key"],
+            "paper_id": item["paper_key"],
+            "title": item.get("title") or item["paper_key"],
+            "source_type": "public_open_access",
+        }
+        chunks = pipeline._chunks(metadata, pages, eval_owner_id)
         results.append(
             {
                 "paper_key": item["paper_key"],

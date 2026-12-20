@@ -187,9 +187,11 @@ jobs:
           RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
           SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.TEST_SUPABASE_SECRET_KEY }}
           SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_SECRET_KEY: ${{ secrets.TEST_SUPABASE_SECRET_KEY }}
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
@@ -200,6 +202,10 @@ jobs:
           GEMINI_EMBEDDING_DIMENSION: "768"
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: |
+          if [[ -z "${TEST_SUPABASE_SECRET_KEY:-}" ]]; then
+            echo "::error::TEST_SUPABASE_SECRET_KEY must be configured for live staging activity-write verification."
+            exit 1
+          fi
           python -m pytest \
             backend/tests/integration/ \
             backend/tests/test_paper_identity.py \

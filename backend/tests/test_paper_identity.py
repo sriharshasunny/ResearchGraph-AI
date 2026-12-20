@@ -1801,7 +1801,15 @@ def test_record_research_activity_supports_modern_secret_and_legacy_jwt_keys(mon
     assert req_del["headers"]["Authorization"] == "Bearer user-a-access-jwt"
     assert req_del["params"]["owner_id"] == f"eq.{USER_A}"
 
-    # 4. Missing, invalid, and unsupported keys fail safely without leaking key material or using caller JWT
+    # 4. Missing, invalid, wrong-role JWT, malformed payload, and unsupported keys fail safely
+    import base64 as _b64
+    import json as _json
+
+    def _make_jwt(payload_obj) -> str:
+        hdr = _b64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+        pld = _b64.urlsafe_b64encode(_json.dumps(payload_obj).encode("utf-8")).decode("ascii").rstrip("=")
+        return f"{hdr}.{pld}.signature_part"
+
     calls_before = len(captured)
     for bad_key in (
         "",
@@ -1811,6 +1819,12 @@ def test_record_research_activity_supports_modern_secret_and_legacy_jwt_keys(mon
         "sb_publishable_should_be_rejected",
         "plain-unsupported-token-secret-xyz",
         "two.part",
+        _make_jwt({"role": "anon"}),
+        _make_jwt({"role": "authenticated"}),
+        _make_jwt({"sub": "no-role-claim"}),
+        _make_jwt(["not", "a", "dict"]),
+        "hdr.not-valid-base64!!!.sig",
+        "hdr.bm90LWpzb24.sig",  # decodes to "not-json"
     ):
         monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", bad_key)
         with pytest.raises(IdentityConfigurationError) as exc_info:
