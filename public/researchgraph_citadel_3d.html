@@ -915,8 +915,8 @@ if(p.sp===2){p.t+=dt;const k=p.t/.6;p.rg.position.copy(p.pos);p.rg.scale.setScal
 papers.forEach((p,i)=>{if(i<3){paperHome(p);p.sp=1;p.vis=1;p.st='free';}else{p.st='gone';p.vis=0;p.m.visible=false;p.gl.material.opacity=0;p.rg.material.opacity=0;}});
 pocketStockReady=true;
 /* ---------- interaction + loop ---------- */
-let mx=0,my=0,drag=false,lx=0,sv=0;const cv_=$('c');
-addEventListener('pointermove',e=>{mx=e.clientX/innerWidth-.5;my=e.clientY/innerHeight-.5;if(drag){const d=(e.clientX-lx)*.006;spin.rotation.y+=d;sv=d*60;lx=e.clientX}});
+let drag=false,lx=0,sv=0;const cv_=$('c');
+addEventListener('pointermove',e=>{if(drag){const d=(e.clientX-lx)*.006;spin.rotation.y+=d;sv=d*60;lx=e.clientX}});
 cv_.addEventListener('pointerdown',e=>{if(Math.hypot(e.clientX-GPX.x,e.clientY-GPX.y)<GPX.r*1.1){drag=true;lx=e.clientX;sv=0;cv_.setPointerCapture(e.pointerId)}});
 const up=()=>{drag=false};addEventListener('pointerup',up);addEventListener('pointercancel',up);
 const tgs=['u','b'].map(k=>{const e=document.createElement('div');e.className='tg';ui.appendChild(e);return e}),LB={u:['SCANNING','COLLECTING','UPLOADING','THROWING'],b:['SCOUTING','GRABBING','DELIVERING']};
@@ -938,7 +938,7 @@ function loop(){
   const n=performance.now()/1000,dt=Math.min(0.05,n-last);
   last=n;tt+=dt;const t=tt;
 
-  if(!drag){sv*=Math.pow(0.92,dt*60);spin.rotation.y+=(0.045+sv*0.5)*dt;}
+  if(!drag){sv*=Math.pow(0.92,dt*60);spin.rotation.y+=(0.11+sv*0.5)*dt;}
   clouds.rotation.y=spin.rotation.y*1.06+t*0.01;
   kbCrystal.rotation.y+=dt*1.6;kbCrystal.rotation.x+=dt*0.9;
   kbRing1.rotation.z+=dt*1.2;kbRing2.rotation.z-=dt*1.5;
@@ -967,7 +967,7 @@ function loop(){
   const cm=camAt(scrollProg);
   const e=cm.p1;
 
-  C.position.set(cm.x+mx*0.7*cm.k,cm.y-my*0.45*cm.k,cm.z);
+  C.position.set(cm.x,cm.y,cm.z);
   GPX.x=(cm.nx+1)/2*innerWidth;GPX.y=(1-cm.ny)/2*innerHeight;GPX.r=L0.px*D/cm.z;
   if(window.__dbg)window.__dbg(C);
 
