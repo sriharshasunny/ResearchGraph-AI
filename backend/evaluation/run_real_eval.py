@@ -256,6 +256,37 @@ def _verify_terminal_ingestion_status(
     return pub_vec_gen, pub_graph_gen
 
 
+def _normalize_authoritative_chunk_map(
+    auth_chunks: list[dict[str, Any]],
+    *,
+    expected_owner_id: str,
+    expected_paper_id: str,
+    expected_vector_generation_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Extract and validate nested ``metadata`` dicts returned by ``pipeline.get_paper_chunks()``."""
+    meta_map: dict[str, dict[str, Any]] = {}
+    for ch in auth_chunks:
+        if not isinstance(ch, dict):
+            raise RuntimeError("Malformed chunk record returned by get_paper_chunks().")
+        cid = str(ch.get("chunk_id") or "").strip()
+        meta = ch.get("metadata")
+        if not cid or not isinstance(meta, dict):
+            raise RuntimeError(f"Chunk record {cid or '<missing>'} is missing nested metadata dict.")
+        meta_owner = str(meta.get("owner_id") or "").strip()
+        if meta_owner != expected_owner_id:
+            raise RuntimeError(f"Chunk {cid} owner mismatch ({meta_owner!r} != {expected_owner_id!r}).")
+        meta_paper = str(meta.get("paper_uuid") or meta.get("paper_id") or "").strip()
+        if meta_paper != expected_paper_id:
+            raise RuntimeError(f"Chunk {cid} paper mismatch ({meta_paper!r} != {expected_paper_id!r}).")
+        meta_vgen = str(meta.get("generation_id") or "").strip()
+        if meta_vgen != expected_vector_generation_id:
+            raise RuntimeError(
+                f"Chunk {cid} vector generation mismatch ({meta_vgen!r} != {expected_vector_generation_id!r})."
+            )
+        meta_map[cid] = meta
+    return meta_map
+
+
 def _verify_citations_against_chunks(
     citations: list[dict[str, Any]],
     retrieved_chunks_by_id: set[str] | dict[str, dict[str, Any]],
@@ -301,27 +332,32 @@ def _verify_citations_against_chunks(
             auth_meta = chunk_meta_map.get(cid) or {}
             if expected_owner_id is not None:
                 auth_owner = str(auth_meta.get("owner_id") or "").strip()
-                if auth_owner and auth_owner != expected_owner_id:
+                if not auth_owner or auth_owner != expected_owner_id:
                     provenance_failures.append(f"{cid}: owner mismatch.")
                     continue
             if expected_vector_generation_id is not None:
                 auth_vgen = str(auth_meta.get("generation_id") or "").strip()
-                if auth_vgen and auth_vgen != expected_vector_generation_id:
+                if not auth_vgen or auth_vgen != expected_vector_generation_id:
                     provenance_failures.append(f"{cid}: vector generation mismatch ({auth_vgen}).")
                     continue
-            if auth_meta.get("page") is not None and cit.get("page") != auth_meta.get("page"):
+            if cit.get("page") != auth_meta.get("page"):
                 provenance_failures.append(f"{cid}: page mismatch ({cit.get('page')} != {auth_meta.get('page')}).")
                 continue
-            if auth_meta.get("section") and str(cit.get("section") or "").strip() != str(auth_meta.get("section")).strip():
-                provenance_failures.append(f"{cid}: section mismatch.")
+            cit_sec = None if cit.get("section") is None else str(cit.get("section")).strip() or None
+            auth_sec = None if auth_meta.get("section") is None else str(auth_meta.get("section")).strip() or None
+            if cit_sec != auth_sec:
+                provenance_failures.append(f"{cid}: section mismatch ({cit_sec!r} != {auth_sec!r}).")
                 continue
-            auth_url = str(auth_meta.get("url") or auth_meta.get("source_url") or "").strip()
-            if auth_url and str(cit.get("url") or "").strip() != auth_url:
-                provenance_failures.append(f"{cid}: url mismatch.")
+            cit_url = None if cit.get("url") is None else str(cit.get("url")).strip() or None
+            auth_url_raw = auth_meta.get("url") if "url" in auth_meta else auth_meta.get("source_url")
+            auth_url = None if auth_url_raw is None else str(auth_url_raw).strip() or None
+            if cit_url != auth_url:
+                provenance_failures.append(f"{cid}: url mismatch ({cit_url!r} != {auth_url!r}).")
                 continue
-            auth_access = str(auth_meta.get("access_type") or "").strip()
-            if auth_access and str(cit.get("access_type") or "").strip() != auth_access:
-                provenance_failures.append(f"{cid}: access_type mismatch.")
+            cit_access = None if cit.get("access_type") is None else str(cit.get("access_type")).strip() or None
+            auth_access = None if auth_meta.get("access_type") is None else str(auth_meta.get("access_type")).strip() or None
+            if cit_access != auth_access:
+                provenance_failures.append(f"{cid}: access_type mismatch ({cit_access!r} != {auth_access!r}).")
                 continue
         matched += 1
     return {
@@ -633,13 +669,14 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         rec_entry["vec_gen_id"] = pub_vec_gen
                         rec_entry["graph_gen_id"] = pub_graph_gen
 
-                        # Authoritative owner-scoped chunk retrieval via production API.
+                        # Authoritative owner-scoped chunk retrieval via production API (nested metadata dict).
                         auth_chunks = pipeline.get_paper_chunks(active_owner_id, pid, limit=max(100, len(chunks) + 10))
-                        published_chunk_meta_map: dict[str, dict[str, Any]] = {}
-                        for ch in auth_chunks:
-                            cid = str(ch.get("chunk_id") or "").strip()
-                            if cid:
-                                published_chunk_meta_map[cid] = ch
+                        published_chunk_meta_map = _normalize_authoritative_chunk_map(
+                            auth_chunks,
+                            expected_owner_id=active_owner_id,
+                            expected_paper_id=pid,
+                            expected_vector_generation_id=pub_vec_gen,
+                        )
                         paper_result["vector_storage_and_retrieval"] = {
                             "status": "PASSED" if len(published_chunk_meta_map) > 0 else "FAILED",
                             "published_generation_id": pub_vec_gen,
@@ -709,16 +746,46 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                     pdf_copy_path.unlink(missing_ok=True)
             except Exception as exc:
                 cleanup_errors.append(f"temp PDF cleanup failed: {type(exc).__name__}.")
-        # Clean ONLY records created by the current run; report every failure explicitly.
+        # Clean ONLY records created by the current run via safe retirement + reconciliation.
         for rec in created_records:
             pid = rec["paper_id"]
+            if rec.get("vec_gen_id") and rec.get("graph_gen_id"):
+                try:
+                    pipeline.retire_paper_generations(
+                        active_owner_id,
+                        pid,
+                        expected_vector_generation_id=rec["vec_gen_id"],
+                        expected_graph_generation_id=rec["graph_gen_id"],
+                    )
+                except Exception as exc:
+                    cleanup_errors.append(f"Generation retirement {pid}: {type(exc).__name__}.")
+            if collection is not None and rec.get("vec_gen_id"):
+                try:
+                    vec_rec = pipeline.reconcile_vector_generations(
+                        active_owner_id, pid, collection=collection, grace_seconds=0
+                    )
+                    if rec["vec_gen_id"] not in set(vec_rec.get("deleted") or []):
+                        cleanup_errors.append(
+                            f"reconcile_vector_generations did not delete {rec['vec_gen_id']}."
+                        )
+                    rem = collection.get(
+                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
+                    )
+                    if rem.get("ids"):
+                        cleanup_errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {rec['vec_gen_id']}.")
+                except Exception as exc:
+                    cleanup_errors.append(f"pgvector reconciliation {rec['vec_gen_id']}: {type(exc).__name__}.")
             if neo4j_driver is not None:
                 try:
                     if rec.get("graph_gen_id"):
-                        pipeline._delete_graph_generation_in_neo4j(
-                            neo4j_driver, active_owner_id, pid, rec["graph_gen_id"]
+                        graph_rec = pipeline.reconcile_graph_generations(
+                            active_owner_id, pid, driver=neo4j_driver, grace_seconds=0
                         )
-                    # Remove evaluation Paper node only; shared ResearchEntity nodes remain untouched.
+                        if rec["graph_gen_id"] not in set(graph_rec.get("deleted") or []):
+                            cleanup_errors.append(
+                                f"reconcile_graph_generations did not delete {rec['graph_gen_id']}."
+                            )
+                    # Remove evaluation Paper node only after reconciliation; shared ResearchEntity nodes remain untouched.
                     with neo4j_driver.session() as session:
                         session.run(
                             "MATCH (p:Paper {owner_id: $owner_id, paper_uuid: $paper_uuid}) "
@@ -738,18 +805,6 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                             )
                 except Exception as exc:
                     cleanup_errors.append(f"Neo4j cleanup {pid}: {type(exc).__name__}.")
-            if collection is not None and rec.get("vec_gen_id"):
-                try:
-                    collection.delete(
-                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
-                    )
-                    rem = collection.get(
-                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
-                    )
-                    if rem.get("ids"):
-                        cleanup_errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {rec['vec_gen_id']}.")
-                except Exception as exc:
-                    cleanup_errors.append(f"pgvector cleanup {rec['vec_gen_id']}: {type(exc).__name__}.")
             if live_staging_ready:
                 try:
                     postgres_status_store.delete_paper_status_and_aliases(active_owner_id, pid)
@@ -771,7 +826,9 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
                         timeout=10,
                     )
-                    if chk.status_code == 200 and chk.json():
+                    if chk.status_code != 200:
+                        cleanup_errors.append(f"Post-delete GET paper {pid} returned HTTP {chk.status_code}.")
+                    elif chk.json():
                         cleanup_errors.append(f"Post-delete check found remaining paper row {pid}.")
             except Exception as exc:
                 cleanup_errors.append(f"DELETE paper {pid} failed: {type(exc).__name__}.")

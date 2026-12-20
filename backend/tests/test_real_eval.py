@@ -434,6 +434,148 @@ def test_verify_citations_enforces_vector_evidence_url_and_access_type():
     assert any("access_type mismatch" in f for f in bad_access["provenance_failures"])
 
 
+def test_normalize_authoritative_chunk_map_reads_nested_metadata():
+    auth_chunks = [
+        {
+            "chunk_id": "c0",
+            "text": "Passage text",
+            "metadata": {
+                "owner_id": "owner-a",
+                "paper_uuid": "p-1",
+                "generation_id": "vgen-1",
+                "page": None,
+                "section": "Abstract",
+                "source_url": "https://arxiv.org/abs/1706.03762",
+                "access_type": "private_upload",
+            },
+        }
+    ]
+    meta_map = run_real_eval._normalize_authoritative_chunk_map(
+        auth_chunks,
+        expected_owner_id="owner-a",
+        expected_paper_id="p-1",
+        expected_vector_generation_id="vgen-1",
+    )
+    assert meta_map["c0"]["section"] == "Abstract"
+    assert meta_map["c0"]["page"] is None
+
+    # Citation with non-null page must fail exact comparison against null authoritative page
+    bad_null = run_real_eval._verify_citations_against_chunks(
+        [
+            {
+                "chunk_id": "c0",
+                "paper_uuid": "p-1",
+                "page": 1,
+                "section": "Abstract",
+                "url": "https://arxiv.org/abs/1706.03762",
+                "access_type": "private_upload",
+            }
+        ],
+        meta_map,
+        expected_owner_id="owner-a",
+        expected_paper_id="p-1",
+        expected_vector_generation_id="vgen-1",
+        evidence_chunk_ids={"c0"},
+    )
+    assert bad_null["verified"] is False
+    assert any("page mismatch" in f for f in bad_null["provenance_failures"])
+
+    # Missing metadata dict is rejected
+    with pytest.raises(RuntimeError, match="missing nested metadata dict"):
+        run_real_eval._normalize_authoritative_chunk_map(
+            [{"chunk_id": "c0", "text": "x"}],
+            expected_owner_id="owner-a",
+            expected_paper_id="p-1",
+            expected_vector_generation_id="vgen-1",
+        )
+
+    # Wrong owner / wrong generation rejected
+    with pytest.raises(RuntimeError, match="owner mismatch"):
+        run_real_eval._normalize_authoritative_chunk_map(
+            auth_chunks,
+            expected_owner_id="owner-OTHER",
+            expected_paper_id="p-1",
+            expected_vector_generation_id="vgen-1",
+        )
+    with pytest.raises(RuntimeError, match="vector generation mismatch"):
+        run_real_eval._normalize_authoritative_chunk_map(
+            auth_chunks,
+            expected_owner_id="owner-a",
+            expected_paper_id="p-1",
+            expected_vector_generation_id="vgen-OTHER",
+        )
+
+
+def test_retire_paper_generations_guards_pointers_and_preserves_sequences(monkeypatch):
+    from contextlib import contextmanager
+    from backend import pipeline
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    stored: dict[tuple[str, str], dict] = {
+        (owner, paper): {
+            "owner_id": owner,
+            "paper_id": paper,
+            "vector_generation_id": "vgen-1",
+            "graph_generation_id": "ggen-1",
+            "source_vector_generation_id": "vgen-1",
+            "vector_ready": True,
+            "graph_ready": True,
+            "vector_generation_seq": 3,
+            "graph_generation_seq": 2,
+            "reclaimable_vector_generations": [],
+            "reclaimable_graph_generations": [],
+        }
+    }
+
+    class _FakeCursor:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class _FakeConn:
+        def lock_keys(self, _o, _ps):
+            return None
+
+        def execute(self, _sql, params=()):
+            o, p = params
+            row = stored.get((o, p))
+            return _FakeCursor(None if row is None else {"data": json.dumps(row)})
+
+    @contextmanager
+    def _fake_tx(_db_path, _ensure):
+        yield _FakeConn()
+
+    monkeypatch.setattr(pipeline.status_store, "write_transaction", _fake_tx)
+    monkeypatch.setattr(pipeline, "_write_status_row_tx", lambda _c, o, p, row: stored.__setitem__((o, p), row))
+
+    # Mismatched expected pointer is refused without mutating state
+    with pytest.raises(pipeline.PipelineError, match="Refusing to retire vector generation"):
+        pipeline.retire_paper_generations(
+            owner, paper, expected_vector_generation_id="vgen-WRONG", expected_graph_generation_id="ggen-1"
+        )
+    assert stored[(owner, paper)]["vector_generation_id"] == "vgen-1"
+
+    # Matching expected pointers clear readiness/pointers, preserve sequence counters, and record reclaimable entries
+    out = pipeline.retire_paper_generations(
+        owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
+    )
+    assert out["retired_vector_generation_id"] == "vgen-1"
+    assert out["retired_graph_generation_id"] == "ggen-1"
+    updated = stored[(owner, paper)]
+    assert updated["vector_generation_id"] is None
+    assert updated["graph_generation_id"] is None
+    assert updated["source_vector_generation_id"] is None
+    assert updated["vector_ready"] is False
+    assert updated["graph_ready"] is False
+    assert updated["vector_generation_seq"] == 3
+    assert updated["graph_generation_seq"] == 2
+    assert any(e["generation_id"] == "vgen-1" for e in updated["reclaimable_vector_generations"])
+    assert any(e["generation_id"] == "ggen-1" for e in updated["reclaimable_graph_generations"])
+
+
 def test_claim_ingestion_status_requires_provider_metadata_and_returns_tuple():
     import inspect
     from backend import pipeline

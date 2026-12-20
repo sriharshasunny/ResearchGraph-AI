@@ -4961,6 +4961,76 @@ def _reconcile_domain_generations(
     }
 
 
+def retire_paper_generations(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_vector_generation_id: str,
+    expected_graph_generation_id: str,
+) -> dict[str, Any]:
+    """Safely retire an exact pair of published vector and graph generations for one owner/paper.
+
+    Preserves generation sequence counters, records the retired IDs in the
+    reclaimable tracking lists, clears published pointers/readiness flags, and
+    refuses to modify the row if either published pointer has changed.
+    """
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    exp_vec = str(expected_vector_generation_id or "").strip()
+    exp_graph = str(expected_graph_generation_id or "").strip()
+    if not exp_vec or not exp_graph:
+        raise PipelineError("expected_vector_generation_id and expected_graph_generation_id are required.")
+
+    now_iso = _utc_now().isoformat()
+    with status_store.write_transaction(_status_db(), _ensure_status_schema) as conn:
+        if hasattr(conn, "lock_keys"):
+            conn.lock_keys(owner_id, [paper_uuid])
+        found = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_uuid),
+        ).fetchone()
+        if found is None:
+            raise PipelineError(f"Ingestion status not found for paper {paper_uuid}.")
+        raw_data = found["data"] if isinstance(found, dict) else found[0]
+        row = json.loads(raw_data) if isinstance(raw_data, str) else dict(raw_data)
+        current_vec = str(row.get("vector_generation_id") or "").strip()
+        current_graph = str(row.get("graph_generation_id") or "").strip()
+        if current_vec != exp_vec:
+            raise PipelineError(
+                f"Refusing to retire vector generation: expected {exp_vec!r}, found {current_vec!r}."
+            )
+        if current_graph != exp_graph:
+            raise PipelineError(
+                f"Refusing to retire graph generation: expected {exp_graph!r}, found {current_graph!r}."
+            )
+
+        reclaimable_vecs = list(row.get("reclaimable_vector_generations") or [])
+        if not any(isinstance(e, dict) and e.get("generation_id") == exp_vec for e in reclaimable_vecs):
+            reclaimable_vecs.append({"generation_id": exp_vec, "retired_at": now_iso})
+        reclaimable_graphs = list(row.get("reclaimable_graph_generations") or [])
+        if not any(isinstance(e, dict) and e.get("generation_id") == exp_graph for e in reclaimable_graphs):
+            reclaimable_graphs.append({"generation_id": exp_graph, "retired_at": now_iso})
+
+        updated = {
+            **row,
+            "vector_generation_id": None,
+            "graph_generation_id": None,
+            "source_vector_generation_id": None,
+            "vector_ready": False,
+            "graph_ready": False,
+            "reclaimable_vector_generations": reclaimable_vecs,
+            "reclaimable_graph_generations": reclaimable_graphs,
+            "updated_at": now_iso,
+        }
+        _write_status_row_tx(conn, owner_id, paper_uuid, updated)
+    return {
+        "owner_id": owner_id,
+        "paper_uuid": paper_uuid,
+        "retired_vector_generation_id": exp_vec,
+        "retired_graph_generation_id": exp_graph,
+    }
+
+
 def reconcile_vector_generations(
     owner_id: str,
     paper_uuid: str,
