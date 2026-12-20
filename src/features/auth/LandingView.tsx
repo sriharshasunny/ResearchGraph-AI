@@ -19,7 +19,7 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
       publisher: 'ResearchGraph Core Architecture',
       duration: '3:24',
       badge: 'Interactive Walkthrough',
-      description: 'See live 3D graph vectorization, 45+ repository ingestion, and multi-LLM consensus synthesis operating in real-time.'
+      description: 'See live 3D graph vectorization, connected scholarly source ingestion, and evidence-grounded synthesis.'
     },
     {
       id: 'neo4j',
@@ -37,7 +37,7 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
       publisher: 'IBM Technology',
       duration: '6:12',
       badge: 'AI & Context',
-      description: 'IBM Technology explains how connected information and ontological structures anchor LLMs to ground truth with zero hallucination.'
+      description: 'IBM Technology explains how connected information and ontological structures anchor language models with verified citations and source provenance.'
     },
     {
       id: 'stanford',
