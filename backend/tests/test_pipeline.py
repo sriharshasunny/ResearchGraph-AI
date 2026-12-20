@@ -947,9 +947,11 @@ def test_get_paper_metadata_uses_external_identifiers_and_never_fetches_uuids(mo
 
     assert openalex_calls == [
         "https://api.openalex.org/works/https://doi.org/10.1109/access.2021.3069646",
-        "https://openalex.org/W2626778328",
+        "https://api.openalex.org/works/W2626778328",
     ]
     assert arxiv_calls == [
+        (pipeline.ARXIV_API, {"id_list": "1706.03762"}),
+        (pipeline.ARXIV_API, {"id_list": "1706.03762"}),
         (pipeline.ARXIV_API, {"id_list": "1706.03762"}),
         (pipeline.ARXIV_API, {"id_list": "1706.03762v7"}),
     ]

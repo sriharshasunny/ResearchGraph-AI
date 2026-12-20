@@ -1403,7 +1403,7 @@ def _openalex_id(value: str) -> str:
     if parsed.kind != "external" or parsed.identifier is None:
         return ""
     if parsed.identifier.identifier_type == "openalex":
-        return f"https://openalex.org/{parsed.identifier.normalized_value}"
+        return f"{OPENALEX}/{parsed.identifier.normalized_value}"
     if parsed.identifier.identifier_type == "doi":
         return f"{OPENALEX}/https://doi.org/{quote(parsed.identifier.normalized_value, safe='/')}"
     return ""
@@ -1528,12 +1528,27 @@ def get_paper_metadata(paper_id: str) -> dict[str, Any]:
     if arxiv:
         return arxiv
     identifier = _openalex_id(paper_id)
-    if not (identifier.startswith("https://openalex.org/") or identifier.startswith(OPENALEX + "/https://doi.org/")):
+    if not identifier.startswith(f"{OPENALEX}/"):
         raise PaperNotFound("Use an OpenAlex work ID, DOI, or arXiv ID.")
     work = _request_json(identifier)
     normalized = _normalize_openalex(work)
     if not normalized["id"]:
         raise PaperNotFound("The academic record did not include a canonical OpenAlex ID.")
+    # If OpenAlex lacks abstract or PDF URL but includes an arXiv DOI, reconcile gently.
+    if (not normalized.get("abstract") or not normalized.get("pdf_url")) and normalized.get("doi"):
+        arxiv_id, _ = _arxiv_doi_from_value(str(normalized["doi"]))
+        if arxiv_id:
+            try:
+                arxiv_fallback = _arxiv_metadata(f"arxiv:{arxiv_id}")
+            except (PipelineError, PaperNotFound):
+                arxiv_fallback = None
+            if arxiv_fallback:
+                if not normalized.get("abstract") and arxiv_fallback.get("abstract"):
+                    normalized["abstract"] = arxiv_fallback["abstract"]
+                if not normalized.get("pdf_url") and arxiv_fallback.get("pdf_url"):
+                    normalized["pdf_url"] = arxiv_fallback["pdf_url"]
+                if not normalized.get("authors") and arxiv_fallback.get("authors"):
+                    normalized["authors"] = arxiv_fallback["authors"]
     return normalized
 
 

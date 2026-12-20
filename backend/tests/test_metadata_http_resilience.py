@@ -296,3 +296,48 @@ def test_arxiv_doi_routes_to_arxiv_without_openalex_lookup(monkeypatch):
     assert len(session.calls) == 1
     assert session.calls[0]["url"] == pipeline.ARXIV_API
     assert session.calls[0]["params"] == {"id_list": "2301.12345v2"}
+
+
+def test_openalex_work_id_uses_api_endpoint_not_html_page(monkeypatch):
+    payload = {
+        "id": "https://openalex.org/W4417293470",
+        "doi": "https://doi.org/10.48550/arxiv.2512.09492",
+        "title": "StateSpace-SSL: Linear-Time Self-supervised Learning for Plant Disease Detection",
+        "abstract_inverted_index": {"StateSpace-SSL": [0], "abstract.": [1]},
+        "publication_year": 2025,
+        "authorships": [
+            {"author": {"display_name": "Abdullah Al Mamun", "id": "https://openalex.org/A1"}},
+            {"author": {"display_name": "Miaohua Zhang", "id": "https://openalex.org/A2"}},
+            {"author": {"display_name": "David Ahmedt-Aristizabal", "id": "https://openalex.org/A3"}},
+            {"author": {"display_name": "Zeeshan Hayder", "id": "https://openalex.org/A4"}},
+            {"author": {"display_name": "Mohammad Awrangjeb", "id": "https://openalex.org/A5"}},
+        ],
+        "open_access": {"is_oa": True, "oa_url": "https://arxiv.org/pdf/2512.09492"},
+        "ids": {"openalex": "https://openalex.org/W4417293470", "doi": "https://doi.org/10.48550/arxiv.2512.09492"},
+    }
+    session, _ = _install_fake_session(
+        monkeypatch,
+        [
+            _FakeResponse(
+                status_code=200,
+                text=json.dumps(payload),
+                headers={"Content-Type": "application/json"},
+            )
+        ],
+    )
+    assert pipeline._openalex_id("https://openalex.org/W4417293470") == "https://api.openalex.org/works/W4417293470"
+    assert pipeline._openalex_id("W4417293470") == "https://api.openalex.org/works/W4417293470"
+
+    record = pipeline.get_paper_metadata("https://openalex.org/W4417293470")
+    assert session.calls[0]["url"] == "https://api.openalex.org/works/W4417293470"
+    assert record["id"] == "https://openalex.org/W4417293470"
+    assert record["title"] == "StateSpace-SSL: Linear-Time Self-supervised Learning for Plant Disease Detection"
+    assert record["year"] == 2025
+    assert [a["name"] for a in record["authors"]] == [
+        "Abdullah Al Mamun",
+        "Miaohua Zhang",
+        "David Ahmedt-Aristizabal",
+        "Zeeshan Hayder",
+        "Mohammad Awrangjeb",
+    ]
+    assert record["doi"] == "https://doi.org/10.48550/arxiv.2512.09492"
