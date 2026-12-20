@@ -196,6 +196,29 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     .feat b{font-size:12px}
     .ask{width:100%;max-width:100%;min-height:48px}
     .live{margin-top:10px;max-width:100%;font-size:9.5px}
+    .hero-flow{position:relative;display:flex;flex-direction:column;justify-content:center;gap:8px;width:54%;max-width:316px;margin:auto 0;padding:4px 0;pointer-events:auto}
+    .hero-flow::after{content:"";position:absolute;left:100%;top:50%;width:44px;height:1px;background:linear-gradient(90deg,rgba(56,189,248,.6),rgba(139,92,246,.08));pointer-events:none}
+    .hf-card{position:relative;display:flex;align-items:center;gap:10px;padding:8px 11px;border-radius:12px;background:rgba(10,19,44,.52);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(148,184,255,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 8px 20px rgba(0,0,0,.22);overflow:hidden;transition:border-color .25s ease,transform .25s ease}
+    .hf-card:hover{border-color:rgba(56,189,248,.42);transform:translateX(3px)}
+    .hf-card::before{content:"";position:absolute;inset:0;background:linear-gradient(105deg,transparent 30%,rgba(56,189,248,.09) 50%,transparent 70%);transform:translateX(-120%);animation:rgSheen 4.8s ease-in-out infinite}
+    .hf-card:nth-child(2)::before{animation-delay:1.6s}
+    .hf-card:nth-child(3)::before{animation-delay:3.2s}
+    .hf-dot{width:8px;height:8px;border-radius:50%;flex:none;background:#38bdf8;box-shadow:0 0 10px rgba(56,189,248,.85);animation:rgPulseDot 2.4s ease-in-out infinite}
+    .hf-card:nth-child(2) .hf-dot{background:#a78bfa;box-shadow:0 0 10px rgba(167,139,250,.85);animation-delay:.8s}
+    .hf-card:nth-child(3) .hf-dot{background:#34d399;box-shadow:0 0 10px rgba(52,211,153,.85);animation-delay:1.6s}
+    .hf-body{min-width:0;flex:1}
+    .hf-body small{display:block;font:700 7.5px ui-monospace,monospace;letter-spacing:.11em;color:#7dd3fc;line-height:1.1}
+    .hf-card:nth-child(2) .hf-body small{color:#c4b5fd}
+    .hf-card:nth-child(3) .hf-body small{color:#6ee7b7}
+    .hf-body b{display:block;font:600 12px "Space Grotesk",Inter,sans-serif;color:#f1f5f9;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .hf-bar{width:38px;height:3px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;flex:none}
+    .hf-bar i{display:block;height:100%;width:58%;border-radius:99px;background:linear-gradient(90deg,#38bdf8,#8b5cf6);animation:rgBarSlide 2.8s ease-in-out infinite}
+    .hf-card:nth-child(2) .hf-bar i{background:linear-gradient(90deg,#8b5cf6,#38bdf8);animation-delay:.9s}
+    .hf-card:nth-child(3) .hf-bar i{background:linear-gradient(90deg,#34d399,#38bdf8);animation-delay:1.8s}
+    @keyframes rgSheen{0%,18%{transform:translateX(-120%)}55%,100%{transform:translateX(120%)}}
+    @keyframes rgPulseDot{0%,100%{transform:scale(1);opacity:.85}50%{transform:scale(1.32);opacity:1}}
+    @keyframes rgBarSlide{0%,100%{transform:translateX(-35%)}50%{transform:translateX(65%)}}
+    @media(prefers-reduced-motion:reduce){.hf-card::before,.hf-dot,.hf-bar i{animation:none!important}}
     .paper-station-tag{
       padding:4px 9px;
       border-radius:999px;
@@ -229,6 +252,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     h1{line-height:1.03}
     .hero{padding-top:104px;padding-bottom:230px}
   }
+  @media (max-width:900px){.hero-flow{display:none}}
 </style>
 <style id="rg-clear-hero-overlay">
   /* Keep the cinematic page vignette below the fold, but never tint the
@@ -261,6 +285,11 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <h1>The Knowledge Graph<br>for <span>Research Discovery.</span></h1>
 <p class="lead">Connect research papers, build knowledge graphs, and get evidence-grounded AI insights with citations and source provenance.</p>
 <div class="cta"><a class="btn p" href="#"><span>⌬</span> Open Research Workspace →</a><a class="btn" href="#features">Explore Capabilities</a></div>
+<div class="hero-flow" aria-label="Research pipeline flow">
+  <div class="hf-card"><span class="hf-dot" aria-hidden="true"></span><div class="hf-body"><small>01 · INGEST</small><b>OpenAlex · arXiv · PDF</b></div><span class="hf-bar" aria-hidden="true"><i></i></span></div>
+  <div class="hf-card"><span class="hf-dot" aria-hidden="true"></span><div class="hf-body"><small>02 · VERIFY</small><b>DOI &amp; Metadata Grounded</b></div><span class="hf-bar" aria-hidden="true"><i></i></span></div>
+  <div class="hf-card"><span class="hf-dot" aria-hidden="true"></span><div class="hf-body"><small>03 · SYNTHESIZE</small><b>Cited Passage Provenance</b></div><span class="hf-bar" aria-hidden="true"><i></i></span></div>
+</div>
 <div class="feat">
 <div><small>DISCOVERY</small><b>Paper Search</b><span>OpenAlex &amp; arXiv</span></div>
 <div><small>TOPOLOGY</small><b>Knowledge Graph</b><span>Linked concepts</span></div>
@@ -586,7 +615,7 @@ function updateKbPos(){
   const ctaRow=document.querySelector('.hero .cta');
   if(featRow){
     const featRect=featRow.getBoundingClientRect();
-    const targetX=wide?(featRect.left+featRect.width*0.66):(featRect.left+featRect.width*0.5);
+    const targetX=wide?(featRect.left+featRect.width*0.79):(featRect.left+featRect.width*0.5);
     let targetY=featRect.top-18;
     if(wide&&ctaRow){
       const ctaRect=ctaRow.getBoundingClientRect();
