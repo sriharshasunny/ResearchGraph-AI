@@ -125,10 +125,15 @@ def _build_readiness_from_staged(
     gold_path: Path = GOLD_PATH,
     downloaded_to_temp: bool = False,
 ) -> dict[str, Any]:
-    """Compute corpus readiness from already-staged, checksum-verified entries."""
+    """Compute corpus readiness from staged entries and all required live credentials."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     gold = json.loads(gold_path.read_text(encoding="utf-8"))
     papers = manifest.get("papers") or []
+    verified_keys = {
+        str(item.get("paper_key") or "")
+        for item in staged
+        if item.get("checksum_verified") is True
+    }
     staged_keys = {str(item.get("paper_key") or "") for item in staged}
     blockers: list[str] = []
     for entry in papers:
@@ -137,17 +142,51 @@ def _build_readiness_from_staged(
             blockers.append(
                 f"{pkey}: PDF not locally staged (source_url={entry.get('source_url')})."
             )
-    has_emb_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    if not has_emb_key:
+        elif pkey not in verified_keys:
+            blockers.append(f"{pkey}: SHA-256 checksum not verified.")
+
+    has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    has_staging_pg = bool(
+        os.getenv("TEST_POSTGRES_DSN", "").strip()
+        and os.getenv("RG_STAGING_PROJECT_ALLOWLIST", "").strip()
+    )
+    has_neo4j = bool(
+        os.getenv("TEST_NEO4J_URI", "").strip()
+        and os.getenv("TEST_NEO4J_USER", "").strip()
+        and os.getenv("TEST_NEO4J_PASSWORD", "").strip()
+    )
+    has_staging_auth = bool(
+        os.getenv("TEST_SUPABASE_URL", "").strip()
+        and os.getenv("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+        and os.getenv("TEST_SUPABASE_USER_A_JWT", "").strip()
+    )
+    if not has_gemini:
         blockers.append("GEMINI_API_KEY is not configured in environment.")
+    if not has_staging_pg:
+        blockers.append("TEST_POSTGRES_DSN and RG_STAGING_PROJECT_ALLOWLIST are required.")
+    if not has_neo4j:
+        blockers.append("TEST_NEO4J_URI, TEST_NEO4J_USER, and TEST_NEO4J_PASSWORD are required.")
+    if not has_staging_auth:
+        blockers.append(
+            "TEST_SUPABASE_URL, TEST_SUPABASE_PUBLISHABLE_KEY, and TEST_SUPABASE_USER_A_JWT are required."
+        )
+
+    checksum_verified_count = sum(1 for item in staged if item.get("checksum_verified") is True)
+    all_pdfs_verified = bool(papers) and checksum_verified_count == len(papers) and len(verified_keys) == len(papers)
     return {
         "dataset_version": manifest.get("dataset_version"),
         "manifest_paper_count": len(papers),
         "staged_pdf_count": len(staged),
-        "checksum_verified_count": sum(1 for item in staged if item.get("checksum_verified", True)),
+        "checksum_verified_count": checksum_verified_count,
         "gold_query_count": len(gold.get("queries") or []),
         "downloaded_to_temp": downloaded_to_temp,
-        "ready_for_full_real_eval": bool(staged) and len(staged) == len(papers) and has_emb_key,
+        "ready_for_full_real_eval": (
+            all_pdfs_verified
+            and has_gemini
+            and has_staging_pg
+            and has_neo4j
+            and has_staging_auth
+        ),
         "staged": staged,
         "blockers": blockers,
     }
@@ -187,6 +226,11 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
         os.getenv("TEST_POSTGRES_DSN", "").strip()
         and os.getenv("RG_STAGING_PROJECT_ALLOWLIST", "").strip()
     )
+    has_staging_auth = bool(
+        os.getenv("TEST_SUPABASE_URL", "").strip()
+        and os.getenv("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+        and os.getenv("TEST_SUPABASE_USER_A_JWT", "").strip()
+    )
     has_neo4j = bool(
         os.getenv("TEST_NEO4J_URI", "").strip()
         and os.getenv("TEST_NEO4J_USER", "").strip()
@@ -205,80 +249,204 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                 "workflow_evaluation": {"status": "BLOCKED", "reason": "No PDFs staged."},
             },
             "per_paper": [],
+            "cleanup_errors": [],
         }
 
+    # Resolve real authenticated staging owner when live staging persistence is requested.
+    live_staging_ready = has_gemini and has_staging_pg and has_staging_auth
+    staging_owner_id: str | None = None
+    collection: Any = None
+    cleanup_errors: list[str] = []
+    created_paper_ids: list[str] = []
+    if live_staging_ready:
+        from backend import paper_identity, postgres_status_store, staging_preflight
+        from backend.auth import verify_access_token
+        from backend.identifiers import normalize_doi
+        from backend.postgres_vector_store import PostgresVectorCollection
+
+        target = staging_preflight.verify_non_production_staging_target(
+            require_allowlist=True,
+            require_dsn=True,
+        )
+        if not target.get("verified_non_production"):
+            raise RuntimeError(
+                f"Refusing live evaluation against unverified target: {target.get('reason')}"
+            )
+        staging_url = os.environ["TEST_SUPABASE_URL"].strip().rstrip("/")
+        staging_key = os.environ["TEST_SUPABASE_PUBLISHABLE_KEY"].strip()
+        jwt_a = os.environ["TEST_SUPABASE_USER_A_JWT"].strip()
+        staging_owner_id = str(verify_access_token(jwt_a))
+        collection = PostgresVectorCollection(
+            embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
+            or "gemini-embedding-001",
+            embedding_dimension=768,
+            schema_version="8c3.v1",
+        )
+        collection.heartbeat()
+    else:
+        staging_url = ""
+        staging_key = ""
+        jwt_a = ""
+
+    import uuid as _uuid
+    import requests as _requests
+
+    run_tag = _uuid.uuid4().hex[:12]
     provider = pipeline.GeminiProvider() if has_gemini else None
     extracted_all = 0
     embedded_all = 0
+    active_owner_id = staging_owner_id or _EVAL_OWNER_ID
 
-    for item in staged_papers:
-        pkey = item["paper_key"]
-        pages = pipeline._extract_pdf(Path(item["path"]))
-        metadata = {
-            "id": pkey,
-            "paper_id": pkey,
-            "title": item.get("title") or pkey,
-            "source_type": "public_open_access",
-        }
-        chunks = pipeline._chunks(metadata, pages, _EVAL_OWNER_ID)
-        extracted_all += len(chunks)
+    try:
+        for item in staged_papers:
+            pkey = item["paper_key"]
+            pages = pipeline._extract_pdf(Path(item["path"]))
+            metadata = {
+                "id": pkey,
+                "paper_id": pkey,
+                "title": item.get("title") or pkey,
+                "source_type": "public_open_access",
+            }
+            chunks = pipeline._chunks(metadata, pages, active_owner_id)
+            extracted_all += len(chunks)
 
-        paper_result: dict[str, Any] = {
-            "paper_key": pkey,
-            "sha256": item.get("sha256"),
-            "pdf_parsing": "PASSED",
-            "pages_extracted": len(pages),
-            "chunks_created": len(chunks),
-            "total_chars": sum(len(str(p.get("text") or "")) for p in pages),
-            "embeddings": {"status": "BLOCKED", "count": 0, "reason": "GEMINI_API_KEY not configured."},
-            "graph_extraction": {"status": "BLOCKED", "entities": 0, "relations": 0},
-        }
+            paper_result: dict[str, Any] = {
+                "paper_key": pkey,
+                "sha256": item.get("sha256"),
+                "pdf_parsing": "PASSED",
+                "pages_extracted": len(pages),
+                "chunks_created": len(chunks),
+                "total_chars": sum(len(str(p.get("text") or "")) for p in pages),
+                "embeddings": {"status": "BLOCKED", "count": 0, "reason": "GEMINI_API_KEY not configured."},
+                "vector_storage_and_retrieval": {
+                    "status": "BLOCKED",
+                    "reason": "Requires GEMINI_API_KEY, TEST_POSTGRES_DSN, RG_STAGING_PROJECT_ALLOWLIST, and staging Auth.",
+                },
+                "graph_extraction": {"status": "BLOCKED", "entities": 0, "relations": 0},
+            }
 
-        # Real Gemini 768-d embeddings using production GeminiProvider
-        if provider is not None:
+            vecs: list[list[float]] = []
+            sample_texts = [str(c.get("text") or "").strip() for c in chunks if str(c.get("text") or "").strip()]
+            if provider is not None:
+                try:
+                    vecs = provider.embed(
+                        sample_texts,
+                        task_type="RETRIEVAL_DOCUMENT",
+                        expected_dimension=768,
+                    )
+                    embedded_all += len(vecs)
+                    bad_dims = sum(1 for v in vecs if len(v) != 768)
+                    paper_result["embeddings"] = {
+                        "status": "PASSED" if bad_dims == 0 and len(vecs) == len(sample_texts) else "FAILED",
+                        "count": len(vecs),
+                        "dimension": 768,
+                        "dimension_mismatches": bad_dims,
+                    }
+                except Exception as exc:
+                    paper_result["embeddings"] = {
+                        "status": "FAILED",
+                        "count": 0,
+                        "error_type": type(exc).__name__,
+                    }
+
+            # Live staging pgvector persistence + real semantic retrieval using authenticated owner
+            if live_staging_ready and collection is not None and provider is not None and paper_result["embeddings"]["status"] == "PASSED":
+                gen_id = f"gen-real-eval-{pkey}-{run_tag}"
+                try:
+                    doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
+                    created = paper_identity.resolve_or_create_paper(
+                        access_token=jwt_a,
+                        identifiers=[doi],
+                        paper=paper_identity.PaperMetadataInput(
+                            title=str(item.get("title") or pkey),
+                            source_provider="manual_upload",
+                        ),
+                    )
+                    pid = str(created.paper_id)
+                    created_paper_ids.append(pid)
+                    ids = [f"{active_owner_id}:{pid}:{gen_id}:c{i}" for i in range(len(sample_texts))]
+                    metas = [
+                        {
+                            "owner_id": active_owner_id,
+                            "paper_uuid": pid,
+                            "paper_id": pid,
+                            "generation_id": gen_id,
+                            "generation_seq": 1,
+                            "chunk_id": f"c{i}",
+                            "chunk_index": i,
+                            "embedding_model": collection.embedding_model,
+                            "embedding_dimension": 768,
+                            "chunker_version": "section.v1",
+                            "content_fingerprint": f"cf-{run_tag}",
+                            "text_fingerprint": f"tf-{run_tag}-{i}",
+                            "metadata_fingerprint": f"mf-{run_tag}",
+                            "title": str(item.get("title") or pkey),
+                        }
+                        for i in range(len(sample_texts))
+                    ]
+                    collection.upsert(ids=ids, documents=sample_texts, metadatas=metas, embeddings=vecs)
+                    q_vec = provider.embed(
+                        [f"What is the main method and contribution of {item.get('title') or pkey}?"],
+                        task_type="RETRIEVAL_QUERY",
+                        expected_dimension=768,
+                    )[0]
+                    hits = collection.query(
+                        query_embeddings=[q_vec],
+                        n_results=3,
+                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": gen_id}]},
+                        include=["documents", "metadatas", "distances"],
+                    )
+                    returned_ids = hits["ids"][0] if hits.get("ids") else []
+                    paper_result["vector_storage_and_retrieval"] = {
+                        "status": "PASSED" if len(returned_ids) > 0 else "FAILED",
+                        "stored_count": len(ids),
+                        "retrieved_count": len(returned_ids),
+                        "generation_id": gen_id,
+                    }
+                    collection.delete(
+                        where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": gen_id}]}
+                    )
+                except Exception as exc:
+                    paper_result["vector_storage_and_retrieval"] = {
+                        "status": "FAILED",
+                        "error_type": type(exc).__name__,
+                    }
+
+            if has_gemini:
+                try:
+                    entities, relations, diagnostics = pipeline.extract_graph_with_diagnostics(metadata, chunks)
+                    paper_result["graph_extraction"] = {
+                        "status": "PASSED",
+                        "entities": len(entities),
+                        "relations": len(relations),
+                        "diagnostics": diagnostics,
+                    }
+                except Exception as exc:
+                    paper_result["graph_extraction"] = {
+                        "status": "FAILED",
+                        "entities": 0,
+                        "relations": 0,
+                        "error_type": type(exc).__name__,
+                    }
+            else:
+                paper_result["graph_extraction"]["reason"] = "GEMINI_API_KEY not configured."
+
+            per_paper.append(paper_result)
+    finally:
+        for pid in created_paper_ids:
             try:
-                sample_texts = [str(c.get("text") or "").strip() for c in chunks if str(c.get("text") or "").strip()]
-                vecs = provider.embed(
-                    sample_texts,
-                    task_type="RETRIEVAL_DOCUMENT",
-                    expected_dimension=768,
+                res = _requests.delete(
+                    f"{staging_url}/rest/v1/papers",
+                    params={"id": f"eq.{pid}"},
+                    headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
+                    timeout=10,
                 )
-                embedded_all += len(vecs)
-                bad_dims = sum(1 for v in vecs if len(v) != 768)
-                paper_result["embeddings"] = {
-                    "status": "PASSED" if bad_dims == 0 and len(vecs) == len(sample_texts) else "FAILED",
-                    "count": len(vecs),
-                    "dimension": 768,
-                    "dimension_mismatches": bad_dims,
-                }
+                if res.status_code not in (200, 204):
+                    cleanup_errors.append(f"DELETE paper {pid} returned HTTP {res.status_code}.")
             except Exception as exc:
-                paper_result["embeddings"] = {
-                    "status": "FAILED",
-                    "count": 0,
-                    "error_type": type(exc).__name__,
-                }
-
-        # Real graph extraction using production extract_graph_with_diagnostics()
-        if has_gemini:
-            try:
-                entities, relations, diagnostics = pipeline.extract_graph_with_diagnostics(metadata, chunks)
-                paper_result["graph_extraction"] = {
-                    "status": "PASSED",
-                    "entities": len(entities),
-                    "relations": len(relations),
-                    "diagnostics": diagnostics,
-                }
-            except Exception as exc:
-                paper_result["graph_extraction"] = {
-                    "status": "FAILED",
-                    "entities": 0,
-                    "relations": 0,
-                    "error_type": type(exc).__name__,
-                }
-        else:
-            paper_result["graph_extraction"]["reason"] = "GEMINI_API_KEY not configured."
-
-        per_paper.append(paper_result)
+                cleanup_errors.append(f"DELETE paper {pid} failed: {type(exc).__name__}.")
+        if live_staging_ready:
+            postgres_status_store.close_pool()
 
     stages["pdf_extraction_and_chunking"] = {"status": "PASSED", "total_chunks": extracted_all}
     stages["gemini_embeddings_768d"] = (
@@ -290,6 +458,15 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
             else {"status": "FAILED", "total_embeddings": embedded_all}
         )
     )
+    stages["vector_storage_and_retrieval"] = (
+        {"status": "PASSED"}
+        if live_staging_ready and all(p["vector_storage_and_retrieval"]["status"] == "PASSED" for p in per_paper)
+        else (
+            {"status": "BLOCKED", "reason": "Requires GEMINI_API_KEY, TEST_POSTGRES_DSN, RG_STAGING_PROJECT_ALLOWLIST, and staging Auth."}
+            if not live_staging_ready
+            else {"status": "FAILED"}
+        )
+    )
     stages["graph_extraction"] = (
         {"status": "PASSED"}
         if has_gemini and all(p["graph_extraction"]["status"] == "PASSED" for p in per_paper)
@@ -299,39 +476,23 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
             else {"status": "FAILED"}
         )
     )
-    stages["vector_storage_and_retrieval"] = {
-        "status": "BLOCKED",
-        "reason": (
-            "TEST_POSTGRES_DSN and RG_STAGING_PROJECT_ALLOWLIST required for live pgvector storage/retrieval."
-            if not has_staging_pg
-            else "Requires live staging harness invocation with authenticated owner_id."
-        ),
-    }
     stages["rag_qa_and_provenance"] = {
         "status": "BLOCKED",
-        "reason": (
-            "Requires GEMINI_API_KEY and live non-production pgvector retrieval."
-            if not (has_gemini and has_staging_pg)
-            else "Requires live staging harness invocation with authenticated owner_id."
-        ),
+        "reason": "Requires GEMINI_API_KEY and live non-production pgvector retrieval with workspace-scoped query_research().",
     }
     stages["neo4j_persistence_and_consistency"] = {
         "status": "BLOCKED",
         "reason": (
             "TEST_NEO4J_URI, TEST_NEO4J_USER, and TEST_NEO4J_PASSWORD are not configured."
             if not has_neo4j
-            else "Requires live staging harness invocation with authenticated owner_id."
+            else "Verified separately by test_live_staging_neo4j_connectivity_and_constraints."
         ),
     }
     stages["workflow_evaluation"] = {
         "status": "BLOCKED",
-        "reason": (
-            "Requires GEMINI_API_KEY and live non-production vector/graph stores."
-            if not (has_gemini and has_staging_pg and has_neo4j)
-            else "Requires live staging harness invocation with authenticated owner_id."
-        ),
+        "reason": "Requires live staging RAG Q&A, Neo4j persistence, and GEMINI_API_KEY together.",
     }
-    return {"stages": stages, "per_paper": per_paper}
+    return {"stages": stages, "per_paper": per_paper, "cleanup_errors": cleanup_errors}
 
 
 def main(argv: list[str] | None = None) -> int:

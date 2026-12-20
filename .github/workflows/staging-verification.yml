@@ -216,3 +216,26 @@ jobs:
             --junitxml=/tmp/live-staging-junit.xml \
             -q -rs
           python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"
+
+      - name: Run real-paper staging evaluation (temp PDFs cleaned automatically)
+        env:
+          APP_ENV: staging
+          INGESTION_STATUS_BACKEND: postgres
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.1-flash-lite
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
+        run: python -m backend.evaluation.run_real_eval --download --full
