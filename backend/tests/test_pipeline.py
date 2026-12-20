@@ -940,15 +940,20 @@ def test_get_paper_metadata_uses_external_identifiers_and_never_fetches_uuids(mo
     assert openalex_calls == []
     assert arxiv_calls == []
 
-    oa_doi_meta = pipeline.get_paper_metadata("doi:10.48550/ARXIV.1706.03762")
+    arxiv_doi_meta = pipeline.get_paper_metadata("doi:10.48550/ARXIV.1706.03762")
+    oa_doi_meta = pipeline.get_paper_metadata("doi:10.1109/ACCESS.2021.3069646")
     oa_id_meta = pipeline.get_paper_metadata("https://api.openalex.org/works/w2626778328")
     arxiv_meta = pipeline.get_paper_metadata("https://arxiv.org/abs/1706.03762v7")
 
     assert openalex_calls == [
-        "https://api.openalex.org/works/https://doi.org/10.48550/arxiv.1706.03762",
+        "https://api.openalex.org/works/https://doi.org/10.1109/access.2021.3069646",
         "https://openalex.org/W2626778328",
     ]
-    assert arxiv_calls == [(pipeline.ARXIV_API, {"id_list": "1706.03762v7"})]
+    assert arxiv_calls == [
+        (pipeline.ARXIV_API, {"id_list": "1706.03762"}),
+        (pipeline.ARXIV_API, {"id_list": "1706.03762v7"}),
+    ]
+    assert arxiv_doi_meta["id"] == "arxiv:1706.03762"
     assert oa_doi_meta["ids"]["pmid"] == "31452104"
     assert oa_id_meta["id"] == "https://openalex.org/W2626778328"
     assert arxiv_meta["id"] == "arxiv:1706.03762v7"

@@ -5,10 +5,12 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import inspect
 import ipaddress
 import json
+import logging
 import math
 import numbers
 import os
@@ -23,7 +25,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Sequence
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
@@ -88,6 +90,16 @@ MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(40 * 1024 * 1024)))
 MAX_PDF_PAGES = max(1, int(os.getenv("MAX_PDF_PAGES", "250")))
 MAX_PDF_EXTRACTED_CHARS = max(1000, int(os.getenv("MAX_PDF_EXTRACTED_CHARS", "1500000")))
 _ALLOWED_METADATA_HOSTS = {"api.openalex.org", "openalex.org", "export.arxiv.org", "arxiv.org"}
+_METADATA_MAX_RETRIES = 2
+_METADATA_MAX_REDIRECTS = 4
+_METADATA_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+_METADATA_BACKOFF_BASE_SECONDS = 0.5
+_METADATA_BACKOFF_MAX_SECONDS = 4.0
+_ARXIV_DOI_RE = re.compile(
+    r"^10\.48550/arxiv\.((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z-]+)?/\d{7})(?:v[1-9]\d*)?)$",
+    re.IGNORECASE,
+)
+_METADATA_LOGGER = logging.getLogger("researchgraph.metadata")
 CHUNK_SIZE = int(os.getenv("RAG_CHUNK_CHARS", "1800"))
 CHUNK_OVERLAP = int(os.getenv("RAG_CHUNK_OVERLAP_CHARS", "240"))
 MIN_CHUNK_CHARS = int(os.getenv("RAG_MIN_CHUNK_CHARS", "80"))
@@ -1196,28 +1208,173 @@ def _validate_metadata_url(url: str) -> None:
         raise PipelineError("Academic metadata request targeted an unsupported or insecure external host.")
 
 
+def _sanitize_content_type(raw_header: str | None) -> str:
+    if not isinstance(raw_header, str) or not raw_header.strip():
+        return "unknown"
+    return raw_header.split(";", 1)[0].strip().lower()[:80] or "unknown"
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not isinstance(header_value, str) or not header_value.strip():
+        return None
+    raw = header_value.strip()
+    try:
+        delay = float(raw)
+        if math.isfinite(delay):
+            return max(0.0, min(delay, _METADATA_BACKOFF_MAX_SECONDS))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, min(delta, _METADATA_BACKOFF_MAX_SECONDS))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _metadata_backoff_delay(attempt: int, retry_after: str | None = None) -> float:
+    parsed = _parse_retry_after(retry_after)
+    if parsed is not None:
+        return parsed
+    return min(_METADATA_BACKOFF_MAX_SECONDS, _METADATA_BACKOFF_BASE_SECONDS * (2 ** max(attempt, 0)))
+
+
 def _request_json(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     _validate_metadata_url(url)
-    try:
-        response = _session().get(url, params=params, timeout=(5, 30), allow_redirects=False)
-        if response.is_redirect:
-            location = response.headers.get("Location")
-            if not location:
-                raise PipelineError("Academic metadata host returned an invalid redirect.")
-            from urllib.parse import urljoin
-            redirected = urljoin(url, location)
-            _validate_metadata_url(redirected)
-            response.close()
-            response = _session().get(redirected, params=params, timeout=(5, 30), allow_redirects=False)
-        response.raise_for_status()
-        body = response.json()
-        if not isinstance(body, dict):
-            raise PipelineError("Academic metadata service returned an unexpected payload.")
-        return body
-    except PipelineError:
-        raise
-    except requests.RequestException as exc:
-        raise PipelineError(f"Academic metadata service could not be reached: {exc.__class__.__name__}.") from exc
+    last_error = "Academic metadata service could not be reached. Please try again."
+    for attempt in range(_METADATA_MAX_RETRIES + 1):
+        current_url = url
+        request_params = params
+        response: requests.Response | None = None
+        try:
+            for _ in range(_METADATA_MAX_REDIRECTS + 1):
+                _validate_metadata_url(current_url)
+                response = _session().get(current_url, params=request_params, timeout=(5, 30), allow_redirects=False)
+                if response.is_redirect:
+                    location = response.headers.get("Location")
+                    response.close()
+                    response = None
+                    if not location:
+                        raise PipelineError("Academic metadata host returned an invalid redirect.")
+                    current_url = urljoin(current_url, location)
+                    _validate_metadata_url(current_url)
+                    request_params = None
+                    continue
+                break
+            else:
+                raise PipelineError("Academic metadata host returned too many redirects.")
+
+            assert response is not None
+            host = (urlparse(current_url).hostname or "unknown").lower().rstrip(".")
+            status = int(getattr(response, "status_code", 0) or 0)
+            content_type = _sanitize_content_type(response.headers.get("Content-Type"))
+
+            if status in _METADATA_RETRYABLE_STATUSES:
+                retry_after = response.headers.get("Retry-After")
+                _METADATA_LOGGER.warning(
+                    "event=metadata_http_retry host=%s status=%s content_type=%s attempt=%s",
+                    host,
+                    status,
+                    content_type,
+                    attempt + 1,
+                )
+                last_error = (
+                    "Academic metadata service is temporarily rate-limiting requests. Please try again shortly."
+                    if status == 429
+                    else "Academic metadata service is temporarily unavailable. Please try again."
+                )
+                if attempt < _METADATA_MAX_RETRIES:
+                    time.sleep(_metadata_backoff_delay(attempt, retry_after))
+                    continue
+                raise PipelineError(last_error)
+
+            if 400 <= status < 500:
+                _METADATA_LOGGER.warning(
+                    "event=metadata_http_error host=%s status=%s content_type=%s",
+                    host,
+                    status,
+                    content_type,
+                )
+                raise PipelineError("Academic metadata service returned an error response.")
+
+            if status < 200 or status >= 300:
+                _METADATA_LOGGER.warning(
+                    "event=metadata_http_unexpected host=%s status=%s content_type=%s",
+                    host,
+                    status,
+                    content_type,
+                )
+                raise PipelineError("Academic metadata service returned an unexpected status response.")
+
+            raw_text = response.text if isinstance(getattr(response, "text", None), str) else ""
+            if not raw_text.strip():
+                _METADATA_LOGGER.warning(
+                    "event=metadata_empty_response host=%s status=%s content_type=%s attempt=%s",
+                    host,
+                    status,
+                    content_type,
+                    attempt + 1,
+                )
+                last_error = "Academic metadata service returned an empty response. Please try again."
+                if attempt < _METADATA_MAX_RETRIES:
+                    time.sleep(_metadata_backoff_delay(attempt))
+                    continue
+                raise PipelineError(last_error)
+
+            if content_type != "unknown" and "json" not in content_type:
+                _METADATA_LOGGER.warning(
+                    "event=metadata_unexpected_content_type host=%s status=%s content_type=%s attempt=%s",
+                    host,
+                    status,
+                    content_type,
+                    attempt + 1,
+                )
+                last_error = "Academic metadata service returned an unexpected response format. Please try again."
+                if attempt < _METADATA_MAX_RETRIES:
+                    time.sleep(_metadata_backoff_delay(attempt))
+                    continue
+                raise PipelineError(last_error)
+
+            try:
+                body = response.json()
+            except (ValueError, json.JSONDecodeError):
+                _METADATA_LOGGER.warning(
+                    "event=metadata_invalid_json host=%s status=%s content_type=%s attempt=%s",
+                    host,
+                    status,
+                    content_type,
+                    attempt + 1,
+                )
+                last_error = "Academic metadata service returned malformed data. Please try again."
+                if attempt < _METADATA_MAX_RETRIES:
+                    time.sleep(_metadata_backoff_delay(attempt))
+                    continue
+                raise PipelineError(last_error)
+
+            if not isinstance(body, dict):
+                raise PipelineError("Academic metadata service returned an unexpected payload.")
+            return body
+        except PipelineError:
+            raise
+        except requests.RequestException as exc:
+            host = (urlparse(current_url).hostname or "unknown").lower().rstrip(".")
+            _METADATA_LOGGER.warning(
+                "event=metadata_request_failed host=%s exc=%s attempt=%s",
+                host,
+                exc.__class__.__name__,
+                attempt + 1,
+            )
+            last_error = "Academic metadata service could not be reached. Please try again."
+            if attempt < _METADATA_MAX_RETRIES:
+                time.sleep(_metadata_backoff_delay(attempt))
+                continue
+            raise PipelineError(last_error) from exc
+        finally:
+            if response is not None:
+                response.close()
+    raise PipelineError(last_error)
 
 
 def _abstract_from_inverted(index: dict[str, list[int]] | None) -> str:
@@ -1291,6 +1448,22 @@ def _normalize_openalex(work: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _arxiv_doi_from_value(value: str) -> tuple[str | None, str | None]:
+    """Return ``(arxiv_id, normalized_doi)`` when ``value`` is an arXiv DOI (``10.48550/arXiv.<id>``)."""
+    if not isinstance(value, str) or not value.strip():
+        return None, None
+    try:
+        parsed = parse_external_identifier(value)
+    except InvalidIdentifierError:
+        return None, None
+    if parsed.kind != "external" or parsed.identifier is None or parsed.identifier.identifier_type != "doi":
+        return None, None
+    match = _ARXIV_DOI_RE.match(parsed.identifier.normalized_value)
+    if not match:
+        return None, None
+    return match.group(1), parsed.identifier.normalized_value
+
+
 def _arxiv_provider_id(value: str) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -1298,18 +1471,25 @@ def _arxiv_provider_id(value: str) -> str | None:
         parsed = parse_external_identifier(value)
     except InvalidIdentifierError:
         return None
-    if parsed.kind != "external" or parsed.identifier is None or parsed.identifier.identifier_type != "arxiv":
+    if parsed.kind != "external" or parsed.identifier is None:
         return None
-    version_match = re.search(r"(v[1-9]\d*)(?:\.pdf)?$", parsed.identifier.original_value.strip(), re.I)
-    if version_match:
-        return f"{parsed.identifier.normalized_value}{version_match.group(1).lower()}"
-    return parsed.identifier.normalized_value
+    if parsed.identifier.identifier_type == "arxiv":
+        version_match = re.search(r"(v[1-9]\d*)(?:\.pdf)?$", parsed.identifier.original_value.strip(), re.I)
+        if version_match:
+            return f"{parsed.identifier.normalized_value}{version_match.group(1).lower()}"
+        return parsed.identifier.normalized_value
+    if parsed.identifier.identifier_type == "doi":
+        match = _ARXIV_DOI_RE.match(parsed.identifier.normalized_value)
+        if match:
+            return match.group(1)
+    return None
 
 
 def _arxiv_metadata(value: str) -> dict[str, Any] | None:
     arxiv_id = _arxiv_provider_id(value)
     if not arxiv_id:
         return None
+    _, input_arxiv_doi = _arxiv_doi_from_value(value)
     try:
         response = _session().get(ARXIV_API, params={"id_list": arxiv_id}, timeout=(5, 30))
         response.raise_for_status()
@@ -1325,7 +1505,7 @@ def _arxiv_metadata(value: str) -> dict[str, Any] | None:
     authors = [author for author in authors if author["name"]]
     published = entry.findtext("a:published", default="", namespaces=ns)
     abstract = " ".join(entry.findtext("a:summary", default="", namespaces=ns).split())
-    raw_doi = entry.findtext("arxiv:doi", default="", namespaces=ns).strip() or None
+    raw_doi = entry.findtext("arxiv:doi", default="", namespaces=ns).strip() or input_arxiv_doi or None
     canonical = f"arxiv:{arxiv_id}"
     record: dict[str, Any] = {
         "id": canonical, "title": title, "authors": authors, "abstract": abstract,
@@ -1335,7 +1515,10 @@ def _arxiv_metadata(value: str) -> dict[str, Any] | None:
         "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}", "open_access": True, "topics": [],
     }
     extracted = extract_identifiers_from_arxiv(record)
-    record["ids"] = _preserved_provider_ids(None, extracted)
+    record["ids"] = _preserved_provider_ids(
+        {"doi": input_arxiv_doi} if input_arxiv_doi else None,
+        extracted,
+    )
     record["identifiers"] = serialize_identifier_records(extracted, default_provider="arxiv")
     return record
 
