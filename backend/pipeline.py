@@ -10006,6 +10006,12 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
         else:
             t0 = time.perf_counter()
             try:
+                raw_llm_timeout = os.getenv("RG_AI_SMOKE_LLM_TIMEOUT_SECONDS", "90").strip()
+                try:
+                    parsed_llm_timeout = float(raw_llm_timeout) if raw_llm_timeout else 90.0
+                    llm_timeout_seconds = max(1.0, parsed_llm_timeout) if math.isfinite(parsed_llm_timeout) else 90.0
+                except ValueError:
+                    llm_timeout_seconds = 90.0
                 reply = provider.complete(
                     [
                         {"role": "system", "content": "Respond with a single short word: ok."},
@@ -10013,8 +10019,8 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                     ],
                     json_mode=False,
                     max_tokens=max_tokens,
-                    max_retries=0,
-                    timeout=(4.0, 12.0),
+                    max_retries=2,
+                    timeout=(10.0, llm_timeout_seconds),
                 )
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["available"] = bool(str(reply or "").strip())
