@@ -316,12 +316,47 @@ _PAPERS_SELECT_COLUMNS = (
 )
 
 
+_LEGACY_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+
+
+def _resolve_server_activity_auth_headers(server_key: str, publishable_key: str) -> tuple[str, str | None]:
+    """Return ``(apikey, bearer_token)`` for trusted server-side Supabase writes.
+
+    Supports both modern Supabase secret API keys (``sb_secret_...`` sent in
+    ``apikey`` without ``Authorization: Bearer``) and legacy service-role JWTs
+    (sent in ``Authorization: Bearer`` alongside the publishable ``apikey``).
+    Never reveals key material in errors.
+    """
+    cleaned = server_key.strip() if isinstance(server_key, str) else ""
+    if not cleaned:
+        raise IdentityConfigurationError(
+            "SUPABASE_SERVICE_ROLE_KEY is required for trusted activity writes."
+        )
+    if any(ch.isspace() for ch in cleaned):
+        raise IdentityConfigurationError(
+            "SUPABASE_SERVICE_ROLE_KEY has an invalid format."
+        )
+    if cleaned.startswith("sb_secret_"):
+        suffix = cleaned[len("sb_secret_") :]
+        if not suffix:
+            raise IdentityConfigurationError(
+                "SUPABASE_SERVICE_ROLE_KEY has an invalid format."
+            )
+        return cleaned, None
+    if _LEGACY_JWT_RE.match(cleaned):
+        return publishable_key, cleaned
+    raise IdentityConfigurationError(
+        "SUPABASE_SERVICE_ROLE_KEY must be a Supabase secret key (sb_secret_...) "
+        "or a legacy service-role JWT."
+    )
+
+
 def _postgrest_request(
     method: str,
     *,
     project_url: str,
     publishable_key: str,
-    access_token: str,
+    access_token: str | None,
     resource: str,
     params: dict[str, str] | None = None,
     json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
@@ -329,9 +364,10 @@ def _postgrest_request(
 ) -> list[dict[str, Any]]:
     headers = {
         "apikey": publishable_key,
-        "Authorization": f"Bearer {access_token}",
         "Accept": "application/json",
     }
+    if access_token is not None:
+        headers["Authorization"] = f"Bearer {access_token}"
     if json_body is not None:
         headers["Content-Type"] = "application/json"
     if prefer:
@@ -749,13 +785,19 @@ def list_research_activity(caller: AuthenticatedCaller, *, limit: int = 50,
 def record_research_activity(caller: AuthenticatedCaller, values: dict[str, Any]) -> dict[str, Any] | None:
     caller_uuid, _caller_token = _validate_caller(caller)
     project_url, key = _supabase_rpc_config()
-    server_token = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    if not server_token:
-        raise IdentityConfigurationError("SUPABASE_SERVICE_ROLE_KEY is required for trusted activity writes.")
+    server_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    apikey_header, bearer_token = _resolve_server_activity_auth_headers(server_key, key)
     payload = {**values, "owner_id": caller_uuid}
-    rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=server_token,
-        resource="research_activity_events", params={"select": "*"}, json_body=payload,
-        prefer="return=representation,resolution=ignore-duplicates")
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=apikey_header,
+        access_token=bearer_token,
+        resource="research_activity_events",
+        params={"select": "*"},
+        json_body=payload,
+        prefer="return=representation,resolution=ignore-duplicates",
+    )
     return rows[0] if rows else None
 
 
