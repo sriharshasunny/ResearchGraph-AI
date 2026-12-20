@@ -421,8 +421,6 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
 
             if live_staging_ready and collection is not None and provider is not None and neo4j_driver is not None:
                 if paper_result["embeddings"]["status"] == "PASSED" and paper_result["graph_extraction"]["status"] == "PASSED":
-                    vec_gen_id = f"gen-eval-vec-{pkey}-{run_tag}"
-                    graph_gen_id = f"gen-eval-graph-{pkey}-{run_tag}"
                     try:
                         doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
                         created = paper_identity.resolve_or_create_paper(
@@ -434,80 +432,96 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                             ),
                         )
                         pid = str(created.paper_id)
-                        created_records.append(
-                            {"paper_id": pid, "vec_gen_id": vec_gen_id, "graph_gen_id": graph_gen_id}
-                        )
-                        chunk_ids = [f"c{i}" for i in range(len(sample_texts))]
-                        ids = [f"{active_owner_id}:{pid}:{vec_gen_id}:{cid}" for cid in chunk_ids]
-                        metas = [
-                            {
-                                "owner_id": active_owner_id,
-                                "paper_uuid": pid,
-                                "paper_id": pid,
-                                "generation_id": vec_gen_id,
-                                "generation_seq": 1,
-                                "chunk_id": cid,
-                                "chunk_index": i,
-                                "embedding_model": collection.embedding_model,
-                                "embedding_dimension": 768,
-                                "chunker_version": "section.v1",
-                                "content_fingerprint": f"cf-{run_tag}",
-                                "text_fingerprint": f"tf-{run_tag}-{i}",
-                                "metadata_fingerprint": f"mf-{run_tag}",
-                                "title": str(item.get("title") or pkey),
-                            }
-                            for i, cid in enumerate(chunk_ids)
-                        ]
-                        collection.upsert(ids=ids, documents=sample_texts, metadatas=metas, embeddings=vecs)
+                        rec_entry: dict[str, str] = {"paper_id": pid, "vec_gen_id": "", "graph_gen_id": ""}
+                        created_records.append(rec_entry)
 
-                        # Real semantic retrieval (vectors stay live until AFTER RAG completes)
-                        q_text = f"What is the main method and contribution of {item.get('title') or pkey}?"
-                        q_vec = provider.embed([q_text], task_type="RETRIEVAL_QUERY", expected_dimension=768)[0]
-                        hits = collection.query(
-                            query_embeddings=[q_vec],
-                            n_results=5,
-                            where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": vec_gen_id}]},
-                            include=["documents", "metadatas", "distances"],
-                        )
-                        returned_ids = hits["ids"][0] if hits.get("ids") else []
-                        retrieved_chunk_ids = {
-                            str((m or {}).get("chunk_id") or "")
-                            for m in ((hits.get("metadatas") or [[]])[0])
-                        }
-                        paper_result["vector_storage_and_retrieval"] = {
-                            "status": "PASSED" if len(returned_ids) > 0 else "FAILED",
-                            "stored_count": len(ids),
-                            "retrieved_count": len(returned_ids),
-                            "generation_id": vec_gen_id,
-                        }
+                        # Copy PDF so ingest_paper() may safely unlink its temp file after ingestion.
+                        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                            pdf_copy = Path(tf.name)
+                        shutil.copy2(Path(item["path"]), pdf_copy)
 
-                        # Real Neo4j canonical graph persistence using unique generation_id
-                        paper_meta = {**metadata, "id": pid, "paper_uuid": pid}
-                        graph_stats = pipeline._write_canonical_graph(
+                        claimed = pipeline.claim_ingestion_status(active_owner_id, pid)
+                        job_id = str(claimed.get("job_id") or "")
+                        if not job_id:
+                            raise RuntimeError(f"claim_ingestion_status returned no job_id for {pid}.")
+
+                        provider_meta = {
+                            "id": pid,
+                            "paper_uuid": pid,
+                            "title": str(item.get("title") or pkey),
+                            "doi": doi.normalized_value,
+                            "source_provider": "private_upload",
+                            "access_type": "private_upload",
+                        }
+                        pipeline.ingest_paper(
                             active_owner_id,
                             pid,
-                            paper_meta,
-                            chunks,
-                            entities,
-                            relations,
-                            generation_id=graph_gen_id,
-                            generation_seq=1,
-                            source_vector_generation_id=vec_gen_id,
-                            driver=neo4j_driver,
+                            provider_metadata=provider_meta,
+                            job_id=job_id,
+                            private_pdf_fetcher=lambda p=pdf_copy: p,
                         )
-                        paper_result["neo4j_persistence"] = {
-                            "status": "PASSED",
-                            "generation_id": graph_gen_id,
-                            "stats": graph_stats,
+
+                        # Verify published vector generation via production status lookup.
+                        pub_pairs = pipeline._published_vector_generations_for_papers(active_owner_id, [pid])
+                        pub_map = dict(pub_pairs)
+                        pub_vec_gen = pub_map.get(pid, "")
+                        status_row = pipeline.get_ingestion_status(active_owner_id, pid) or {}
+                        pub_graph_gen = str(status_row.get("graph_generation_id") or "").strip()
+                        rec_entry["vec_gen_id"] = pub_vec_gen
+                        rec_entry["graph_gen_id"] = pub_graph_gen
+
+                        if not pub_vec_gen:
+                            raise RuntimeError(f"vector_generation_id was not published for {pid}.")
+                        if not pub_graph_gen:
+                            raise RuntimeError(f"graph_generation_id was not published for {pid}.")
+
+                        # Retrieve chunks strictly from the published vector generation.
+                        pub_chunks = collection.get(
+                            where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": pub_vec_gen}]},
+                            include=["metadatas"],
+                        )
+                        published_chunk_ids = {
+                            str((m or {}).get("chunk_id") or "")
+                            for m in (pub_chunks.get("metadatas") or [])
+                            if isinstance(m, dict)
+                        }
+                        paper_result["vector_storage_and_retrieval"] = {
+                            "status": "PASSED" if len(published_chunk_ids) > 0 else "FAILED",
+                            "published_generation_id": pub_vec_gen,
+                            "stored_count": len(published_chunk_ids),
                         }
 
-                        # Real production RAG answer generation and citation verification
+                        # Production read-after-write verification in Neo4j.
+                        graph_read = pipeline.get_graph_for_paper(active_owner_id, pid)
+                        graph_nodes = list(graph_read.get("nodes") or [])
+                        graph_edges = list(graph_read.get("edges") or [])
+                        paper_result["neo4j_persistence"] = {
+                            "status": "PASSED" if graph_nodes else "FAILED",
+                            "published_graph_generation_id": pub_graph_gen,
+                            "node_count": len(graph_nodes),
+                            "edge_count": len(graph_edges),
+                        }
+
+                        # Production RAG answer generation & citation/provenance verification.
+                        q_text = f"What is the main method and contribution of {item.get('title') or pkey}?"
                         rag_resp = pipeline.query_research(active_owner_id, q_text, paper_ids=[pid])
+                        answer_type = str(rag_resp.get("answer_type") or "")
                         citations = list(rag_resp.get("citations") or [])
-                        prov = _verify_citations_against_chunks(citations, retrieved_chunk_ids)
+                        prov = _verify_citations_against_chunks(citations, published_chunk_ids)
+                        cross_paper_leak = any(
+                            str(c.get("paper_uuid") or c.get("paper_id") or pid) != pid
+                            for c in citations
+                        )
+                        rag_ok = (
+                            answer_type != "insufficient_context"
+                            and bool(str(rag_resp.get("answer") or "").strip())
+                            and prov["verified"]
+                            and not cross_paper_leak
+                        )
                         paper_result["rag_qa"] = {
-                            "status": "PASSED" if prov["verified"] and str(rag_resp.get("answer") or "").strip() else "FAILED",
-                            "answer_type": rag_resp.get("answer_type"),
+                            "status": "PASSED" if rag_ok else "FAILED",
+                            "answer_type": answer_type,
+                            "cross_paper_leak": cross_paper_leak,
                             "provenance": prov,
                         }
 
@@ -525,14 +539,14 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
         # Clean ONLY records created by the current run; report every failure explicitly.
         for rec in created_records:
             pid = rec["paper_id"]
-            if neo4j_driver is not None:
+            if neo4j_driver is not None and rec.get("graph_gen_id"):
                 try:
                     pipeline._delete_graph_generation_in_neo4j(
                         neo4j_driver, active_owner_id, pid, rec["graph_gen_id"]
                     )
                 except Exception as exc:
                     cleanup_errors.append(f"Neo4j cleanup {rec['graph_gen_id']}: {type(exc).__name__}.")
-            if collection is not None:
+            if collection is not None and rec.get("vec_gen_id"):
                 try:
                     collection.delete(
                         where={"$and": [{"owner_id": active_owner_id}, {"paper_uuid": pid}, {"generation_id": rec["vec_gen_id"]}]}
@@ -544,6 +558,19 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         cleanup_errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {rec['vec_gen_id']}.")
                 except Exception as exc:
                     cleanup_errors.append(f"pgvector cleanup {rec['vec_gen_id']}: {type(exc).__name__}.")
+            if live_staging_ready:
+                try:
+                    with postgres_status_store.write_transaction() as tx:
+                        tx.execute(
+                            "DELETE FROM app_private.paper_ingestion_runtime_aliases WHERE owner_id = ? AND canonical_paper_id = ?",
+                            (active_owner_id, pid),
+                        )
+                        tx.execute(
+                            "DELETE FROM app_private.paper_ingestion_runtime_state WHERE owner_id = ? AND paper_id = ?",
+                            (active_owner_id, pid),
+                        )
+                except Exception as exc:
+                    cleanup_errors.append(f"status cleanup {pid}: {type(exc).__name__}.")
             try:
                 res = _requests.delete(
                     f"{staging_url}/rest/v1/papers",
