@@ -1013,6 +1013,17 @@ def claim_ingestion_status(
             if existing_canonical and existing_canonical != status_paper_id:
                 raise IngestionAliasConflictError(candidate_key, existing_canonical, status_paper_id)
         if candidates:
+            if any(
+                isinstance(cand, dict)
+                and (
+                    cand.get("retired_for_cleanup_vector_generation_id")
+                    or cand.get("retired_for_cleanup_graph_generation_id")
+                )
+                for _key, cand in candidates
+            ):
+                raise PipelineError(
+                    f"Refusing to claim ingestion for {status_paper_id}: incomplete generation cleanup markers exist."
+                )
             winning_key, winning_raw, consolidated = _consolidate_owner_status_candidates(
                 candidates,
                 primary_key=status_paper_id,

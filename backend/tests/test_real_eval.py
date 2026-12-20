@@ -753,6 +753,97 @@ def test_full_two_attempt_partial_cleanup_retry_with_real_pipeline_tracking(monk
     assert remote_graph == {}
 
 
+def test_claim_ingestion_status_refuses_new_claim_during_incomplete_cleanup(monkeypatch, tmp_path):
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path / "claim_guard"))
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    pipeline._save_status(
+        owner,
+        paper,
+        status="ready",
+        vector_ready=True,
+        graph_ready=True,
+        vector_generation_id="vgen-1",
+        graph_generation_id="ggen-1",
+        source_vector_generation_id="vgen-1",
+        reclaimable_vector_generations=[],
+        reclaimable_graph_generations=[],
+    )
+    pipeline.retire_paper_generations(
+        owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
+    )
+    with pytest.raises(pipeline.PipelineError, match="incomplete generation cleanup markers exist"):
+        pipeline.claim_ingestion_status(
+            owner,
+            paper,
+            provider_metadata={"id": paper, "paper_uuid": paper, "title": "Eval Paper"},
+        )
+    # Durable cleanup markers remain intact after refused claim
+    st = pipeline.get_ingestion_status(owner, paper)
+    assert st["retired_for_cleanup_vector_generation_id"] == "vgen-1"
+    assert st["retired_for_cleanup_graph_generation_id"] == "ggen-1"
+
+
+def test_delete_paper_status_and_aliases_through_compat_connection(monkeypatch):
+    from contextlib import contextmanager
+    from backend import postgres_status_store
+    from backend.postgres_status_store import _CompatConnection
+
+    # In-memory tables keyed by (owner_id, paper_id)
+    aliases = {("owner-a", "paper-a"): 1, ("owner-b", "paper-b"): 1}
+    states = {("owner-a", "paper-a"): 1, ("owner-b", "paper-b"): 1}
+    executed_sql: list[str] = []
+
+    class _FakeCur:
+        def __init__(self, rowcount=0, cnt=0):
+            self.rowcount = rowcount
+            self._cnt = cnt
+
+        def fetchone(self):
+            return {"cnt": self._cnt}
+
+    class _FakeRawConn:
+        def execute(self, sql, params=()):
+            executed_sql.append(sql)
+            o, p = params
+            if sql.startswith("DELETE FROM app_private.paper_ingestion_runtime_aliases"):
+                rc = aliases.pop((o, p), 0)
+                return _FakeCur(rowcount=rc)
+            if sql.startswith("DELETE FROM app_private.paper_ingestion_runtime_state"):
+                rc = states.pop((o, p), 0)
+                return _FakeCur(rowcount=rc)
+            if "SELECT COUNT(*)" in sql and "paper_ingestion_runtime_aliases" in sql:
+                return _FakeCur(cnt=aliases.get((o, p), 0))
+            if "SELECT COUNT(*)" in sql and "paper_ingestion_runtime_state" in sql:
+                return _FakeCur(cnt=states.get((o, p), 0))
+            return _FakeCur()
+
+    @contextmanager
+    def _fake_tx():
+        yield _CompatConnection(_FakeRawConn(), write=True)
+
+    monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx)
+    res = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
+    assert res == {
+        "aliases_deleted": 1,
+        "statuses_deleted": 1,
+        "aliases_remaining": 0,
+        "statuses_remaining": 0,
+    }
+    # Owner B's records remain completely untouched
+    assert aliases == {("owner-b", "paper-b"): 1}
+    assert states == {("owner-b", "paper-b"): 1}
+    # Neither COUNT(*) query received FOR UPDATE
+    count_queries = [q for q in executed_sql if "SELECT COUNT(*)" in q]
+    assert len(count_queries) == 2
+    assert all("FOR UPDATE" not in q for q in count_queries)
+
+
 def test_reconcile_domain_generations_respects_target_allowlist(monkeypatch):
     from backend import pipeline
 
