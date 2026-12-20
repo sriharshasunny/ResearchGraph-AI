@@ -743,7 +743,7 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         )
         promoted_asset = private_assets.update_paper_asset_status(
             caller_a,
-            created_asset.id,
+            created_asset.asset_id,
             processing_status="indexed",
             published_generation_id=gen_published,
             clear_error=True,
@@ -751,7 +751,7 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         assert promoted_asset is not None
         before_asset = private_assets.get_latest_paper_asset(caller_a, paper_id)
         assert before_asset is not None
-        assert before_asset.id == created_asset.id
+        assert before_asset.asset_id == created_asset.asset_id
         assert before_asset.processing_status == "indexed"
         assert before_asset.published_generation_id == gen_published
         assert private_assets.get_latest_paper_asset(caller_b, paper_id) is None
@@ -857,7 +857,7 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         # 4b. Verify publication pointer and status on public.paper_assets are unchanged
         after_asset = private_assets.get_latest_paper_asset(caller_a, paper_id)
         assert after_asset is not None
-        assert after_asset.id == before_asset.id
+        assert after_asset.asset_id == before_asset.asset_id
         assert after_asset.published_generation_id == gen_published
         assert after_asset.published_generation_id != gen_failed
         assert after_asset.processing_status == before_asset.processing_status == "indexed"
