@@ -251,9 +251,9 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <div class="hr"><a class="btn" href="#">Log in</a><a class="btn c" href="#">Launch Cockpit →</a></div></header>
 <section class="hero" id="top"><div class="L">
 <span class="tag"><span>⬡</span> KNOWLEDGE GRAPH · SEMANTIC RETRIEVAL · GROUNDED AI</span>
-<h1>The Quantum<br>Graph for<br><span>Autonomous<br>Research.</span></h1>
+<h1>The Knowledge<br>Graph for<br><span>Research.</span></h1>
 <p class="lead">Connect research papers, build knowledge graphs, and get reliable AI insights.</p>
-<div class="cta"><a class="btn p" href="#"><span>⌬</span> Launch Neural Graph →</a><a class="btn" href="#features">System Telemetry</a></div>
+<div class="cta"><a class="btn p" href="#"><span>⌬</span> Open Research Workspace →</a><a class="btn" href="#features">Explore Capabilities</a></div>
 <div class="feat">
 <div><small>DISCOVERY</small><b>Paper Search</b><span>Scholarly sources</span></div>
 <div><small>TOPOLOGY</small><b>Knowledge Graph</b><span>Linked concepts</span></div>
@@ -275,8 +275,8 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <div class="card rv" style="--i:0">
 <em>01</em>
 <div class="card-hd"><span class="step-badge">INGESTION</span><h3>Paper Discovery &amp; Private PDF Upload</h3></div>
-<p>Search OpenAlex and arXiv or upload private PDFs into user-specific workspaces, parsing text sections, page metadata, and DOI-verified bibliographic details.</p>
-<div class="card-ft"><span>SOURCE INGESTION</span><span class="st-live">● ACTIVE</span></div>
+<p>Search OpenAlex and arXiv or upload private PDFs into user-specific workspaces, parsing text sections, page metadata, and bibliographic metadata and available DOI identifiers.</p>
+<div class="card-ft"><span>SOURCE INGESTION</span><span class="st-live">● AVAILABLE</span></div>
 </div>
 <div class="card rv" style="--i:1">
 <em>02</em>
@@ -303,13 +303,13 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <span class="c-tag">GRAPH EXPLORER</span>
 </div>
 <div class="card rv" style="--i:1">
-<div class="ic">✦</div><h3>Research Gap &amp; Idea Discovery</h3>
-<p>Review connections across your saved literature to spot shared methods, open questions, and underexplored themes.</p>
+<div class="ic">✦</div><h3>Research Connections</h3>
+<p>Explore linked concepts and methods across your saved papers to identify themes worth investigating.</p>
 <span class="c-tag">DISCOVERY VIEW</span>
 </div>
 <div class="card rv" style="--i:2">
 <div class="ic">⛓</div><h3>Citation &amp; Source Provenance</h3>
-<p>Trace synthesized statements back to the originating paper, DOI link, page number, and supporting passage.</p>
+<p>Trace synthesized statements to their source paper and supporting passage, with DOI and page details where available.</p>
 <span class="c-tag">SOURCE TRACE</span>
 </div>
 <div class="card rv" style="--i:3">
@@ -324,7 +324,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 </div>
 <div class="card rv" style="--i:5">
 <div class="ic">◈</div><h3>Evidence-Grounded Answers</h3>
-<p>Responses are grounded in retrieved source passages and verified citations with page and section provenance.</p>
+<p>Responses are grounded in retrieved source passages, with citations and page or section provenance where available.</p>
 <span class="c-tag">CITED SOURCE LOG</span>
 </div>
 </div>
@@ -333,7 +333,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <div class="card"><small>DISCOVERY</small><b style="font-size:clamp(20px,2vw,26px)">Research Paper Discovery</b><span>Search scholarly sources and upload private PDFs into organized workspaces.</span></div>
 <div class="card"><small>RETRIEVAL</small><b style="font-size:clamp(20px,2vw,26px)">Semantic Research Retrieval</b><span>Hybrid vector and keyword search retrieves relevant passages with page provenance.</span></div>
 <div class="card"><small>GRAPH</small><b style="font-size:clamp(20px,2vw,26px)">Knowledge Graph Exploration</b><span>Explore concepts, methods, datasets, and relationships connecting your papers.</span></div>
-<div class="card"><small>WORKSPACE</small><b style="font-size:clamp(20px,2vw,26px)">Evidence-Grounded Answers</b><span>Ask multi-part questions and compare studies with cited, verifiable sources.</span></div>
+<div class="card"><small>WORKSPACE</small><b style="font-size:clamp(20px,2vw,26px)">Evidence-Grounded Answers</b><span>Ask multi-part questions and compare studies with citations to the retrieved sources.</span></div>
 </div></div></section>
 <section class="sec" style="padding-top:0"><div class="W"><div class="cta2 rv">
 <span class="eyebrow" style="color:#38bdf8">EXPLORE YOUR RESEARCH</span>
@@ -508,7 +508,7 @@ function layout(){const w=innerWidth,h=innerHeight;wide=w>=900;updateScrollBound
 let px,cx,cy;if(wide){px=Math.min(h*.218,w*.122);cx=w*.70;cy=h*.51}else{px=Math.min(w*.245,h*.122);cx=w*.5;cy=h*.25}
 D=h*RG/(2*TH*px);C.rotation.set(0,0,0);G.position.set((cx/w*2-1)*D*TH*AS,(1-cy/h*2)*D*TH,0);G.scale.setScalar(RG);GPX={x:cx,y:cy,r:px};GW.copy(G.position);L0={nx:cx/w*2-1,ny:1-cy/h*2,px};placePlanets();updateKbPos();
 chips.forEach((e,i)=>{const dy=chipsD[i][3]*px,ex=cx+Math.sqrt(px*px-dy*dy)+16;e.style.display=w>=1100?'block':'none';e.style.transform=`translate(${ex}px,${cy+dy-e.offsetHeight/2}px)`})}
-/* ---------- 3D Quantum Knowledge Synthesizer ---------- */
+/* ---------- 3D Research Knowledge Graph Scene ---------- */
 const kbGroup=new T.Group();S.add(kbGroup);
 const kbBase=new T.Mesh(new T.CylinderGeometry(.95,1.25,.28,6),new T.MeshStandardMaterial({color:0x0f1c3a,metalness:.88,roughness:.25,emissive:0x081326,emissiveIntensity:.8}));
 kbBase.position.y=-.45;kbGroup.add(kbBase);
@@ -1203,8 +1203,8 @@ window.addEventListener('DOMContentLoaded', () => {
     const href = (target.getAttribute('href') || '').trim();
     const text = (target.textContent || '').trim().toLowerCase();
 
-    // Launch Neural Graph uses the existing React registration flow.
-    if (text.includes('launch neural graph')) {
+    // Open Research Workspace uses the existing React registration flow.
+    if (text.includes('open research workspace')) {
       e.preventDefault();
       notifyParent('NAVIGATE_AUTH', 'REGISTER');
       return;
