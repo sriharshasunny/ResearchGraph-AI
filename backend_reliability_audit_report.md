@@ -11,8 +11,8 @@
 - **OpenAI / ChromaDB check:** **0** `openai` or `chromadb` imports exist in any active backend module (`backend/*.py`). Only legacy docstrings/log labels (e.g., `store=chromadb` in `reconciler.py`) remain.
 - **Defect fixed in this audit:** Added Google Gemini `AIza...` API key and `postgres(ql)://` DSN password redaction to `backend/observability.py:redact_sensitive_text()`, plus 5 regression tests in `backend/tests/test_backend_audit_hardening.py`.
 - **Previously reported failures re-verified:** All 4 local historical defects (`_InMemoryNeo4jGraphSimulator`, `test_private_assets.py` 500→202, Neo4j partial failure/reconciliation tests, OpenAlex HTML-page URL bug) are **resolved and passing**.
-- **Remaining blocker for live production sign-off:** The **15 credential-gated live staging integration tests** were skipped because `TEST_SUPABASE_*`, `TEST_POSTGRES_DSN`, `TEST_STATUS_OWNER_ID`, `TEST_NEO4J_*`, and `GEMINI_API_KEY` are not configured in this shell.
-- **Release readiness decision:** **`READY FOR STAGING REVIEW`** (NOT marked ready for production until the 15 live staging tests pass against non-production infrastructure).
+- **Remaining blocker for live production sign-off:** The **16 credential-gated live staging integration tests** (including the newly added `test_live_staging_pgvector_batch_rollback_and_isolation`) were skipped because `TEST_SUPABASE_*`, `TEST_POSTGRES_DSN`, `TEST_STATUS_OWNER_ID`, `TEST_NEO4J_*`, and `GEMINI_API_KEY` are not configured in this shell. The real academic-paper evaluation (`backend.evaluation.run_real_eval`) is also **BLOCKED** (`ready_for_full_real_eval: false`).
+- **Release readiness decision:** **`NOT READY FOR PRODUCTION — BLOCKED ON LIVE STAGING VERIFICATION`** (local mocked tests alone do not authorize production release; run the hardened `.github/workflows/staging-verification.yml` workflow against `eeipjpnxbqjbgmqlxpxp` with zero skipped live tests before sign-off).
 
 ---
 
@@ -103,8 +103,9 @@ Extracted via AST inspection of `backend/main.py` (`5 PUBLIC`, `67 AUTH`):
 - `backend/pipeline.py` — immediate first renewal & transient-error retry in `_LeaseHeartbeat._run()`, plus safe `response.close()` guarded in `try/except` in `_arxiv_metadata()`.
 - `backend/sqlite_status_store.py` — moved `ensure_schema(conn)` inside `BEGIN IMMEDIATE` write transaction.
 - `backend/metadata_resolution.py` — safe `response.close()` guarded in `try/except` in `fetch_crossref_doi_metadata()` and `fetch_openalex_doi_metadata()`.
-- `.github/workflows/staging-verification.yml` — added optional `workflow_dispatch.inputs.target_ref` so staging verification can target any branch/commit instead of hardcoding `feature/pgvector-backend-migration` (all non-production allowlist and safety checks preserved).
-- `backend/tests/test_backend_audit_hardening.py` (new) — 9 security, compatibility, performance, and resource-lifecycle regression tests (including `close()` exception safety).
+- `.github/workflows/staging-verification.yml` — passes `inputs.target_ref` strictly via `env:`, rejects shell-unsafe formats (`^[A-Za-z0-9._/-]+$`, no leading `-`, no `..`), and verifies `git merge-base --is-ancestor` reachability from `feature/backend-complete-reliability-audit` before exposing any staging secret (all non-production allowlist, DSN identity, production exclusion, and strict no-skip safeguards preserved).
+- `backend/tests/test_backend_audit_hardening.py` (new) — 13 mocked unit/regression tests covering secret redaction, pgvector scoping, auth validation, forbidden imports, batched `executemany`, single-checkout heartbeat, PostgreSQL pool lifecycle (missing DSN, invalid config, init failure, stale-connection check, interruption/recovery, shutdown/recreation, DSN change), and exhaustive HTTP response cleanup for Crossref, OpenAlex, and arXiv (success, HTTP errors, JSON/XML parse failures, network exceptions, and `close()` exceptions).
+- `backend/tests/integration/test_staging_validation.py` — added `test_live_staging_pgvector_batch_rollback_and_isolation` covering real staging single-row insert, multi-row batch insert, duplicate upsert, invalid-row rejection, explicit SQL transaction rollback inside `write_transaction()`, 60-row large batch, metadata persistence, embedding dimension validation, two-owner isolation, and published-generation safety after failed batches.
 - `backend/tests/test_pipeline.py` — added 2 `_LeaseHeartbeat` regression tests (`test_lease_heartbeat_retries_transient_error_and_stops_on_lease_lost`, `test_lease_heartbeat_renews_immediately_on_start`).
 - `backend_reliability_audit_report.md` (new) — this committed audit report.
 
@@ -138,12 +139,16 @@ Extracted via AST inspection of `backend/main.py` (`5 PUBLIC`, `67 AUTH`):
 
 ---
 
-## F. Test Results (Separated Honestly)
+## F. Test & Evaluation Results (Separated Honestly)
 
-| Suite | Passed | Failed | Skipped / Blocked |
-| --- | --- | --- | --- |
-| Unit / API / Mocked / Security / In-memory Neo4j (`backend/tests/` with `APP_ENV=test`, `INGESTION_STATUS_BACKEND=sqlite`) | **439** | **0** | 0 |
-| Live Staging Supabase / PostgreSQL / pgvector / Neo4j / Gemini | 0 | 0 | **15 blocked** (missing `TEST_*` / `GEMINI_API_KEY` env vars) |
+| Verification Category | Passed | Failed | Skipped / Blocked | Notes |
+| --- | --- | --- | --- | --- |
+| Local mocked / unit / API / security / in-memory Neo4j (`backend/tests/` with `APP_ENV=test`, `INGESTION_STATUS_BACKEND=sqlite`) | **443** | **0** | 0 | Includes mocked `psycopg_pool` lifecycle tests and mocked HTTP cleanup tests; does **not** talk to live PostgreSQL, Supabase, Neo4j, or Gemini |
+| GitHub CI (PR #14, previous run #89 @ `c0aa0f1`) | Backend: **439**, Frontend: **52** | **0** | **15 skipped** | New CI run will trigger upon pushing these commits |
+| Actual PostgreSQL & pgvector integration tests (`test_postgres_status_store.py`, `test_live_staging_pgvector_*`, `test_live_staging_postgres_dsn*`) | 0 | 0 | **6 blocked** | Require `TEST_POSTGRES_DSN`, `TEST_STATUS_OWNER_ID`, and non-production Supabase staging credentials |
+| Live staging tests (Supabase Auth/RLS, Storage, Neo4j, Gemini — total across suite) | 0 | 0 | **16 blocked** | Enforced zero-skip via `.github/workflows/staging-verification.yml` when run with staging secrets |
+| Deterministic synthetic evals (`rag_eval`, `graph_eval`, `research_workflow_eval`) | Exited `0` | 0 | 0 | Synthetic fixtures only; no live LLM calls |
+| Real academic-paper & Gemini evaluation (`backend.evaluation.run_real_eval`) | **0 (not executed)** | 0 | **BLOCKED** | Exit code `0` reflects readiness reporting only (`ready_for_full_real_eval: false`: 3 arXiv PDF fixtures missing locally + `GEMINI_API_KEY` not configured) |
 
 ---
 
@@ -153,12 +158,14 @@ Extracted via AST inspection of `backend/main.py` (`5 PUBLIC`, `67 AUTH`):
 - **pgvector isolation (`backend/postgres_vector_store.py`):** Schema-qualified `OPERATOR(extensions.<=>)`, dimension locked to `768`, strict field allowlist, mandatory `_owner_is_guaranteed()` on `query()`, `get()`, and `delete()`. No API route exposes `count()`.
 - **Low-priority follow-ups (non-blocking):**
   - Rename legacy `"chromadb"` log/docstring labels in `reconciler.py` & `pipeline.py` to avoid operator confusion.
-  - Consider adding explicit `timeout` / `max_lifetime` tuning on `psycopg_pool.ConnectionPool` in `postgres_status_store.py` under load testing.
+  - Tune `RG_STATUS_DB_POOL_SIZE` / `RG_STATUS_DB_POOL_TIMEOUT_SECONDS` under real staging load testing.
 
 ---
 
 ## H. Release Readiness
 
-**`READY FOR STAGING REVIEW`**
+**`BLOCKED ON LIVE STAGING VERIFICATION`**
 
-Before production sign-off, execute the existing opt-in GitHub Actions `run_live_staging_tests=true` workflow against staging Supabase (`eeipjpnxbqjbgmqlxpxp`), staging Neo4j, and Gemini to clear the 15 blocked live integration tests.
+Do **not** merge or deploy based on local mocked test counts (`443 passed`). Before production sign-off:
+1. Run the hardened `.github/workflows/staging-verification.yml` workflow against non-production staging (`eeipjpnxbqjbgmqlxpxp`) and confirm **all 16 live staging tests pass with 0 skips** (PostgreSQL, pgvector batch/rollback/isolation, Supabase Auth/RLS, private Storage, Neo4j, and Gemini).
+2. Stage the 3 open-access PDF fixtures (`1706.03762`, `2005.11401`, `2404.16130`) with `GEMINI_API_KEY` configured to run the real-world evaluation (`ready_for_full_real_eval: true`).
