@@ -632,15 +632,18 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
     monkeypatch.setenv("SUPABASE_DB_URL", dsn)
     monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
 
+    import hashlib
     import requests
-    from backend import postgres_status_store
-    from backend.auth import verify_access_token
+    from backend import postgres_status_store, private_assets
+    from backend.auth import AuthenticatedCaller, verify_access_token
     from backend.identifiers import normalize_doi
     from backend.postgres_vector_store import PgVectorStoreError, PostgresVectorCollection
 
     owner_a = str(verify_access_token(jwt_a))
     owner_b = str(verify_access_token(jwt_b))
     assert owner_a != owner_b
+    caller_a = AuthenticatedCaller(user_id=owner_a, access_token=jwt_a)
+    caller_b = AuthenticatedCaller(user_id=owner_b, access_token=jwt_b)
 
     run_tag = uuid.uuid4().hex[:12]
     paper_id: str | None = None
@@ -725,6 +728,33 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         assert by_id[single_id][0] == "Updated c0 chunk."
         assert by_id[single_id][1]["section"] == "Introduction"
         assert by_id[single_id][1]["page"] == 2
+
+        # 2b. Create an owner-scoped public.paper_assets record and record its publication pointer
+        asset_checksum = hashlib.sha256(f"rg-batch-test-{run_tag}".encode("utf-8")).hexdigest()
+        created_asset = private_assets.create_paper_asset_record(
+            caller_a,
+            paper_id=paper_id,
+            storage_path=f"{owner_a}/{paper_id}/batch-{run_tag}.pdf",
+            file_name=f"batch-{run_tag}.pdf",
+            byte_size=1024,
+            checksum_sha256=asset_checksum,
+            version_number=1,
+            processing_status="uploaded",
+        )
+        promoted_asset = private_assets.update_paper_asset_status(
+            caller_a,
+            created_asset.id,
+            processing_status="indexed",
+            published_generation_id=gen_published,
+            clear_error=True,
+        )
+        assert promoted_asset is not None
+        before_asset = private_assets.get_latest_paper_asset(caller_a, paper_id)
+        assert before_asset is not None
+        assert before_asset.id == created_asset.id
+        assert before_asset.processing_status == "indexed"
+        assert before_asset.published_generation_id == gen_published
+        assert private_assets.get_latest_paper_asset(caller_b, paper_id) is None
 
         # 3. Invalid row in a batch (dimension mismatch) must fail and leave zero rows for gen_failed
         with pytest.raises(PgVectorStoreError, match="dimension mismatch"):
@@ -823,6 +853,16 @@ def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
         assert after_by_id[single_id][0] == "Updated c0 chunk."
         assert after_by_id[single_id][1]["section"] == "Introduction"
         assert after_by_id[single_id][1]["page"] == 2
+
+        # 4b. Verify publication pointer and status on public.paper_assets are unchanged
+        after_asset = private_assets.get_latest_paper_asset(caller_a, paper_id)
+        assert after_asset is not None
+        assert after_asset.id == before_asset.id
+        assert after_asset.published_generation_id == gen_published
+        assert after_asset.published_generation_id != gen_failed
+        assert after_asset.processing_status == before_asset.processing_status == "indexed"
+        assert after_asset.error_message == before_asset.error_message
+        assert private_assets.get_latest_paper_asset(caller_b, paper_id) is None
 
         # 5. Large batch (60 rows) + two-owner isolation
         large_n = 60
