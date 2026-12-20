@@ -220,3 +220,49 @@ def test_metadata_and_arxiv_http_responses_are_always_closed(monkeypatch):
     pipeline._arxiv_metadata("arxiv:2512.09492")
 
     assert closed == {"crossref": True, "openalex": True, "arxiv": True}
+
+
+def test_http_close_exception_never_overrides_result_or_error(monkeypatch):
+    class _ExplodingCloseResp:
+        def __init__(self, status_code: int = 200, text: str = ""):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self):
+            return {
+                "status": "ok",
+                "message": {
+                    "DOI": "10.1109/ACCESS.2021.3069646",
+                    "title": ["Plant Disease Detection and Classification by Deep Learning—A Review"],
+                },
+            }
+
+        def raise_for_status(self):
+            return None
+
+        def close(self):
+            raise RuntimeError("socket close failed")
+
+    rec = metadata_resolution.fetch_crossref_doi_metadata(
+        "10.1109/ACCESS.2021.3069646",
+        http_get=lambda _u, _h, _t: _ExplodingCloseResp(200),
+    )
+    assert rec is not None
+    assert rec.doi == "10.1109/access.2021.3069646"
+
+    atom = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<entry><id>http://arxiv.org/abs/2512.09492</id>"
+        "<title>Safe Close</title><summary>Summary</summary>"
+        "<published>2025-12-10T00:00:00Z</published></entry></feed>"
+    )
+
+    class _FakeSession:
+        def get(self, _url, params=None, timeout=None):
+            return _ExplodingCloseResp(200, atom)
+
+    monkeypatch.setattr(pipeline, "_session", lambda: _FakeSession())
+    arxiv_rec = pipeline._arxiv_metadata("arxiv:2512.09492")
+    assert arxiv_rec is not None
+    assert arxiv_rec["title"] == "Safe Close"

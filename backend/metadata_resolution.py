@@ -224,7 +224,10 @@ def fetch_crossref_doi_metadata(
     finally:
         close_fn = getattr(response, "close", None)
         if callable(close_fn):
-            close_fn()
+            try:
+                close_fn()
+            except Exception:
+                pass
     if not payload:
         return None
     message = payload.get("message")
@@ -293,7 +296,10 @@ def fetch_openalex_doi_metadata(
     finally:
         close_fn = getattr(response, "close", None)
         if callable(close_fn):
-            close_fn()
+            try:
+                close_fn()
+            except Exception:
+                pass
     if not payload:
         return None
 

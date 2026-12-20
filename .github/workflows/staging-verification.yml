@@ -5,6 +5,12 @@ name: ResearchGraph AI - Live Staging Verification
 # feature branch and is hard-locked to the non-production staging project.
 on:
   workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Branch, tag, or commit SHA to verify against staging"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,15 +32,15 @@ jobs:
         shell: bash
 
     steps:
-      - name: Check out the release-candidate branch
+      - name: Check out the selected branch or commit
         uses: actions/checkout@v4
         with:
-          ref: feature/pgvector-backend-migration
+          ref: ${{ inputs.target_ref || github.ref }}
           persist-credentials: false
 
       - name: Record the exact source revision
         run: |
-          echo "Source branch: feature/pgvector-backend-migration"
+          echo "Source ref: ${{ inputs.target_ref || github.ref }}"
           echo "Source commit: $(git rev-parse HEAD)"
 
       - name: Set up Python
