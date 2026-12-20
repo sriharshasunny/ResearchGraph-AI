@@ -186,7 +186,59 @@ def test_verify_citations_against_retrieved_chunks():
         [{"chunk_id": "c0"}, {"chunk_id": "c2"}],
         {"c0", "c1", "c2"},
     )
-    assert ok == {"verified": True, "citation_count": 2, "matched_count": 2, "unmatched_chunk_ids": []}
+    assert ok["verified"] is True
+    assert ok["citation_count"] == 2
+    assert ok["matched_count"] == 2
+    assert ok["unmatched_chunk_ids"] == []
+    assert ok["provenance_failures"] == []
+
+    # Authoritative metadata verification: matching paper, gen, page, section passes
+    auth_map = {
+        "c0": {"chunk_id": "c0", "generation_id": "vgen-1", "page": 2, "section": "Methods"},
+    }
+    prov_ok = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0", "paper_uuid": "p-1", "page": 2, "section": "Methods"}],
+        auth_map,
+        expected_paper_id="p-1",
+        expected_vector_generation_id="vgen-1",
+    )
+    assert prov_ok["verified"] is True
+
+    # Missing explicit paper_uuid is rejected (never defaulted)
+    missing_pid = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0", "page": 2, "section": "Methods"}],
+        auth_map,
+        expected_paper_id="p-1",
+    )
+    assert missing_pid["verified"] is False
+    assert any("missing explicit paper_uuid" in f for f in missing_pid["provenance_failures"])
+
+    # Foreign paper_uuid is rejected
+    foreign_pid = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0", "paper_uuid": "p-OTHER", "page": 2, "section": "Methods"}],
+        auth_map,
+        expected_paper_id="p-1",
+    )
+    assert foreign_pid["verified"] is False
+    assert any("paper mismatch" in f for f in foreign_pid["provenance_failures"])
+
+    # Mismatched page is rejected
+    bad_page = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0", "paper_uuid": "p-1", "page": 99, "section": "Methods"}],
+        auth_map,
+        expected_paper_id="p-1",
+    )
+    assert bad_page["verified"] is False
+    assert any("page mismatch" in f for f in bad_page["provenance_failures"])
+
+    # Mismatched section is rejected
+    bad_section = run_real_eval._verify_citations_against_chunks(
+        [{"chunk_id": "c0", "paper_uuid": "p-1", "page": 2, "section": "Conclusion"}],
+        auth_map,
+        expected_paper_id="p-1",
+    )
+    assert bad_section["verified"] is False
+    assert any("section mismatch" in f for f in bad_section["provenance_failures"])
 
     bad = run_real_eval._verify_citations_against_chunks(
         [{"chunk_id": "c0"}, {"chunk_id": "fabricated-99"}],
@@ -199,6 +251,88 @@ def test_verify_citations_against_retrieved_chunks():
     empty = run_real_eval._verify_citations_against_chunks([], {"c0"})
     assert empty["verified"] is False
     assert empty["citation_count"] == 0
+
+
+def test_verify_graph_read_after_write_checks_consistency_and_generation():
+    good = run_real_eval._verify_graph_read_after_write(
+        {
+            "indexed": True,
+            "graph_consistent": True,
+            "source_vector_generation_id": "vgen-1",
+            "nodes": [{"id": "n1"}],
+            "edges": [{"paper_uuid": "p-1", "generation_id": "ggen-1"}],
+        },
+        expected_paper_id="p-1",
+        expected_graph_generation_id="ggen-1",
+        expected_vector_generation_id="vgen-1",
+    )
+    assert good["status"] == "PASSED"
+    assert good["failures"] == []
+
+    inconsistent = run_real_eval._verify_graph_read_after_write(
+        {"indexed": True, "graph_consistent": False, "nodes": [{"id": "n1"}], "edges": []},
+        expected_paper_id="p-1",
+        expected_graph_generation_id="ggen-1",
+        expected_vector_generation_id="vgen-1",
+    )
+    assert inconsistent["status"] == "FAILED"
+    assert any("graph_consistent" in f for f in inconsistent["failures"])
+
+    wrong_gen = run_real_eval._verify_graph_read_after_write(
+        {
+            "indexed": True,
+            "graph_consistent": True,
+            "nodes": [{"id": "n1"}],
+            "edges": [{"paper_uuid": "p-1", "generation_id": "ggen-OLD"}],
+        },
+        expected_paper_id="p-1",
+        expected_graph_generation_id="ggen-1",
+        expected_vector_generation_id="vgen-1",
+    )
+    assert wrong_gen["status"] == "FAILED"
+    assert any("generation mismatch" in f for f in wrong_gen["failures"])
+
+
+def test_claim_ingestion_status_requires_provider_metadata_and_returns_tuple():
+    import inspect
+    from backend import pipeline
+
+    sig = inspect.signature(pipeline.claim_ingestion_status)
+    assert "provider_metadata" in sig.parameters
+    assert sig.parameters["provider_metadata"].kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_delete_paper_status_and_aliases_validates_and_is_owner_scoped(monkeypatch):
+    from contextlib import contextmanager
+    from backend import postgres_status_store
+
+    with pytest.raises(ValueError, match="owner_id and paper_id"):
+        postgres_status_store.delete_paper_status_and_aliases("", "p-1")
+    with pytest.raises(ValueError, match="owner_id and paper_id"):
+        postgres_status_store.delete_paper_status_and_aliases("owner-1", "")
+
+    calls: list[tuple[str, tuple]] = []
+
+    class _Cur:
+        rowcount = 1
+
+    class _Tx:
+        def execute(self, sql, params=()):
+            calls.append((sql, params))
+            return _Cur()
+
+    @contextmanager
+    def _fake_tx():
+        yield _Tx()
+
+    monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx)
+    result = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
+    assert result == {"aliases_deleted": 1, "statuses_deleted": 1}
+    assert len(calls) == 2
+    assert "paper_ingestion_runtime_aliases" in calls[0][0]
+    assert calls[0][1] == ("owner-a", "paper-a")
+    assert "paper_ingestion_runtime_state" in calls[1][0]
+    assert calls[1][1] == ("owner-a", "paper-a")
 
 
 def test_evaluate_exit_code_enforces_all_passed_and_no_cleanup_errors():

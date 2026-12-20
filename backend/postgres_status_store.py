@@ -138,6 +138,29 @@ def write_transaction() -> Iterator[_CompatConnection]:
             yield _CompatConnection(conn, write=True)
 
 
+def delete_paper_status_and_aliases(owner_id: str, paper_id: str) -> dict[str, int]:
+    """Delete owner-scoped runtime status and aliases for a single paper in one transaction."""
+    clean_owner = str(owner_id or "").strip()
+    clean_paper = str(paper_id or "").strip()
+    if not clean_owner or not clean_paper:
+        raise ValueError("owner_id and paper_id are required to delete paper status and aliases.")
+    with write_transaction() as tx:
+        alias_cur = tx.execute(
+            "DELETE FROM app_private.paper_ingestion_runtime_aliases "
+            "WHERE owner_id = ? AND canonical_paper_id = ?",
+            (clean_owner, clean_paper),
+        )
+        state_cur = tx.execute(
+            "DELETE FROM app_private.paper_ingestion_runtime_state "
+            "WHERE owner_id = ? AND paper_id = ?",
+            (clean_owner, clean_paper),
+        )
+    return {
+        "aliases_deleted": int(getattr(alias_cur, "rowcount", 0) or 0),
+        "statuses_deleted": int(getattr(state_cur, "rowcount", 0) or 0),
+    }
+
+
 def close_pool() -> None:
     global _POOL, _POOL_DSN
     with _POOL_LOCK:
