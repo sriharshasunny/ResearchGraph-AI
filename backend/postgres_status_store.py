@@ -106,7 +106,12 @@ class _CompatConnection:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()):
         translated = self._sql(sql)
-        if self._write and re.match(r"\s*SELECT\b", translated, re.I) and "app_private.paper_ingestion_runtime_state" in translated:
+        if (
+            self._write
+            and re.match(r"\s*SELECT\b", translated, re.I)
+            and "app_private.paper_ingestion_runtime_state" in translated
+            and not re.search(r"\bCOUNT\s*\(", translated, re.I)
+        ):
             if not re.search(r"\bFOR\s+UPDATE\b", translated, re.I):
                 translated = translated.rstrip().rstrip(";") + " FOR UPDATE"
         return self._connection.execute(translated, params)

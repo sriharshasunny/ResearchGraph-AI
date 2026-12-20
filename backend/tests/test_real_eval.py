@@ -589,11 +589,168 @@ def test_retire_paper_generations_guards_pointers_and_preserves_sequences(monkey
         ("pending_graph_generations", [{"generation_id": "ggen-NEW"}]),
     ):
         stored[(owner, paper)][conflict_field] = conflict_val
-        with pytest.raises(pipeline.PipelineError, match="Refusing idempotent retirement"):
+        with pytest.raises(pipeline.PipelineError, match="active or pending generation conflict"):
             pipeline.retire_paper_generations(
                 owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
             )
         stored[(owner, paper)].pop(conflict_field, None)
+
+
+def test_retire_paper_generations_rejects_pending_conflicts_on_initial_retirement(monkeypatch):
+    from contextlib import contextmanager
+    from backend import pipeline
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+
+    for conflict_field, conflict_val in (
+        ("active_pending_vector_generation_id", "vgen-PENDING"),
+        ("active_pending_graph_generation_id", "ggen-PENDING"),
+        ("pending_vector_generations", [{"generation_id": "vgen-PENDING"}]),
+        ("pending_graph_generations", [{"generation_id": "ggen-PENDING"}]),
+    ):
+        row = {
+            "owner_id": owner,
+            "paper_id": paper,
+            "vector_generation_id": "vgen-1",
+            "graph_generation_id": "ggen-1",
+            "source_vector_generation_id": "vgen-1",
+            "vector_ready": True,
+            "graph_ready": True,
+            "reclaimable_vector_generations": [],
+            "reclaimable_graph_generations": [],
+            conflict_field: conflict_val,
+        }
+        writes: list[dict] = []
+
+        class _Cur:
+            def fetchone(self):
+                return {"data": json.dumps(row)}
+
+        class _Conn:
+            def lock_keys(self, _o, _ps):
+                return None
+
+            def execute(self, _sql, _params=()):
+                return _Cur()
+
+        @contextmanager
+        def _fake_tx(_db, _ensure):
+            yield _Conn()
+
+        monkeypatch.setattr(pipeline.status_store, "write_transaction", _fake_tx)
+        monkeypatch.setattr(pipeline, "_write_status_row_tx", lambda _c, _o, _p, u: writes.append(u))
+
+        with pytest.raises(pipeline.PipelineError, match="active or pending generation conflict"):
+            pipeline.retire_paper_generations(
+                owner, paper, expected_vector_generation_id="vgen-1", expected_graph_generation_id="ggen-1"
+            )
+        assert writes == []
+
+
+def test_compat_connection_skips_for_update_on_aggregate_count_queries():
+    from backend.postgres_status_store import _CompatConnection
+
+    executed: list[tuple[str, tuple]] = []
+
+    class _FakeRawConn:
+        def execute(self, sql, params=()):
+            executed.append((sql, params))
+            return object()
+
+    compat = _CompatConnection(_FakeRawConn(), write=True)
+    # Ordinary status-row SELECT must keep FOR UPDATE
+    compat.execute("SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?", ("o1", "p1"))
+    # Aggregate COUNT(*) query must NOT receive FOR UPDATE
+    compat.execute(
+        "SELECT COUNT(*) AS cnt FROM app_private.paper_ingestion_runtime_state WHERE owner_id = ? AND paper_id = ?",
+        ("o1", "p1"),
+    )
+
+    assert "FOR UPDATE" in executed[0][0]
+    assert "FOR UPDATE" not in executed[1][0]
+    assert "COUNT(*)" in executed[1][0]
+
+
+def test_full_two_attempt_partial_cleanup_retry_with_real_pipeline_tracking(monkeypatch, tmp_path):
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path / "retry_db"))
+
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    pipeline._save_status(
+        owner,
+        paper,
+        status="ready",
+        vector_ready=True,
+        graph_ready=True,
+        vector_generation_id="vgen-eval-1",
+        graph_generation_id="ggen-eval-1",
+        source_vector_generation_id="vgen-eval-1",
+        vector_generation_seq=1,
+        graph_generation_seq=1,
+        reclaimable_vector_generations=[],
+        reclaimable_graph_generations=[],
+    )
+
+    remote_vec = {"vgen-eval-1": 1}
+    remote_graph = {"ggen-eval-1": 1}
+
+    # Attempt 1: Real retire + real vector reconcile (grace=0 prunes reclaimable entry!)
+    r1 = pipeline.retire_paper_generations(
+        owner, paper, expected_vector_generation_id="vgen-eval-1", expected_graph_generation_id="ggen-eval-1"
+    )
+    assert r1["retired_vector_generation_id"] == "vgen-eval-1"
+    assert r1["retired_graph_generation_id"] == "ggen-eval-1"
+
+    vec_res_1 = pipeline._reconcile_domain_generations(
+        owner,
+        paper,
+        "vector",
+        list_remote_fn=lambda: dict(remote_vec),
+        delete_remote_fn=lambda gid: remote_vec.pop(gid, None),
+        grace_seconds=0,
+        target_generation_ids=["vgen-eval-1"],
+    )
+    assert vec_res_1["deleted_generations"] == ["vgen-eval-1"]
+    assert remote_vec == {}
+
+    # Attempt 2 (after simulated graph failure): real idempotent retire still passes
+    # even though grace=0 pruned reclaimable_vector_generations!
+    r2 = pipeline.retire_paper_generations(
+        owner, paper, expected_vector_generation_id="vgen-eval-1", expected_graph_generation_id="ggen-eval-1"
+    )
+    assert r2["already_retired"] is True
+
+    # Real vector reconcile now reports vgen-eval-1 as already_reclaimed via durable evidence
+    vec_res_2 = pipeline._reconcile_domain_generations(
+        owner,
+        paper,
+        "vector",
+        list_remote_fn=lambda: dict(remote_vec),
+        delete_remote_fn=lambda gid: remote_vec.pop(gid, None),
+        grace_seconds=0,
+        target_generation_ids=["vgen-eval-1"],
+    )
+    assert vec_res_2["deleted_generations"] == []
+    assert vec_res_2["already_reclaimed_generations"] == ["vgen-eval-1"]
+
+    # Real graph reconcile now succeeds and deletes ggen-eval-1
+    graph_res_2 = pipeline._reconcile_domain_generations(
+        owner,
+        paper,
+        "graph",
+        list_remote_fn=lambda: dict(remote_graph),
+        delete_remote_fn=lambda gid: remote_graph.pop(gid, None),
+        grace_seconds=0,
+        target_generation_ids=["ggen-eval-1"],
+    )
+    assert graph_res_2["deleted_generations"] == ["ggen-eval-1"]
+    assert graph_res_2["remaining_generations"] == []
+    assert remote_graph == {}
 
 
 def test_reconcile_domain_generations_respects_target_allowlist(monkeypatch):

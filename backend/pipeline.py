@@ -4960,6 +4960,16 @@ def _reconcile_domain_generations(
         for e in reclaimable_entries
         if isinstance(e, dict) and str(e.get("generation_id") or "").strip()
     }
+    retired_marker_field = (
+        "retired_for_cleanup_vector_generation_id"
+        if domain == "vector"
+        else "retired_for_cleanup_graph_generation_id"
+    )
+    retired_marker_id = (
+        str((fresh_status or {}).get(retired_marker_field) or "").strip()
+        if isinstance(fresh_status, dict)
+        else ""
+    )
     already_reclaimed: list[str] = []
     if target_allowlist is not None:
         for gid in sorted(target_allowlist):
@@ -4968,7 +4978,7 @@ def _reconcile_domain_generations(
                 and gid not in post_scan
                 and gid not in deleted
                 and gid not in fresh_protected
-                and gid in reclaimable_ids
+                and (gid in reclaimable_ids or gid == retired_marker_id)
             ):
                 already_reclaimed.append(gid)
     pruned = _finalize_reclaimable_generation_tracking(
@@ -5041,8 +5051,18 @@ def retire_paper_generations(
             or row.get("pending_vector_generations")
             or row.get("pending_graph_generations")
         )
+        if has_pending_conflict:
+            raise PipelineError(
+                f"Refusing to retire generations for {paper_uuid}: active or pending generation conflict exists."
+            )
+        vec_evidenced = vec_already_reclaimable or (
+            str(row.get("retired_for_cleanup_vector_generation_id") or "").strip() == exp_vec
+        )
+        graph_evidenced = graph_already_reclaimable or (
+            str(row.get("retired_for_cleanup_graph_generation_id") or "").strip() == exp_graph
+        )
         if not current_vec and not current_graph:
-            if vec_already_reclaimable and graph_already_reclaimable and not has_pending_conflict:
+            if vec_evidenced and graph_evidenced:
                 return {
                     "owner_id": owner_id,
                     "paper_uuid": paper_uuid,
@@ -5051,7 +5071,7 @@ def retire_paper_generations(
                     "already_retired": True,
                 }
             raise PipelineError(
-                f"Refusing idempotent retirement for {paper_uuid}: expected generations are not both reclaimable or pending conflict exists."
+                f"Refusing idempotent retirement for {paper_uuid}: expected generations are not both evidenced as retired."
             )
         if current_vec != exp_vec:
             raise PipelineError(
@@ -5074,6 +5094,8 @@ def retire_paper_generations(
             "source_vector_generation_id": None,
             "vector_ready": False,
             "graph_ready": False,
+            "retired_for_cleanup_vector_generation_id": exp_vec,
+            "retired_for_cleanup_graph_generation_id": exp_graph,
             "reclaimable_vector_generations": reclaimable_vecs,
             "reclaimable_graph_generations": reclaimable_graphs,
             "updated_at": now_iso,
