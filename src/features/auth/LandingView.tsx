@@ -145,10 +145,11 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
                       <button
                         key={v.id}
                         onClick={() => setActiveVideoIdx(i)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${activeVideoIdx === i
-                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/40'
-                          : 'bg-white/5 text-gray-400 hover:text-white'
-                          }`}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                          activeVideoIdx === i
+                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/40'
+                            : 'bg-white/5 text-gray-400 hover:text-white'
+                        }`}
                       >
                         {v.title}
                       </button>
