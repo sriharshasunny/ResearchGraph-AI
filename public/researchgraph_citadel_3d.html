@@ -493,7 +493,20 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     #rgScrollSun { top: 7vh; right: -10vw; width: 210px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    #rgScrollSun { display: none; }
+    #rgScrollSun, #rgSunAtmo { display: none; }
+  }
+  /* Subtle atmospheric light shift — deep dark blue when sun is away, gentle warm gold when sun approaches */
+  #rgSunAtmo {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0;
+    background:
+      radial-gradient(ellipse 62% 58% at 88% 24%, rgba(255, 198, 96, 0.22) 0%, rgba(255, 148, 48, 0.11) 34%, rgba(24, 52, 108, 0.0) 70%),
+      radial-gradient(ellipse 85% 70% at 72% 38%, rgba(255, 214, 130, 0.08) 0%, transparent 65%);
+    mix-blend-mode: screen;
+    will-change: opacity, transform;
   }
 </style>
 </head><body>
@@ -1718,12 +1731,14 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 });
 </script>
+<div id="rgSunAtmo" aria-hidden="true"></div>
 <div id="rgScrollSun" aria-hidden="true">
   <canvas id="rgSunCanvas"></canvas>
 </div>
 <script id="rg-scroll-sun-js">
 (function () {
   var sun = document.getElementById('rgScrollSun');
+  var atmo = document.getElementById('rgSunAtmo');
   var c = document.getElementById('rgSunCanvas');
   if (!sun || !c) return;
   var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1850,18 +1865,27 @@ window.addEventListener('DOMContentLoaded', () => {
     if (document.hidden || !active) return;
 
     // Smooth inertia on scroll progress
-    scrollP += (targetP - scrollP) * 0.085;
+    scrollP += (targetP - scrollP) * 0.065;
 
-    // Emerge from deep space on the right horizon -> curve forward to hero orbital position -> rotate & settle
-    var enter = Math.min(1, Math.max(0, (scrollP - 0.04) / 0.34));
-    var ease = 1 - Math.pow(1 - enter, 3);
-    var tx = (1 - ease) * 20 - Math.sin(scrollP * Math.PI) * 5; // vw
-    var ty = (1 - ease) * -12 + (scrollP - 0.25) * 14;         // vh
-    var sc = 0.26 + ease * 0.74 - Math.max(0, scrollP - 0.78) * 0.35;
-    var op = Math.min(1, Math.max(0, (scrollP - 0.03) / 0.16));
+    // Continuous smooth orbital arc: deep horizon -> close right-side orbital pass -> recedes smoothly
+    var bell = Math.sin(Math.min(1, Math.max(0, scrollP)) * Math.PI); // 0 -> 1 -> 0 smoothly
+    var ease = Math.pow(bell, 0.85);
+    var enter = Math.min(1, Math.max(0, scrollP / 0.36));
+    var enterEase = enter * enter * (3 - 2 * enter);
+    var tx = (1 - enterEase) * 24 - bell * 5;                  // slides smoothly from deep right edge
+    var ty = (1 - enterEase) * -14 + (scrollP - 0.3) * 20;     // glides along an orbital vertical arc
+    var sc = 0.22 + ease * 0.78;                               // emerges from deep distance, recedes gently
+    var op = Math.pow(bell, 1.35) * 0.96;                      // organic fade-in & fade-out with zero popping
 
     sun.style.opacity = op.toFixed(3);
-    sun.style.transform = 'translate3d(' + tx.toFixed(2) + 'vw,' + ty.toFixed(2) + 'vh,0) scale(' + Math.max(0.22, sc).toFixed(3) + ')';
+    sun.style.transform = 'translate3d(' + tx.toFixed(2) + 'vw,' + ty.toFixed(2) + 'vh,0) scale(' + Math.max(0.18, sc).toFixed(3) + ')';
+
+    // Atmospheric warmth shifts dark blue space -> subtle golden-yellow glow when sun is in scope
+    if (atmo) {
+      var atmoOp = Math.pow(bell, 1.5) * 0.82;
+      atmo.style.opacity = atmoOp.toFixed(3);
+      atmo.style.transform = 'translate3d(' + (tx * 0.35).toFixed(2) + 'vw,' + (ty * 0.35).toFixed(2) + 'vh,0)';
+    }
 
     frames++;
     if (now - lastFps > 1200) {
@@ -1884,9 +1908,10 @@ window.addEventListener('DOMContentLoaded', () => {
     var y = window.scrollY || window.pageYOffset || 0;
     var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
     targetP = Math.min(1, Math.max(0, y / maxScroll));
-    active = targetP > 0.025;
+    active = targetP > 0.005 || scrollP > 0.005;
     if (!active) {
       sun.style.opacity = '0';
+      if (atmo) atmo.style.opacity = '0';
       return;
     }
     if (!raf && !document.hidden) raf = requestAnimationFrame(loop);
