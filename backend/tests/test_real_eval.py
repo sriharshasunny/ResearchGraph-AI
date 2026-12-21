@@ -1,6 +1,7 @@
 """Regression tests for backend.evaluation.run_real_eval."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +19,93 @@ def _write_manifest(tmp_path: Path, papers: list[dict]) -> Path:
         encoding="utf-8",
     )
     return manifest_path
+
+
+@pytest.mark.parametrize("stage", ["embeddings", "graph_extraction"])
+@pytest.mark.parametrize("category,status,code,retryable,header,expected_delay", [
+    ("provider_unavailable", 503, "UNAVAILABLE", True, "2", 2.0),
+    ("rate_limit_or_quota", 429, "RESOURCE_EXHAUSTED", True, "30", 30.0),
+    ("quota_exhausted", 429, "QUOTA_EXCEEDED", False, "2", 2.0),
+    ("connection_or_timeout", None, None, True, "2", 2.0),
+    (None, None, None, False, "2", 2.0),
+    ("http_400", 400, "FAILED_PRECONDITION", False, None, None),
+    ("request_failed", None, "UNRECOGNIZED_CODE", False, "invalid header", None),
+    ("request_failed", None, ["PRIVATE_PDF_TEXT"], False, "-10", None),
+    ("provider_unavailable", 503, "UNAVAILABLE", True, "Wed, 01 Jan 2025 00:00:30 GMT", 30.0),
+])
+def test_real_eval_stage_failure_has_safe_provider_details(
+    monkeypatch, stage, category, status, code, retryable, header, expected_delay,
+):
+    from backend import pipeline
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 1, 1, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(run_real_eval, "datetime", FixedDatetime)
+    # Execute the real evaluation handlers using isolated provider fakes only.
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
+    monkeypatch.delenv("TEST_POSTGRES_DSN", raising=False)
+    monkeypatch.setattr(pipeline, "_extract_pdf", lambda *_a: [{"text": "PRIVATE_PDF_TEXT"}])
+    monkeypatch.setattr(pipeline, "_chunks", lambda *_a: [{"text": "PRIVATE_PDF_TEXT"}])
+    secret = "PRIVATE_PDF_TEXT api-key-canary postgres://user:password@host/db eyJ.secret.jwt"
+    error = (
+        pipeline.AIProviderRequestError(secret, category=category, status_code=status,
+            error_code=code, retryable=retryable,
+            rate_limit_metadata={"retry_after": header, "other_header": secret})
+        if category else RuntimeError(secret)
+    )
+
+    class Provider:
+        def embed(self, *_a, **_k):
+            if stage == "embeddings":
+                raise error
+            return [[0.0] * 768]
+
+    def graph(*_a, **_k):
+        if stage == "graph_extraction":
+            raise error
+        return [], [], {}
+
+    monkeypatch.setattr(pipeline, "GeminiProvider", Provider)
+    monkeypatch.setattr(pipeline, "extract_graph_with_diagnostics", graph)
+    result = run_real_eval.run_full_real_eval([{"paper_key": "test", "path": "unused.pdf"}])
+    diagnostic = result["per_paper"][0][stage]
+    assert diagnostic["status"] == "FAILED"
+    assert diagnostic["error_type"] == type(error).__name__
+    assert diagnostic["error_description"]
+    if category:
+        assert diagnostic["provider_category"] == category
+        assert diagnostic["http_status_code"] == status
+        if code is None or code == "UNRECOGNIZED_CODE" or isinstance(code, list):
+            assert "error_code" not in diagnostic
+        else:
+            assert diagnostic["error_code"] == code
+        assert diagnostic["retryable"] is retryable
+        if expected_delay is None:
+            assert "retry_after_seconds" not in diagnostic
+        else:
+            assert diagnostic["retry_after_seconds"] == expected_delay
+    else:
+        assert "provider_category" not in diagnostic
+    serialized = json.dumps(result)
+    for forbidden in ("PRIVATE_PDF_TEXT", "api-key-canary", "postgres://", "eyJ.secret.jwt", "other_header"):
+        assert forbidden not in serialized
+
+
+@pytest.mark.parametrize("delay", [None, "document secret", "nan", "inf"])
+def test_provider_diagnostics_discard_untrusted_codes_and_retry_metadata(delay):
+    from backend import pipeline
+
+    secret = "API_KEY_CANARY PRIVATE_PDF_TEXT postgres://user:secret@host/db eyJ.secret.jwt"
+    error = pipeline.AIProviderRequestError(secret, category=secret, error_code=secret,
+        rate_limit_metadata={"retry_after": delay, "authorization": secret})
+    result = run_real_eval._safe_provider_failure(error)
+    assert result["provider_category"] == "request_failed"
+    assert "error_code" not in result
+    assert "retry_after_seconds" not in result
+    assert secret not in json.dumps(result)
 
 
 def test_build_readiness_from_downloaded_staged_entries_clears_stale_blockers(tmp_path, monkeypatch):

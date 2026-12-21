@@ -10,8 +10,11 @@ Never fabricates evaluation results or marks unexecuted stages as passed.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -633,6 +636,59 @@ def _evaluate_exit_code(full_eval: dict[str, Any]) -> int:
     return 0
 
 
+def _reported_retry_after_seconds(value: str | None) -> float | None:
+    """Parse Retry-After for reporting without applying a retry delay cap."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value.strip())
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return delay if math.isfinite(delay) and delay >= 0 else None
+
+
+def _safe_provider_failure(exc: Exception) -> dict[str, Any]:
+    """Expose structured provider diagnostics without echoing provider text."""
+    result: dict[str, Any] = {
+        "error_type": type(exc).__name__,
+        "error_description": "Evaluation stage failed.",
+    }
+    if not isinstance(exc, pipeline.AIProviderRequestError):
+        return result
+    categories = {
+        "connection_or_timeout", "invalid_api_key", "permission_error",
+        "model_or_endpoint_not_found", "quota_exhausted", "rate_limit_or_quota",
+        "invalid_config_or_request", "provider_unavailable", "request_failed",
+    }
+    status = exc.status_code
+    status = status if type(status) is int and 100 <= status <= 599 else None
+    category = exc.category if exc.category in categories else "request_failed"
+    if status is not None and exc.category == f"http_{status}":
+        category = f"http_{status}"
+    result.update({
+        "error_description": "Gemini provider request failed.",
+        "provider_category": category,
+        "http_status_code": status,
+        "retryable": exc.retryable,
+    })
+    code = exc.error_code
+    if isinstance(code, str) and (
+        code in pipeline._ALLOWLISTED_GEMINI_STATUSES or code in pipeline._ALLOWLISTED_GEMINI_REASONS
+    ):
+        result["error_code"] = code
+    # Copy only a parsed delay, never arbitrary headers or provider metadata.
+    delay = _reported_retry_after_seconds(exc.rate_limit_metadata.get("retry_after"))
+    if delay is not None:
+        result["retry_after_seconds"] = delay
+    return result
+
+
 def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
     """Execute real production pipeline stages honestly; require all live creds for staging writes."""
     stages: dict[str, Any] = {}
@@ -776,7 +832,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                     paper_result["embeddings"] = {
                         "status": "FAILED",
                         "count": 0,
-                        "error_type": type(exc).__name__,
+                        **_safe_provider_failure(exc),
                     }
 
             if has_gemini:
@@ -794,7 +850,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         "status": "FAILED",
                         "entities": 0,
                         "relations": 0,
-                        "error_type": type(exc).__name__,
+                        **_safe_provider_failure(exc),
                     }
             else:
                 entities, relations = [], []
