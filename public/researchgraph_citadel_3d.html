@@ -470,168 +470,26 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
   }
 </style>
 <style id="rg-scroll-sun">
-  /* Pro-grade realistic distant sun with subtle animated solar flames — appears ONLY while scrolling */
+  /* Photorealistic procedural molten-lava sun (appears ONLY while scrolling, preserves dark blue space) */
   #rgScrollSun {
     position: fixed;
-    top: 8vh;
-    right: 4.5vw;
-    width: 228px;
-    height: 228px;
+    top: 6vh;
+    right: 3vw;
+    width: 280px;
+    height: 280px;
     pointer-events: none;
-    z-index: 1;
+    z-index: 0;
     opacity: 0;
-    transform: translate3d(0, 32px, 0) scale(0.92);
+    transform: translate3d(0, 32px, 0) scale(0.94);
     will-change: transform, opacity;
   }
-  /* Soft wide atmospheric scatter (keeps dark blue space intact — warm tint fades quickly) */
-  #rgScrollSun .sun-halo {
-    position: absolute;
-    inset: -145px;
-    border-radius: 50%;
-    background: radial-gradient(
-      circle at 50% 50%,
-      rgba(255, 238, 198, 0.20) 0%,
-      rgba(255, 198, 118, 0.10) 20%,
-      rgba(130, 182, 255, 0.05) 44%,
-      transparent 70%
-    );
-  }
-  /* Rotating feathered plasma corona flames */
-  #rgScrollSun .sun-flames {
-    position: absolute;
-    inset: 4px;
-    border-radius: 50%;
-    background:
-      conic-gradient(
-        from 0deg,
-        transparent 0deg 14deg,
-        rgba(255, 206, 120, 0.34) 24deg,
-        rgba(255, 152, 68, 0.18) 34deg,
-        transparent 50deg 76deg,
-        rgba(255, 224, 152, 0.30) 88deg,
-        transparent 108deg 142deg,
-        rgba(255, 168, 82, 0.32) 156deg,
-        rgba(255, 230, 168, 0.20) 172deg,
-        transparent 192deg 218deg,
-        rgba(255, 194, 108, 0.34) 236deg,
-        transparent 258deg 290deg,
-        rgba(255, 158, 74, 0.30) 308deg,
-        rgba(255, 228, 168, 0.18) 326deg,
-        transparent 346deg 360deg
-      );
-    filter: blur(10px);
-    animation: rgSunFlameSpin 36s linear infinite;
-    will-change: transform;
-  }
-  #rgScrollSun .sun-flames-inner {
-    position: absolute;
-    inset: 22px;
-    border-radius: 50%;
-    background:
-      conic-gradient(
-        from 18deg,
-        rgba(255, 232, 168, 0.38) 0deg,
-        transparent 28deg 58deg,
-        rgba(255, 178, 88, 0.42) 78deg,
-        transparent 112deg 146deg,
-        rgba(255, 238, 184, 0.36) 172deg,
-        transparent 208deg 242deg,
-        rgba(255, 162, 74, 0.44) 268deg,
-        transparent 304deg 332deg,
-        rgba(255, 232, 168, 0.38) 360deg
-      );
-    filter: blur(6px);
-    animation: rgSunFlameSpinRev 22s linear infinite;
-    will-change: transform;
-  }
-  /* Crisp solar corona rim */
-  #rgScrollSun .sun-corona {
-    position: absolute;
-    inset: 24px;
-    border-radius: 50%;
-    background: radial-gradient(
-      circle at 50% 50%,
-      rgba(255, 250, 235, 0.62) 0%,
-      rgba(255, 214, 138, 0.36) 44%,
-      rgba(255, 152, 68, 0.14) 64%,
-      rgba(186, 216, 255, 0.04) 76%,
-      transparent 84%
-    );
-    filter: blur(3px);
-  }
-  /* Photosphere disc with realistic limb darkening & subtle granulation */
-  #rgScrollSun .sun-core {
-    position: absolute;
-    inset: 52px;
-    border-radius: 50%;
-    overflow: hidden;
-    background:
-      radial-gradient(circle at 38% 36%, rgba(255,255,255,0.98) 0%, rgba(255,244,206,0.92) 32%, rgba(255,204,114,0.95) 64%, rgba(242,140,46,0.96) 88%, rgba(214,96,24,0.88) 100%);
-    box-shadow:
-      inset -8px -10px 26px rgba(196, 78, 18, 0.48),
-      inset 6px 6px 20px rgba(255, 255, 240, 0.65),
-      0 0 24px 4px rgba(255, 232, 174, 0.56),
-      0 0 58px 10px rgba(255, 184, 92, 0.28),
-      0 0 110px 18px rgba(147, 197, 253, 0.10);
-  }
-  #rgScrollSun .sun-surface {
-    position: absolute;
-    inset: -12%;
-    border-radius: 50%;
-    opacity: 0.42;
-    background:
-      radial-gradient(circle at 28% 34%, rgba(255,255,255,0.9) 0%, transparent 18%),
-      radial-gradient(circle at 66% 58%, rgba(226,112,32,0.75) 0%, transparent 22%),
-      radial-gradient(circle at 48% 74%, rgba(255,220,140,0.65) 0%, transparent 20%),
-      radial-gradient(circle at 72% 28%, rgba(214,98,28,0.6) 0%, transparent 18%),
-      repeating-radial-gradient(circle at 44% 46%, rgba(255,242,196,0.28) 0 4px, rgba(235,142,42,0.16) 4px 10px);
-    filter: blur(2.5px);
-    animation: rgSunFlameSpin 48s linear infinite;
-  }
-  /* Subtle SVG prominence flame arcs around the rim */
-  #rgScrollSun .sun-prominences {
-    position: absolute;
-    inset: 28px;
-    width: calc(100% - 56px);
-    height: calc(100% - 56px);
-    overflow: visible;
-    animation: rgSunPulse 5.5s ease-in-out infinite;
-    will-change: transform, opacity;
-  }
-  /* Delicate anamorphic orbital lens streak */
-  #rgScrollSun .sun-flare {
-    position: absolute;
-    left: -135px;
-    right: -135px;
-    top: 50%;
-    height: 1.5px;
-    margin-top: -0.75px;
-    background: linear-gradient(
-      90deg,
-      transparent 0%,
-      rgba(186, 224, 255, 0.14) 24%,
-      rgba(255, 240, 200, 0.44) 50%,
-      rgba(186, 224, 255, 0.14) 76%,
-      transparent 100%
-    );
-  }
-  @keyframes rgSunFlameSpin {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
-  }
-  @keyframes rgSunFlameSpinRev {
-    from { transform: rotate(360deg); }
-    to { transform: rotate(0deg); }
-  }
-  @keyframes rgSunPulse {
-    0%, 100% { transform: scale(1); opacity: 0.72; }
-    50% { transform: scale(1.045); opacity: 0.96; }
+  #rgScrollSun canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
   }
   @media (max-width: 768px) {
-    #rgScrollSun { top: 8vh; right: 2vw; width: 138px; height: 138px; }
-    #rgScrollSun .sun-core { inset: 32px; }
-    #rgScrollSun .sun-prominences { inset: 18px; width: calc(100% - 36px); height: calc(100% - 36px); }
-    #rgScrollSun .sun-flare { left: -64px; right: -64px; }
+    #rgScrollSun { top: 7vh; right: 1vw; width: 170px; height: 170px; }
   }
   @media (prefers-reduced-motion: reduce) {
     #rgScrollSun { display: none; }
@@ -1860,56 +1718,207 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 </script>
 <div id="rgScrollSun" aria-hidden="true">
-  <div class="sun-halo"></div>
-  <div class="sun-flames"></div>
-  <div class="sun-flames-inner"></div>
-  <div class="sun-corona"></div>
-  <svg class="sun-prominences" viewBox="0 0 200 200" fill="none">
-    <defs>
-      <filter id="rgSunFlameBlur" x="-40%" y="-40%" width="180%" height="180%">
-        <feGaussianBlur stdDeviation="2.6" />
-      </filter>
-    </defs>
-    <g filter="url(#rgSunFlameBlur)" stroke-linecap="round">
-      <path d="M168 88 C186 72, 188 106, 170 112" stroke="rgba(255,152,54,0.82)" stroke-width="5"/>
-      <path d="M150 48 C166 26, 186 44, 166 64" stroke="rgba(255,178,72,0.72)" stroke-width="4.5"/>
-      <path d="M52 152 C26 164, 18 134, 42 128" stroke="rgba(255,146,48,0.76)" stroke-width="5"/>
-      <path d="M62 46 C46 22, 74 14, 82 36" stroke="rgba(255,196,94,0.68)" stroke-width="4"/>
-      <path d="M132 164 C146 186, 114 190, 108 168" stroke="rgba(255,162,62,0.72)" stroke-width="4.2"/>
-    </g>
-  </svg>
-  <div class="sun-flare"></div>
-  <div class="sun-core"><div class="sun-surface"></div></div>
+  <canvas id="rgSunCanvas" width="220" height="220"></canvas>
 </div>
 <script id="rg-scroll-sun-js">
 (function () {
   var sun = document.getElementById('rgScrollSun');
-  if (!sun) return;
+  var canvas = document.getElementById('rgSunCanvas');
+  if (!sun || !canvas) return;
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  var ticking = false;
-  function update() {
+  var ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  var W = 220, H = 220, CX = W / 2, CY = H / 2, R = 68;
+
+  // Deterministic tileable value noise + fBm for molten lava solar granulation
+  function hash(x, y) {
+    var n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return n - Math.floor(n);
+  }
+  function vnoise(x, y, px, py) {
+    var xi = Math.floor(x), yi = Math.floor(y);
+    var xf = x - xi, yf = y - yi;
+    var u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    var x0 = ((xi % px) + px) % px, x1 = (x0 + 1) % px;
+    var y0 = ((yi % py) + py) % py, y1 = (y0 + 1) % py;
+    var a = hash(x0, y0), b = hash(x1, y0), c = hash(x0, y1), d = hash(x1, y1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  function fbm(u, v) {
+    var val = 0, amp = 0.55;
+    var freqs = [6, 12, 24, 48];
+    for (var i = 0; i < freqs.length; i++) {
+      var f = freqs[i];
+      val += amp * vnoise(u * f, v * f, f, f);
+      amp *= 0.5;
+    }
+    return val;
+  }
+
+  // Precompute 256x128 equirectangular molten solar plasma map once
+  var TW = 256, TH = 128;
+  var tex = new Float32Array(TW * TH);
+  for (var ty = 0; ty < TH; ty++) {
+    for (var tx = 0; tx < TW; tx++) {
+      var u = tx / TW, v = ty / TH;
+      var warp = fbm(u + 0.37, v + 0.19) * 0.12;
+      var n = fbm(u + warp, v - warp * 0.7);
+      // Ridged lava veins + dark sunspot cells
+      var ridge = 1.0 - Math.abs(n * 2.0 - 1.0);
+      var spot = n < 0.28 ? (n / 0.28) * 0.45 : 1.0;
+      tex[ty * TW + tx] = Math.min(1, Math.max(0, (n * 0.55 + ridge * 0.55) * spot));
+    }
+  }
+
+  // Precompute sphere pixel coordinates (fast per-frame lookup)
+  var img = ctx.createImageData(W, H);
+  var d = img.data;
+  var map = [];
+  for (var y = 0; y < H; y++) {
+    for (var x = 0; x < W; x++) {
+      var dx = (x - CX) / R, dy = (y - CY) / R;
+      var r2 = dx * dx + dy * dy;
+      if (r2 <= 1.0) {
+        var nz = Math.sqrt(1.0 - r2);
+        var lat = Math.asin(Math.max(-1, Math.min(1, dy)));
+        var lon = Math.atan2(dx, nz);
+        var u0 = (lon + Math.PI) / (2 * Math.PI);
+        var v0 = (lat + Math.PI / 2) / Math.PI;
+        // Realistic limb darkening
+        var limb = Math.pow(nz, 0.42);
+        map.push({ idx: (y * W + x) * 4, u: u0, v: v0, limb: limb, nz: nz });
+      }
+    }
+  }
+
+  // Realistic red-hot lava / NASA SDO color ramp
+  function ramp(t) {
+    // 0.0 -> deep crimson charcoal, 0.35 -> fiery red-orange, 0.65 -> molten gold, 0.92 -> blazing white-yellow
+    if (t < 0.22) {
+      var k = t / 0.22;
+      return [70 + k * 130, 8 + k * 16, 2];
+    } else if (t < 0.52) {
+      var k = (t - 0.22) / 0.30;
+      return [200 + k * 55, 24 + k * 96, 2 + k * 10];
+    } else if (t < 0.80) {
+      var k = (t - 0.52) / 0.28;
+      return [255, 120 + k * 112, 12 + k * 78];
+    } else {
+      var k = (t - 0.80) / 0.20;
+      return [255, 232 + k * 23, 90 + k * 155];
+    }
+  }
+
+  var t = 0, currentOpacity = 0, ticking = false, raf = 0;
+
+  function render() {
+    raf = 0;
+    if (currentOpacity <= 0.01 || document.hidden) return;
+    t += 0.0028;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // 1. Hot crimson-amber corona glow behind disc
+    var halo = ctx.createRadialGradient(CX, CY, R * 0.78, CX, CY, W * 0.5);
+    halo.addColorStop(0, 'rgba(255, 130, 32, 0.82)');
+    halo.addColorStop(0.28, 'rgba(235, 68, 16, 0.36)');
+    halo.addColorStop(0.62, 'rgba(180, 42, 14, 0.09)');
+    halo.addColorStop(1, 'rgba(180, 42, 14, 0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Dynamic flickering solar flame tongues around the rim
+    ctx.save();
+    ctx.translate(CX, CY);
+    ctx.globalCompositeOperation = 'lighter';
+    var FL = 42;
+    for (var i = 0; i < FL; i++) {
+      var ang = (i / FL) * Math.PI * 2 + Math.sin(t * 9 + i * 1.7) * 0.04;
+      var pulse = Math.sin(t * 14 + i * 2.3) * 0.5 + 0.5;
+      var flare = Math.pow(Math.sin(t * 6 + i * 3.1) * 0.5 + 0.5, 2.2);
+      var len = 7 + pulse * 14 + flare * 20;
+      var x0 = Math.cos(ang) * (R - 2), y0 = Math.sin(ang) * (R - 2);
+      var cx1 = Math.cos(ang + 0.08 * Math.sin(t * 11 + i)) * (R + len * 0.55);
+      var cy1 = Math.sin(ang + 0.08 * Math.sin(t * 11 + i)) * (R + len * 0.55);
+      var x1 = Math.cos(ang + 0.05 * Math.cos(t * 8 + i)) * (R + len);
+      var y1 = Math.sin(ang + 0.05 * Math.cos(t * 8 + i)) * (R + len);
+      var fg = ctx.createLinearGradient(x0, y0, x1, y1);
+      fg.addColorStop(0, 'rgba(255, 196, 86, ' + (0.42 + flare * 0.3).toFixed(2) + ')');
+      fg.addColorStop(0.45, 'rgba(255, 86, 18, ' + (0.28 + flare * 0.24).toFixed(2) + ')');
+      fg.addColorStop(1, 'rgba(180, 22, 4, 0)');
+      ctx.strokeStyle = fg;
+      ctx.lineWidth = 3.5 + flare * 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(cx1, cy1, x1, y1);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 3. Rotating molten-lava sphere pixels
+    var shift = t * 0.38;
+    for (var p = 0; p < map.length; p++) {
+      var m = map[p];
+      var su = ((m.u + shift) % 1 + 1) % 1;
+      var sv = m.v;
+      var tx1 = Math.floor(su * TW) % TW;
+      var ty1 = Math.floor(sv * TH) % TH;
+      var tx2 = Math.floor(((m.u - shift * 0.45) % 1 + 1) % 1 * TW) % TW;
+      var ty2 = Math.floor(((sv + t * 0.12) % 1 + 1) % 1 * TH) % TH;
+      var v = tex[ty1 * TW + tx1] * 0.68 + tex[ty2 * TW + tx2] * 0.38;
+      // Intense molten edge rim fire
+      var rim = Math.pow(1.0 - m.nz, 2.8) * 0.32;
+      var heat = Math.min(1, Math.max(0, v * (0.42 + m.limb * 0.78) + rim * 0.6));
+      var rgb = ramp(heat);
+      var i4 = m.idx;
+      d[i4] = rgb[0];
+      d[i4 + 1] = rgb[1];
+      d[i4 + 2] = rgb[2];
+      d[i4 + 3] = 255;
+    }
+
+    // Draw sphere onto an offscreen canvas so corona glow layers cleanly
+    if (!render.off) {
+      render.off = document.createElement('canvas');
+      render.off.width = W;
+      render.off.height = H;
+      render.octx = render.off.getContext('2d');
+    }
+    render.octx.putImageData(img, 0, 0);
+    ctx.drawImage(render.off, 0, 0);
+
+    raf = requestAnimationFrame(render);
+  }
+
+  function updateScroll() {
     ticking = false;
     var y = window.scrollY || window.pageYOffset || 0;
     var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
     var p = Math.min(1, Math.max(0, y / maxScroll));
-    // Hidden at top hero (y < 140), softly fades in while scrolling, never dominates the dark blue theme
-    var fadeIn = Math.min(1, Math.max(0, (y - 140) / 380));
-    var fadeOut = p > 0.88 ? Math.max(0.25, 1 - (p - 0.88) / 0.18) : 1;
-    var opacity = +(fadeIn * fadeOut * 0.78).toFixed(3);
+    var fadeIn = Math.min(1, Math.max(0, (y - 140) / 360));
+    var fadeOut = p > 0.90 ? Math.max(0.35, 1 - (p - 0.90) / 0.15) : 1;
+    currentOpacity = +(fadeIn * fadeOut * 0.95).toFixed(3);
     var tx = +(Math.sin(p * Math.PI) * -28).toFixed(1);
-    var ty = +(26 - p * 42).toFixed(1);
-    var sc = +(0.92 + Math.sin(p * Math.PI) * 0.14).toFixed(3);
-    sun.style.opacity = String(opacity);
+    var ty = +(32 - p * 44).toFixed(1);
+    var sc = +(0.94 + Math.sin(p * Math.PI) * 0.12).toFixed(3);
+    sun.style.opacity = String(currentOpacity);
     sun.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0) scale(' + sc + ')';
+    if (currentOpacity > 0.01 && !raf && !document.hidden) raf = requestAnimationFrame(render);
   }
+
   function onScroll() {
     if (!ticking) {
       ticking = true;
-      requestAnimationFrame(update);
+      requestAnimationFrame(updateScroll);
     }
   }
   window.addEventListener('scroll', onScroll, { passive: true });
-  update();
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && currentOpacity > 0.01 && !raf) raf = requestAnimationFrame(render);
+  });
+  updateScroll();
 })();
 </script>
 </body></html>
