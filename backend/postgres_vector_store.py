@@ -224,6 +224,7 @@ class PostgresVectorCollection:
         documents: Sequence[str],
         metadatas: Sequence[dict[str, Any]],
         embeddings: Sequence[Sequence[float]],
+        expected_job_id: str | None = None,
     ) -> None:
         lengths = {len(ids), len(documents), len(metadatas), len(embeddings)}
         if len(lengths) != 1:
@@ -291,11 +292,54 @@ class PostgresVectorCollection:
             ))
 
         with database.write_transaction() as connection:
+            # The finalizer takes the same advisory and status-row locks before
+            # counting vectors and deleting the paper. Keep them until commit.
+            scopes = sorted({(row[0], row[1], row[2]) for row in prepared})
+            for scope_owner, scope_paper, scope_gen in scopes:
+                if hasattr(connection, "lock_keys"):
+                    connection.lock_keys(scope_owner, [scope_paper])
+                found = connection.execute(
+                    "SELECT state FROM app_private.paper_ingestion_runtime_state "
+                    "WHERE owner_id = %s::uuid AND paper_id = %s FOR UPDATE",
+                    (scope_owner, scope_paper),
+                ).fetchone()
+                if found is None:
+                    if expected_job_id:
+                        raise PgVectorStoreError("Ingestion job status is missing for vector write.")
+                    continue
+                raw = found["state"] if isinstance(found, dict) else found[0]
+                state = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                if state.get("evaluation_cleanup_job_id"):
+                    raise PgVectorStoreError("Evaluation cleanup has fenced vector writes for this paper.")
+                if expected_job_id:
+                    pending = state.get("pending_vector_generations") or []
+                    if (
+                        state.get("job_id") != expected_job_id
+                        or state.get("active_pending_vector_generation_id") != scope_gen
+                        or not any(
+                            isinstance(item, dict)
+                            and item.get("generation_id") == scope_gen
+                            and item.get("job_id") == expected_job_id
+                            for item in pending
+                        )
+                    ):
+                        raise PgVectorStoreError("Vector generation is not owned by the active ingestion job.")
             if hasattr(connection, "executemany") and len(prepared) > 1:
                 connection.executemany(statement, prepared)
             else:
                 for row in prepared:
                     connection.execute(statement, row)
+
+    def upsert_for_job(
+        self, *, expected_job_id: str, ids: Sequence[str], documents: Sequence[str],
+        metadatas: Sequence[dict[str, Any]], embeddings: Sequence[Sequence[float]],
+    ) -> None:
+        if not str(expected_job_id or "").strip():
+            raise PgVectorStoreError("An ingestion job ID is required for fenced vector writes.")
+        self.upsert(
+            ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings,
+            expected_job_id=expected_job_id,
+        )
 
     def query(
         self,
@@ -385,6 +429,23 @@ class PostgresVectorCollection:
         filter_sql, params = _compile_where(where)
         with database.write_transaction() as connection:
             connection.execute(f"DELETE FROM {_TABLE} WHERE ({filter_sql})", tuple(params))
+
+    def count_paper_rows(self, owner_id: str, paper_uuid: str) -> int:
+        """Count every row for one owner/paper, independent of model or generation."""
+        try:
+            owner = str(uuid.UUID(owner_id))
+            paper = str(uuid.UUID(paper_uuid))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise PgVectorStoreError("A valid owner and paper UUID are required.") from exc
+        with database.readonly_connection() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) AS total FROM {_TABLE} "
+                "WHERE owner_id = %s::uuid AND paper_uuid = %s::uuid",
+                (owner, paper),
+            ).fetchone()
+        if row is None:
+            raise PgVectorStoreError("Vector row count did not return a result.")
+        return int(row["total"] if isinstance(row, dict) else row[0])
 
     def count(self) -> int:
         with database.readonly_connection() as connection:

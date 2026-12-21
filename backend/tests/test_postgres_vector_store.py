@@ -174,6 +174,8 @@ def test_upsert_writes_canonical_fields_and_json_metadata(monkeypatch):
     class FakeConnection:
         def execute(self, sql, params=()):
             calls.append((sql, params))
+            if sql.startswith("SELECT state FROM app_private.paper_ingestion_runtime_state"):
+                return SimpleNamespace(fetchone=lambda: None)
             return SimpleNamespace()
 
     @contextmanager
@@ -189,14 +191,121 @@ def test_upsert_writes_canonical_fields_and_json_metadata(monkeypatch):
         embeddings=[[0.1] * 768],
     )
 
-    assert len(calls) == 1
-    sql, params = calls[0]
+    assert len(calls) == 2
+    assert "FOR UPDATE" in calls[0][0]
+    assert calls[0][1] == (OWNER_A, PAPER_A)
+    sql, params = calls[1]
     assert "INSERT INTO app_private.paper_chunks" in sql
     assert "ON CONFLICT (owner_id, paper_uuid, generation_id, chunk_id) DO UPDATE" in sql
     assert params[0:4] == (OWNER_A, PAPER_A, "vgen_000001_fixture", 1)
     assert params[4] == "record-1"
     assert store._parse_vector(params[8]) == pytest.approx([0.1] * 768)
     assert '"owner_id":"' + OWNER_A + '"' in params[-1]
+
+
+@pytest.mark.parametrize("state,job,allowed", [
+    ({"evaluation_cleanup_job_id": "job-1"}, None, False),
+    ({"job_id": "job-2", "active_pending_vector_generation_id": "vgen_000001_fixture",
+      "pending_vector_generations": [{"generation_id": "vgen_000001_fixture", "job_id": "job-2"}]}, "job-1", False),
+    ({"job_id": "job-1", "active_pending_vector_generation_id": "vgen_000001_fixture",
+      "pending_vector_generations": [{"generation_id": "vgen_000001_fixture", "job_id": "job-1"}]}, "job-1", True),
+])
+def test_upsert_fences_cleanup_and_wrong_job_before_insert(monkeypatch, state, job, allowed):
+    calls = []
+
+    class FakeConnection:
+        def lock_keys(self, owner, papers):
+            calls.append(("lock", owner, papers))
+
+        def execute(self, sql, params=()):
+            calls.append((sql, params))
+            if sql.startswith("SELECT state FROM app_private.paper_ingestion_runtime_state"):
+                return SimpleNamespace(fetchone=lambda: {"state": state})
+            return SimpleNamespace()
+
+    @contextmanager
+    def transaction():
+        yield FakeConnection()
+
+    monkeypatch.setattr(store.database, "write_transaction", transaction)
+    method = _collection().upsert_for_job if job else _collection().upsert
+    kwargs = {"expected_job_id": job} if job else {}
+    if allowed:
+        method(ids=["record-1"], documents=["Private text"], metadatas=[_metadata()],
+               embeddings=[[0.1] * 768], **kwargs)
+        assert any(item[0].startswith("INSERT INTO app_private.paper_chunks") for item in calls if len(item) == 2)
+    else:
+        with pytest.raises(store.PgVectorStoreError):
+            method(ids=["record-1"], documents=["Private text"], metadatas=[_metadata()],
+                   embeddings=[[0.1] * 768], **kwargs)
+        assert not any(item[0].startswith("INSERT INTO app_private.paper_chunks") for item in calls if len(item) == 2)
+    assert calls[0] == ("lock", OWNER_A, [PAPER_A])
+    assert "FOR UPDATE" in calls[1][0]
+
+
+def test_vector_writer_waits_for_cleanup_lock_then_observes_fence(monkeypatch):
+    import threading
+
+    paper_lock = threading.Lock()
+    cleanup_started = threading.Event()
+    writer_waiting = threading.Event()
+    release_cleanup = threading.Event()
+    inserted = []
+    writer_errors = []
+    state = {"evaluation_cleanup_job_id": None}
+
+    class Connection:
+        def lock_keys(self, owner, papers):
+            assert (owner, papers) == (OWNER_A, [PAPER_A])
+            writer_waiting.set()
+            paper_lock.acquire()
+
+        def execute(self, sql, _params=()):
+            if sql.startswith("SELECT state FROM app_private.paper_ingestion_runtime_state"):
+                return SimpleNamespace(fetchone=lambda: {"state": dict(state)})
+            if sql.startswith("INSERT INTO app_private.paper_chunks"):
+                inserted.append(sql)
+            return SimpleNamespace()
+
+    @contextmanager
+    def transaction():
+        conn = Connection()
+        try:
+            yield conn
+        finally:
+            if paper_lock.locked():
+                paper_lock.release()
+
+    def cleanup():
+        paper_lock.acquire()
+        cleanup_started.set()
+        assert release_cleanup.wait(5)
+        state["evaluation_cleanup_job_id"] = "job-1"
+        paper_lock.release()
+
+    def writer():
+        try:
+            _collection().upsert(ids=["record-1"], documents=["Private text"],
+                                 metadatas=[_metadata()], embeddings=[[0.1] * 768])
+        except Exception as exc:
+            writer_errors.append(exc)
+
+    monkeypatch.setattr(store.database, "write_transaction", transaction)
+    cleanup_thread = threading.Thread(target=cleanup)
+    writer_thread = threading.Thread(target=writer)
+    cleanup_thread.start()
+    assert cleanup_started.wait(5)
+    writer_thread.start()
+    assert writer_waiting.wait(5)
+    assert inserted == []
+    release_cleanup.set()
+    cleanup_thread.join(5)
+    writer_thread.join(5)
+    assert not cleanup_thread.is_alive() and not writer_thread.is_alive()
+    assert len(writer_errors) == 1
+    assert isinstance(writer_errors[0], store.PgVectorStoreError)
+    assert "fenced vector writes" in str(writer_errors[0])
+    assert inserted == []
 
 
 def test_upsert_rejects_wrong_embedding_model_and_mismatched_batches(monkeypatch):

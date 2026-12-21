@@ -1247,6 +1247,7 @@ def _make_fake_genai_client(embed_fn, generate_fn):
         (404, "NOT_FOUND", "MODEL_NOT_FOUND", "model_or_endpoint_not_found"),
         (400, "INVALID_ARGUMENT", None, "invalid_config_or_request"),
         (429, "RESOURCE_EXHAUSTED", None, "rate_limit_or_quota"),
+        (429, "RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED", "quota_exhausted"),
         (503, "UNAVAILABLE", None, "provider_unavailable"),
     ],
 )

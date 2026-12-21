@@ -408,11 +408,20 @@ def _verify_graph_read_after_write(
             failures.append(f"edge generationId mismatch: {e_gen}")
             break
         e_chunk = str(edge.get("chunkId") or "").strip()
-        if not e_chunk:
-            failures.append("edge missing required chunkId")
-            break
-        if published_chunk_ids is not None and e_chunk not in published_chunk_ids:
-            failures.append(f"edge references unknown chunkId: {e_chunk}")
+        source_kind = str(edge.get("sourceKind") or "").strip()
+        if source_kind == "chunk":
+            if not e_chunk:
+                failures.append("edge missing required chunkId")
+                break
+            if published_chunk_ids is None or e_chunk not in published_chunk_ids:
+                failures.append(f"edge references unknown chunkId: {e_chunk}")
+                break
+        elif source_kind == "metadata":
+            if e_chunk or not str(edge.get("evidence") or "").strip():
+                failures.append("metadata evidence has invalid provenance")
+                break
+        else:
+            failures.append("edge missing or unknown sourceKind")
             break
         evidence_count += 1
     src_vgen = str(graph_read.get("source_vector_generation_id") or "").strip()
@@ -446,26 +455,75 @@ def _cleanup_eval_record(
     """Strictly sequential, failure-gated cleanup for a single evaluation paper record."""
     errors: list[str] = []
     pid = str(rec.get("paper_id") or "").strip()
-    vec_gen = str(rec.get("vec_gen_id") or "").strip()
-    graph_gen = str(rec.get("graph_gen_id") or "").strip()
-    if not owner_id or not pid or not vec_gen or not graph_gen:
-        errors.append(f"Cleanup gate refused incomplete identity for paper {pid or '<missing>'}.")
+    job_id = str(rec.get("job_id") or "").strip()
+    if not owner_id or not pid or not job_id:
+        errors.append(f"Cleanup gate refused incomplete identity for owner {owner_id or '<missing>'}, paper {pid or '<missing>'}; pre-claim residue requires manual review.")
         return errors
 
-    # Gate 1: Safely retire expected published generations. Stop on failure.
+    from backend import postgres_status_store
+
+    def _receipt_verified(receipt: dict[str, Any] | None) -> bool:
+        if not isinstance(receipt, dict):
+            return False
+        if str(receipt.get("owner_id")) != owner_id or str(receipt.get("paper_id")) != pid or str(receipt.get("job_id")) != job_id:
+            return False
+        if receipt.get("state") != "completed" or not receipt.get("completed_at"):
+            return False
+        vec_ids = receipt.get("vector_generation_ids")
+        graph_ids = receipt.get("graph_generation_ids")
+        if not isinstance(vec_ids, list) or not isinstance(graph_ids, list):
+            return False
+        if any(not isinstance(g, str) or not g.strip() for g in vec_ids + graph_ids):
+            return False
+        if rec.get("vec_gen_id") and rec["vec_gen_id"] not in vec_ids:
+            return False
+        if rec.get("graph_gen_id") and rec["graph_gen_id"] not in graph_ids:
+            return False
+        if collection.count_paper_rows(owner_id, pid) != 0:
+            return False
+        with neo4j_driver.session() as session:
+            nodes = session.run(
+                "MATCH (n) WHERE n.owner_id = $owner_id AND n.paper_uuid = $paper_uuid "
+                "AND (n:Paper OR n:Chunk OR n:Evidence) RETURN count(n) AS cnt",
+                owner_id=owner_id, paper_uuid=pid,
+            ).single()
+            if nodes is None or int(nodes["cnt"] or 0) != 0:
+                return False
+        check = requests_mod.get(
+            f"{staging_url}/rest/v1/papers",
+            params={"id": f"eq.{pid}", "owner_id": f"eq.{owner_id}", "select": "id,owner_id"},
+            headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"}, timeout=10,
+        )
+        return check.status_code == 200 and check.json() == []
+
+    def _completed_receipt_if_status_gone() -> bool:
+        try:
+            if pipeline.get_ingestion_status(owner_id, pid) is not None:
+                return False
+            return _receipt_verified(postgres_status_store.get_evaluation_cleanup_receipt(owner_id, pid, job_id))
+        except Exception:
+            return False
+
+    # Gate 1: Status and job are checked transactionally before any generation is retired.
     try:
-        pipeline.retire_paper_generations(
+        generations = pipeline.retire_evaluation_generations(
             owner_id,
             pid,
-            expected_vector_generation_id=vec_gen,
-            expected_graph_generation_id=graph_gen,
+            expected_job_id=job_id,
+            expected_vector_generation_id=str(rec.get("vec_gen_id") or ""),
+            expected_graph_generation_id=str(rec.get("graph_gen_id") or ""),
         )
+        vec_gens = generations["vector"]
+        graph_gens = generations["graph"]
     except Exception as exc:
+        if _completed_receipt_if_status_gone():
+            return []
         errors.append(f"Generation retirement {pid}: {type(exc).__name__}.")
         return errors
 
-    # Gate 2: Reconcile ONLY the exact evaluation vector generation. Stop on failure.
-    try:
+    # Gates 2 and 3: Reconcile only status-proven exact generation IDs.
+    for vec_gen in vec_gens:
+      try:
         vec_rec = pipeline.reconcile_vector_generations(
             owner_id,
             pid,
@@ -486,12 +544,13 @@ def _cleanup_eval_record(
         if rem.get("ids"):
             errors.append(f"pgvector cleanup left {len(rem['ids'])} rows for {vec_gen}.")
             return errors
-    except Exception as exc:
+      except Exception as exc:
         errors.append(f"pgvector reconciliation {vec_gen}: {type(exc).__name__}.")
         return errors
 
     # Gate 3: Reconcile ONLY the exact evaluation graph generation. Stop on failure.
-    try:
+    for graph_gen in graph_gens:
+      try:
         graph_rec = pipeline.reconcile_graph_generations(
             owner_id,
             pid,
@@ -506,7 +565,7 @@ def _cleanup_eval_record(
         if graph_gen not in (deleted_g | already_g) or graph_gen in remaining_g or graph_gen in skipped_g:
             errors.append(f"Graph reconciliation incomplete for {graph_gen}.")
             return errors
-    except Exception as exc:
+      except Exception as exc:
         errors.append(f"Graph reconciliation {graph_gen}: {type(exc).__name__}.")
         return errors
 
@@ -524,44 +583,36 @@ def _cleanup_eval_record(
                 owner_id=owner_id,
                 paper_uuid=pid,
             ).single()
-            if leftover and int(leftover["cnt"] or 0) > 0:
-                errors.append(f"Neo4j cleanup left {leftover['cnt']} orphan nodes for {pid}.")
+            count = leftover["cnt"] if leftover is not None else None
+            if isinstance(count, bool) or not isinstance(count, int) or count != 0:
+                errors.append(f"Neo4j cleanup could not verify zero orphan nodes for {pid}.")
                 return errors
     except Exception as exc:
         errors.append(f"Neo4j Paper cleanup {pid}: {type(exc).__name__}.")
         return errors
 
-    # Gate 5: Delete paper row and require HTTP 200 empty post-delete GET BEFORE removing status/aliases
-    # so durable retirement evidence remains available if paper deletion or read-back fails.
+    # The adapter's get() filters by embedding model. This direct table count
+    # checks every generation and model for the exact owner/paper.
     try:
-        res = requests_mod.delete(
-            f"{staging_url}/rest/v1/papers",
-            params={"id": f"eq.{pid}"},
-            headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
-            timeout=10,
-        )
-        if res.status_code not in (200, 204):
-            errors.append(f"DELETE paper {pid} returned HTTP {res.status_code}.")
-            return errors
-        chk = requests_mod.get(
-            f"{staging_url}/rest/v1/papers",
-            params={"id": f"eq.{pid}", "select": "id"},
-            headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
-            timeout=10,
-        )
-        if chk.status_code != 200:
-            errors.append(f"Post-delete GET paper {pid} returned HTTP {chk.status_code}.")
-            return errors
-        if chk.json():
-            errors.append(f"Post-delete check found remaining paper row {pid}.")
+        remaining_vectors = collection.count_paper_rows(owner_id, pid)
+        if isinstance(remaining_vectors, bool) or not isinstance(remaining_vectors, int) or remaining_vectors != 0:
+            errors.append(f"pgvector final owner/paper verification failed for {pid}.")
             return errors
     except Exception as exc:
-        errors.append(f"DELETE paper {pid} failed: {type(exc).__name__}.")
+        errors.append(f"pgvector final verification {pid}: {type(exc).__name__}.")
         return errors
 
-    # Gate 6 (FINAL): Delete owner-scoped ingestion status and aliases only after full cleanup succeeded.
+    # Gate 5 (FINAL): One backend PostgreSQL transaction deletes the owned
+    # paper, status and aliases, then writes the durable receipt.
     try:
-        delete_status_fn(owner_id, pid)
+        deletion = delete_status_fn(owner_id, pid, expected_job_id=job_id)
+        if isinstance(deletion, dict) and deletion.get("status") == "already_completed":
+            if not _receipt_verified(deletion.get("receipt")):
+                errors.append(f"status cleanup {pid}: completion receipt verification failed.")
+                return errors
+        elif not isinstance(deletion, dict) or deletion.get("status") != "deleted":
+            errors.append(f"status cleanup {pid}: job-fenced deletion was not completed.")
+            return errors
     except Exception as exc:
         errors.append(f"status cleanup {pid}: {type(exc).__name__}.")
         return errors
@@ -751,6 +802,9 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
 
             if live_staging_ready and collection is not None and provider is not None and neo4j_driver is not None:
                 if paper_result["embeddings"]["status"] == "PASSED" and paper_result["graph_extraction"]["status"] == "PASSED":
+                    eval_stage = "paper_identity"
+                    pid = ""
+                    job_id = ""
                     try:
                         doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
                         created = paper_identity.resolve_or_create_paper(
@@ -762,7 +816,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                             ),
                         )
                         pid = str(created.paper_id)
-                        rec_entry: dict[str, str] = {"paper_id": pid, "vec_gen_id": "", "graph_gen_id": ""}
+                        rec_entry: dict[str, str] = {"paper_id": pid, "job_id": "", "vec_gen_id": "", "graph_gen_id": ""}
                         created_records.append(rec_entry)
 
                         # Copy PDF and register immediately for guaranteed outer cleanup.
@@ -778,6 +832,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                             "source_provider": "private_upload",
                             "access_type": "private_upload",
                         }
+                        eval_stage = "status_claim"
                         claimed_status, should_enqueue = pipeline.claim_ingestion_status(
                             active_owner_id,
                             pid,
@@ -788,6 +843,8 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         job_id = str((claimed_status or {}).get("job_id") or "").strip()
                         if not job_id:
                             raise RuntimeError(f"claim_ingestion_status returned no job_id for {pid}.")
+                        rec_entry["job_id"] = job_id
+                        eval_stage = "ingestion"
                         pipeline.ingest_paper(
                             active_owner_id,
                             pid,
@@ -797,6 +854,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         )
 
                         # Explicitly verify strict terminal ingestion status & generation pointers.
+                        eval_stage = "publication_verification"
                         status_row = pipeline.get_ingestion_status(active_owner_id, pid) or {}
                         pub_pairs = pipeline._published_vector_generations_for_papers(active_owner_id, [pid])
                         pub_vec_gen, pub_graph_gen = _verify_terminal_ingestion_status(
@@ -874,7 +932,39 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         )
                         paper_result["workflow"] = {"status": "PASSED" if all_ok else "FAILED"}
                     except Exception as exc:
-                        paper_result["workflow"] = {"status": "FAILED", "error_type": type(exc).__name__}
+                        state = pipeline.get_ingestion_status(active_owner_id, pid) if pid else None
+                        state = state or {}
+                        visible_paper_row: bool | None = None
+                        if pid:
+                            try:
+                                probe = _requests.get(
+                                    f"{staging_url}/rest/v1/papers",
+                                    params={"id": f"eq.{pid}", "owner_id": f"eq.{active_owner_id}", "select": "id,owner_id"},
+                                    headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
+                                    timeout=10,
+                                )
+                                if probe.status_code == 200 and probe.json() == [{"id": pid, "owner_id": active_owner_id}]:
+                                    visible_paper_row = True
+                            except Exception:
+                                pass
+                        paper_result["workflow"] = {
+                            "status": "FAILED", "stage": eval_stage,
+                            "owner_id": active_owner_id, "paper_id": pid or None,
+                            "failure_before_job_claim": not bool(job_id),
+                            "paper_row_remains": visible_paper_row,
+                            "manual_review_required": bool(pid and not job_id),
+                            "error_type": type(exc).__name__,
+                            "error_description": (
+                                f"Gemini {exc.category} (HTTP {exc.status_code or 'unknown'}; code {exc.error_code or 'unknown'})"
+                                if isinstance(exc, pipeline.AIProviderRequestError) else
+                                "Evaluation failed; inspect the stage and authoritative status."
+                            ),
+                            "status_claimed": bool(state.get("job_id")),
+                            "pending_vector_generation_id": state.get("active_pending_vector_generation_id"),
+                            "pending_graph_generation_id": state.get("active_pending_graph_generation_id"),
+                            "published_vector_generation_id": state.get("vector_generation_id"),
+                            "published_graph_generation_id": state.get("graph_generation_id"),
+                        }
 
             per_paper.append(paper_result)
     finally:

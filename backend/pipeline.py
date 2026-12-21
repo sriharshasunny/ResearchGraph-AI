@@ -1018,6 +1018,7 @@ def claim_ingestion_status(
                 and (
                     cand.get("retired_for_cleanup_vector_generation_id")
                     or cand.get("retired_for_cleanup_graph_generation_id")
+                    or cand.get("evaluation_cleanup_job_id")
                 )
                 for _key, cand in candidates
             ):
@@ -2343,6 +2344,8 @@ def _extract_gemini_error_details(exc: Exception) -> dict[str, Any]:
         rpc_status = raw_status
 
     resp_json = getattr(exc, "response_json", None)
+    if not isinstance(resp_json, dict):
+        resp_json = getattr(exc, "details", None)
     if isinstance(resp_json, dict):
         err_obj = resp_json.get("error")
         if isinstance(err_obj, dict):
@@ -2438,14 +2441,15 @@ def _classify_gemini_api_error(exc: Exception, operation: str) -> AIProviderRequ
             retryable=False,
         )
     if status_code == 429 or rpc_status == "RESOURCE_EXHAUSTED":
+        quota_exhausted = reason == "QUOTA_EXCEEDED"
         return AIProviderRequestError(
             f"Gemini API rate limit or quota exceeded (HTTP {status_code or 429}: {reason or rpc_status or 'RESOURCE_EXHAUSTED'}).",
             status_code=status_code or 429,
-            category="rate_limit_or_quota",
+            category="quota_exhausted" if quota_exhausted else "rate_limit_or_quota",
             error_code=reason or rpc_status or "RESOURCE_EXHAUSTED",
             error_type=rpc_status or "RESOURCE_EXHAUSTED",
             rate_limit_metadata=rate_meta,
-            retryable=True,
+            retryable=not quota_exhausted,
         )
     if status_code in (400, 422) or rpc_status == "INVALID_ARGUMENT":
         return AIProviderRequestError(
@@ -3540,11 +3544,12 @@ def _normalize_graph_facts(
         evidence_hash = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
         raw_chunk_id = _clean_optional_str(rel.get("chunk_id"))
         explicit_kind = _clean_optional_str(rel.get("source_kind"))
-        if explicit_kind == "chunk" or (explicit_kind is None and raw_chunk_id and raw_chunk_id in chunk_ids_present):
+        if explicit_kind == "chunk" and raw_chunk_id in chunk_ids_present:
             source_kind = "chunk"
-        else:
+        elif explicit_kind == "metadata" and not raw_chunk_id:
             source_kind = "metadata"
-            raw_chunk_id = None if explicit_kind == "metadata" else raw_chunk_id
+        else:
+            continue
         cid_for_tuple = raw_chunk_id or ""
         conf_str = f"{_coerce_confidence(rel.get('confidence'), default=1.0 if source_kind == 'metadata' else 0.85):.4f}"
         fact_tuple = (
@@ -4456,6 +4461,7 @@ def _publish_vector_generation(
         current.update({
             "vector_generation_seq": max(_extract_vector_snapshot_seq(current), generation_seq),
             "vector_generation_id": generation_id,
+            "vector_generation_job_id": expected_job_id,
             "vector_ready": True,
             "vector_text_fingerprint": fingerprints["vector_text_fingerprint"],
             "vector_metadata_fingerprint": fingerprints["vector_metadata_fingerprint"],
@@ -4512,6 +4518,7 @@ def _publish_graph_generation(
         current.update({
             "graph_generation_seq": max(_extract_graph_snapshot_seq(current), generation_seq),
             "graph_generation_id": generation_id,
+            "graph_generation_job_id": expected_job_id,
             "source_vector_generation_id": active_vgen,
             "graph_content_fingerprint": graph_content_fingerprint,
             "graph_extraction_version": extraction_version,
@@ -5120,6 +5127,116 @@ def retire_paper_generations(
     }
 
 
+def retire_evaluation_generations(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    expected_vector_generation_id: str = "",
+    expected_graph_generation_id: str = "",
+) -> dict[str, list[str]]:
+    """Atomically fence and retire only generations proven to belong to one job."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    job_id = str(expected_job_id or "").strip()
+    if not job_id:
+        raise PipelineError("Evaluation cleanup requires its recorded job ID.")
+    expected = {
+        "vector": str(expected_vector_generation_id or "").strip(),
+        "graph": str(expected_graph_generation_id or "").strip(),
+    }
+    with _status_write_tx() as conn:
+        if hasattr(conn, "lock_keys"):
+            conn.lock_keys(owner_id, [paper_uuid])
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_uuid),
+        ).fetchone()
+        if not row:
+            raise PipelineError("Evaluation ingestion status is missing.")
+        raw = row["data"] if isinstance(row, dict) else row[0]
+        current = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        if current.get("paper_id") != paper_uuid or current.get("job_id") != job_id:
+            raise PipelineError("Evaluation paper or job does not match authoritative status.")
+        if current.get("owner_id") not in (None, owner_id):
+            raise PipelineError("Evaluation owner does not match authoritative status.")
+        if _is_row_active(current, _utc_now(), _configured_legacy_grace_seconds()):
+            raise PipelineError("Evaluation ingestion is still active; cleanup must wait.")
+        cleanup_job = _clean_optional_str(current.get("evaluation_cleanup_job_id"))
+        if cleanup_job and cleanup_job != job_id:
+            raise PipelineError("Evaluation cleanup belongs to another job.")
+
+        result: dict[str, list[str]] = {}
+        changes: dict[str, list[dict[str, Any]]] = {}
+        for domain, cfg in _GENERATION_DOMAIN_CONFIG.items():
+            pub = _clean_optional_str(current.get(cfg["pub_id_field"]))
+            pub_job = _clean_optional_str(current.get(f"{domain}_generation_job_id"))
+            pending = current.get(cfg["pending_list_field"]) or []
+            reclaimable = current.get(cfg["reclaimable_list_field"]) or []
+            active = _clean_optional_str(current.get(cfg["active_pending_field"]))
+            if not isinstance(pending, list) or not isinstance(reclaimable, list):
+                raise PipelineError("Malformed generation tracking in evaluation status.")
+            if pub and pub_job != job_id:
+                raise PipelineError("Published generation ownership is unproven.")
+            pending_ids: list[str] = []
+            for entry in pending:
+                if not isinstance(entry, dict) or entry.get("job_id") != job_id:
+                    raise PipelineError("Pending generation belongs to another job.")
+                gid = _clean_optional_str(entry.get("generation_id"))
+                if not gid or gid in pending_ids:
+                    raise PipelineError("Invalid pending generation identity.")
+                pending_ids.append(gid)
+            if active and active not in pending_ids:
+                raise PipelineError("Active pending generation ownership is unproven.")
+            retired_ids = [
+                _clean_optional_str(e.get("generation_id"))
+                for e in reclaimable if isinstance(e, dict) and e.get("job_id") == job_id
+            ]
+            cleanup_ids = current.get(f"evaluation_cleanup_{domain}_generation_ids") or []
+            if not isinstance(cleanup_ids, list) or (cleanup_ids and cleanup_job != job_id):
+                raise PipelineError("Evaluation cleanup tracking is inconsistent.")
+            if any(not isinstance(g, str) or not g.strip() for g in cleanup_ids):
+                raise PipelineError("Invalid evaluation cleanup generation identity.")
+            ids = list(dict.fromkeys(g for g in [pub, *pending_ids, *retired_ids, *cleanup_ids] if g))
+            if expected[domain] and expected[domain] not in ids:
+                raise PipelineError("Recorded evaluation generation differs from status.")
+            if pub and expected[domain] and pub != expected[domain]:
+                raise PipelineError("Published generation changed since evaluation.")
+            result[domain] = ids
+            existing = {
+                _clean_optional_str(e.get("generation_id"))
+                for e in reclaimable if isinstance(e, dict)
+            }
+            if any(
+                isinstance(e, dict) and _clean_optional_str(e.get("generation_id")) in ids
+                and e.get("job_id") != job_id
+                for e in reclaimable
+            ):
+                raise PipelineError("Generation is tracked by another job.")
+            changes[domain] = list(reclaimable)
+            for gid in ids:
+                if gid not in existing:
+                    changes[domain].append({
+                        "generation_id": gid, "job_id": job_id,
+                        "retired_at": _format_utc(_utc_now()), "verified_empty_passes": 0,
+                    })
+
+        for domain, cfg in _GENERATION_DOMAIN_CONFIG.items():
+            current[cfg["pub_id_field"]] = None
+            current[f"{domain}_generation_job_id"] = None
+            current[cfg["active_pending_field"]] = None
+            current[cfg["pending_list_field"]] = []
+            current[cfg["reclaimable_list_field"]] = changes[domain]
+            current[f"evaluation_cleanup_{domain}_generation_ids"] = result[domain]
+        current["evaluation_cleanup_job_id"] = job_id
+        current["vector_ready"] = False
+        current["graph_ready"] = False
+        current["source_vector_generation_id"] = None
+        current["updated_at"] = _format_utc(_utc_now())
+        _write_status_row_tx(conn, owner_id, paper_uuid, current)
+    return result
+
+
 def reconcile_vector_generations(
     owner_id: str,
     paper_uuid: str,
@@ -5370,6 +5487,7 @@ def _index_chunks(
     embeddings_override: Sequence[Sequence[float]] | None = None,
     collection: Any | None = None,
     heartbeat_cb: Callable[[], Any] | None = None,
+    expected_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Embed (unless verified embeddings_override supplied) and upsert canonical generation chunks."""
     owner_id = _require_owner_id(owner_id)
@@ -5464,12 +5582,17 @@ def _index_chunks(
             )
         if heartbeat_cb is not None:
             heartbeat_cb()
-        coll.upsert(
-            ids=record_ids,
-            documents=[chunk["text"] for chunk in batch],
-            metadatas=metadatas,
-            embeddings=vectors,
-        )
+        upsert_kwargs = {
+            "ids": record_ids,
+            "documents": [chunk["text"] for chunk in batch],
+            "metadatas": metadatas,
+            "embeddings": vectors,
+        }
+        fenced_upsert = getattr(coll, "upsert_for_job", None)
+        if expected_job_id and callable(fenced_upsert):
+            fenced_upsert(expected_job_id=expected_job_id, **upsert_kwargs)
+        else:
+            coll.upsert(**upsert_kwargs)
     return {
         "generation_id": clean_gen_id,
         "generation_seq": resolved_seq,
@@ -5570,6 +5693,7 @@ def _execute_canonical_vector_stage(
                 embeddings_override=embeddings_override,
                 collection=coll,
                 heartbeat_cb=heartbeat_cb,
+                expected_job_id=job_id,
             )
             _, retired_now = _publish_vector_generation(
                 owner_id,
@@ -5615,6 +5739,7 @@ def _execute_canonical_vector_stage(
         embedding_dimension=active_dim,
         collection=coll,
         heartbeat_cb=heartbeat_cb,
+        expected_job_id=job_id,
     )
     _, retired_now = _publish_vector_generation(
         owner_id,
@@ -6967,7 +7092,7 @@ def _query_graph(owner_id: str, paper_ids: list[str], terms: list[str]) -> list[
             "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id AND e.owner_id=$owner_id "
             "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
             "AND ev.generation_id IN $generation_ids "
-            "AND coalesce(ev.evidence_text, ev.evidence, '') <> '' "
+            "AND coalesce(ev.evidence_text, '') <> '' "
             "AND ("
             "any(term IN $terms WHERE toLower(coalesce(e.canonical_name, e.name, '')) CONTAINS toLower(term)) "
             "OR any(term IN $terms WHERE any(al IN coalesce(e.aliases, []) WHERE toLower(al) CONTAINS toLower(term)))"
@@ -6975,8 +7100,8 @@ def _query_graph(owner_id: str, paper_ids: list[str], terms: list[str]) -> list[
             "RETURN coalesce(p.paper_uuid, p.paper_id) AS paper_id,"
             "coalesce(p.title, p.name, '') AS paper_title,"
             "ev.predicate AS relation,coalesce(e.canonical_name, e.name, '') AS entity,"
-            "coalesce(e.entity_type, e.type, 'Concept') AS entity_type,"
-            "coalesce(ev.evidence_text, ev.evidence, '') AS evidence,"
+            "coalesce(e.entity_type, 'Concept') AS entity_type,"
+            "coalesce(ev.evidence_text, '') AS evidence,"
             "ev.chunk_id AS chunk_id,ev.page AS page,ev.section AS section,"
             "ev.confidence AS confidence,ev.extraction_method AS extraction_method,"
             "ev.generation_id AS generation_id,"
@@ -7456,8 +7581,12 @@ def _fetch_consistent_canonical_subgraph(
                 nodes.setdefault(subj_id, subj_summary)
                 nodes.setdefault(obj_id, obj_summary)
                 predicate = _clean_optional_str(ev.get("predicate")) or "RELATED_TO"
-                ev_text = _clean_optional_str(ev.get("evidence_text") or ev.get("evidence"))
+                ev_text = _clean_optional_str(ev.get("evidence_text"))
                 if not ev_text:
+                    continue
+                source_kind = _clean_optional_str(ev.get("source_kind"))
+                chunk_id = _clean_optional_str(ev.get("chunk_id"))
+                if source_kind not in {"chunk", "metadata"} or (source_kind == "chunk" and not chunk_id) or (source_kind == "metadata" and chunk_id):
                     continue
                 ev_id = _clean_optional_str(ev.get("evidence_id")) or hashlib.sha256(
                     f"{subj_id}|{predicate}|{obj_id}".encode("utf-8")
@@ -7471,6 +7600,7 @@ def _fetch_consistent_canonical_subgraph(
                         "relation": predicate,
                         "evidence": ev_text,
                         "chunkId": ev.get("chunk_id"),
+                        "sourceKind": source_kind,
                         "confidence": ev.get("confidence"),
                         "paperId": ev_paper,
                         "generationId": expected_gen,
@@ -7573,7 +7703,7 @@ def get_graph_search(
                 "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id AND e.owner_id=$owner_id "
                 "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
                 "AND ev.generation_id IN $generation_ids "
-                "AND ($entity_type IS NULL OR coalesce(e.entity_type, e.type) = $entity_type) "
+                "AND ($entity_type IS NULL OR e.entity_type = $entity_type) "
                 "AND ("
                 "toLower(coalesce(e.canonical_name, e.name, '')) CONTAINS toLower($query) "
                 "OR toLower(coalesce(e.normalized_name, '')) CONTAINS toLower($query) "
@@ -7581,7 +7711,7 @@ def get_graph_search(
                 ") "
                 "RETURN coalesce(e.entity_key, e.key) AS id,"
                 "coalesce(e.canonical_name, e.name) AS label,"
-                "coalesce(e.entity_type, e.type) AS type,"
+                "e.entity_type AS type,"
                 "coalesce(p.paper_uuid, p.paper_id) AS paperId,"
                 "p.source_url AS sourceUrl,"
                 "ev.generation_id AS generation_id,"

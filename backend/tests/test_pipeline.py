@@ -596,7 +596,7 @@ def test_neo4j_reads_enforce_owner_filters_and_reject_foreign_or_ownerless_recor
     owned_e = {"entity_key": "ek-a", "canonical_name": "GraphRAG", "entity_type": "Method", "owner_id": USER_A}
     foreign_e = {"entity_key": "ek-b", "canonical_name": "Foreign Entity", "entity_type": "Method", "owner_id": USER_B}
     paper_rows = [
-        FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev1", "owner_id": USER_A, "paper_uuid": "p1", "generation_id": ggen, "predicate": "USES_METHOD", "evidence_text": "e1"}, "s": owned_p, "o": owned_e}),
+            FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev1", "owner_id": USER_A, "paper_uuid": "p1", "generation_id": ggen, "predicate": "USES_METHOD", "source_kind": "metadata", "evidence_text": "e1"}, "s": owned_p, "o": owned_e}),
         FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev2", "owner_id": USER_A, "paper_uuid": "p1", "generation_id": "ggen_000000_stale", "predicate": "USES_METHOD", "evidence_text": "stale"}, "s": owned_p, "o": owned_e}),
         FakeRecord({"p": owned_p, "ev": {"evidence_id": "ev3", "owner_id": USER_B, "paper_uuid": "p1", "generation_id": ggen, "predicate": "USES_METHOD", "evidence_text": "e2"}, "s": owned_p, "o": foreign_e}),
     ]

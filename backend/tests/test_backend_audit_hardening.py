@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -90,11 +91,14 @@ def test_no_openai_or_chromadb_imports_in_active_backend_modules():
 def test_pgvector_upsert_batches_with_executemany(monkeypatch):
     from contextlib import contextmanager
 
-    calls: dict[str, int] = {"executemany": 0, "execute": 0, "rows": 0}
+    calls: dict[str, int] = {"executemany": 0, "execute": 0, "rows": 0, "status_locks": 0}
 
     class _FakeBatchConn:
         def execute(self, _sql, _params=()):
             calls["execute"] += 1
+            if _sql.startswith("SELECT state FROM app_private.paper_ingestion_runtime_state"):
+                calls["status_locks"] += 1
+                return SimpleNamespace(fetchone=lambda: None)
 
         def executemany(self, _sql, params_seq):
             calls["executemany"] += 1
@@ -137,7 +141,8 @@ def test_pgvector_upsert_batches_with_executemany(monkeypatch):
     )
     assert calls["executemany"] == 1
     assert calls["rows"] == 3
-    assert calls["execute"] == 0
+    assert calls["execute"] == 1
+    assert calls["status_locks"] == 1
 
 
 def test_pgvector_heartbeat_uses_single_connection_checkout(monkeypatch):

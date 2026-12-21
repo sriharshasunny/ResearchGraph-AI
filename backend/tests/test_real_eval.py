@@ -260,7 +260,7 @@ def test_verify_graph_read_after_write_checks_consistency_and_generation():
             "graph_consistent": True,
             "source_vector_generation_id": "vgen-1",
             "nodes": [{"id": "n1"}],
-            "edges": [{"paperId": "p-1", "generationId": "ggen-1", "chunkId": "c0"}],
+            "edges": [{"paperId": "p-1", "generationId": "ggen-1", "sourceKind": "chunk", "chunkId": "c0"}],
         },
         expected_paper_id="p-1",
         expected_graph_generation_id="ggen-1",
@@ -270,6 +270,24 @@ def test_verify_graph_read_after_write_checks_consistency_and_generation():
     assert good["status"] == "PASSED"
     assert good["evidence_count"] == 1
     assert good["failures"] == []
+
+    metadata = run_real_eval._verify_graph_read_after_write(
+        {"indexed": True, "graph_consistent": True, "nodes": [{"id": "n1"}],
+         "edges": [{"paperId": "p-1", "generationId": "ggen-1", "sourceKind": "metadata", "evidence": "Title metadata"}]},
+        expected_paper_id="p-1", expected_graph_generation_id="ggen-1",
+        expected_vector_generation_id="vgen-1", published_chunk_ids={"c0"},
+    )
+    assert metadata["status"] == "PASSED"
+    for invalid in ({"sourceKind": "unknown", "evidence": "text"},
+                    {"sourceKind": "metadata", "chunkId": "c0", "evidence": "text"},
+                    {"sourceKind": "chunk", "chunkId": "c-other"}, {}):
+        result = run_real_eval._verify_graph_read_after_write(
+            {"indexed": True, "graph_consistent": True, "nodes": [{"id": "n1"}],
+             "edges": [{"paperId": "p-1", "generationId": "ggen-1", **invalid}]},
+            expected_paper_id="p-1", expected_graph_generation_id="ggen-1",
+            expected_vector_generation_id="vgen-1", published_chunk_ids={"c0"},
+        )
+        assert result["status"] == "FAILED"
 
     missing_props = run_real_eval._verify_graph_read_after_write(
         {
@@ -291,7 +309,7 @@ def test_verify_graph_read_after_write_checks_consistency_and_generation():
             "indexed": True,
             "graph_consistent": True,
             "nodes": [{"id": "n1"}],
-            "edges": [{"paperId": "p-1", "generationId": "ggen-1", "chunkId": "c-UNKNOWN"}],
+            "edges": [{"paperId": "p-1", "generationId": "ggen-1", "sourceKind": "chunk", "chunkId": "c-UNKNOWN"}],
         },
         expected_paper_id="p-1",
         expected_graph_generation_id="ggen-1",
@@ -796,26 +814,47 @@ def test_delete_paper_status_and_aliases_through_compat_connection(monkeypatch):
 
     # In-memory tables keyed by (owner_id, paper_id)
     aliases = {("owner-a", "paper-a"): 1, ("owner-b", "paper-b"): 1}
-    states = {("owner-a", "paper-a"): 1, ("owner-b", "paper-b"): 1}
+    papers = {("owner-a", "paper-a"): 1, ("owner-b", "paper-b"): 1}
+    states = {("owner-a", "paper-a"): {
+        "paper_id": "paper-a", "job_id": "job-a", "evaluation_cleanup_job_id": "job-a",
+        "evaluation_cleanup_vector_generation_ids": [], "evaluation_cleanup_graph_generation_ids": [],
+    }, ("owner-b", "paper-b"): {"paper_id": "paper-b", "job_id": "job-b"}}
     executed_sql: list[str] = []
 
     class _FakeCur:
-        def __init__(self, rowcount=0, cnt=0):
+        def __init__(self, rowcount=0, cnt=0, row=None):
             self.rowcount = rowcount
             self._cnt = cnt
+            self._row = row
 
         def fetchone(self):
-            return {"cnt": self._cnt}
+            return self._row if self._row is not None else {"cnt": self._cnt}
 
     class _FakeRawConn:
         def execute(self, sql, params=()):
             executed_sql.append(sql)
+            if "pg_advisory_xact_lock" in sql:
+                return _FakeCur()
+            if sql.startswith("SELECT set_config"):
+                return _FakeCur()
+            if sql.startswith("INSERT INTO app_private.paper_evaluation_cleanup_receipts"):
+                return _FakeCur(rowcount=1)
             o, p = params
+            if sql.startswith("SELECT id, owner_id FROM public.papers"):
+                return _FakeCur(row={"id": p, "owner_id": o} if (o, p) in papers else None)
+            if sql.startswith("DELETE FROM public.papers"):
+                exists = papers.pop((o, p), None)
+                return _FakeCur(row={"id": p, "owner_id": o} if exists else None)
+            if "SELECT COUNT(*)" in sql and "paper_chunks" in sql:
+                return _FakeCur(cnt=0)
+            if sql.startswith("SELECT state FROM app_private.paper_ingestion_runtime_state"):
+                state = states.get((o, p))
+                return _FakeCur(row={"state": state} if state else None)
             if sql.startswith("DELETE FROM app_private.paper_ingestion_runtime_aliases"):
                 rc = aliases.pop((o, p), 0)
                 return _FakeCur(rowcount=rc)
             if sql.startswith("DELETE FROM app_private.paper_ingestion_runtime_state"):
-                rc = states.pop((o, p), 0)
+                rc = int(states.pop((o, p), None) is not None)
                 return _FakeCur(rowcount=rc)
             if "SELECT COUNT(*)" in sql and "paper_ingestion_runtime_aliases" in sql:
                 return _FakeCur(cnt=aliases.get((o, p), 0))
@@ -828,8 +867,9 @@ def test_delete_paper_status_and_aliases_through_compat_connection(monkeypatch):
         yield _CompatConnection(_FakeRawConn(), write=True)
 
     monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx)
-    res = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
+    res = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a", expected_job_id="job-a")
     assert res == {
+        "status": "deleted",
         "aliases_deleted": 1,
         "statuses_deleted": 1,
         "aliases_remaining": 0,
@@ -837,10 +877,11 @@ def test_delete_paper_status_and_aliases_through_compat_connection(monkeypatch):
     }
     # Owner B's records remain completely untouched
     assert aliases == {("owner-b", "paper-b"): 1}
-    assert states == {("owner-b", "paper-b"): 1}
+    assert papers == {("owner-b", "paper-b"): 1}
+    assert states == {("owner-b", "paper-b"): {"paper_id": "paper-b", "job_id": "job-b"}}
     # Neither COUNT(*) query received FOR UPDATE
     count_queries = [q for q in executed_sql if "SELECT COUNT(*)" in q]
-    assert len(count_queries) == 2
+    assert len(count_queries) == 3
     assert all("FOR UPDATE" not in q for q in count_queries)
 
 
@@ -858,10 +899,13 @@ def test_cleanup_eval_record_preserves_evidence_on_every_failure_boundary(monkey
         owner,
         paper,
         status="ready",
+        job_id="eval-job-b1",
         vector_ready=True,
         graph_ready=True,
         vector_generation_id="vgen-b1",
+        vector_generation_job_id="eval-job-b1",
         graph_generation_id="ggen-b1",
+        graph_generation_job_id="eval-job-b1",
         source_vector_generation_id="vgen-b1",
         vector_generation_seq=1,
         graph_generation_seq=1,
@@ -878,20 +922,27 @@ def test_cleanup_eval_record_preserves_evidence_on_every_failure_boundary(monkey
             return self._body
 
     class _Req:
-        def __init__(self, del_code=204, get_code=200, get_body=None):
+        def __init__(self, del_code=200, get_code=200, get_body=None):
             self.del_code = del_code
             self.get_code = get_code
             self.get_body = [] if get_body is None else get_body
+            self.get_calls = 0
 
         def delete(self, *_a, **_k):
-            return _Resp(self.del_code)
+            return _Resp(self.del_code, [{"id": paper, "owner_id": owner}])
 
         def get(self, *_a, **_k):
+            self.get_calls += 1
+            if self.get_calls == 1:
+                return _Resp(200, [{"id": paper, "owner_id": owner}])
             return _Resp(self.get_code, self.get_body)
 
     class _Coll:
         def get(self, **_k):
             return {"ids": []}
+
+        def count_paper_rows(self, _owner, _paper):
+            return 0
 
     class _NeoRes:
         def __init__(self, cnt=0):
@@ -923,11 +974,13 @@ def test_cleanup_eval_record_preserves_evidence_on_every_failure_boundary(monkey
         def session(self):
             return _Session(self._cnt)
 
-    rec = {"paper_id": paper, "vec_gen_id": "vgen-b1", "graph_gen_id": "ggen-b1"}
+    rec = {"paper_id": paper, "job_id": "eval-job-b1", "vec_gen_id": "vgen-b1", "graph_gen_id": "ggen-b1"}
     status_deleted = {"count": 0}
 
-    def _del_status(_o, _p):
+    def _del_status(_o, _p, *, expected_job_id):
+        assert expected_job_id == "eval-job-b1"
         status_deleted["count"] += 1
+        return {"status": "deleted"}
 
     # Mock ONLY remote reconciliation return payloads (retirement uses real SQLite!)
     monkeypatch.setattr(
@@ -949,33 +1002,35 @@ def test_cleanup_eval_record_preserves_evidence_on_every_failure_boundary(monkey
     )
     assert any("orphan nodes" in e for e in errs_orphan)
     assert status_deleted["count"] == 0
-    assert pipeline.get_ingestion_status(owner, paper)["retired_for_cleanup_vector_generation_id"] == "vgen-b1"
+    assert pipeline.get_ingestion_status(owner, paper)["reclaimable_vector_generations"][0]["generation_id"] == "vgen-b1"
 
-    # 2. Paper-row DELETE failure leaves status + durable evidence intact
+    # 2. Atomic PostgreSQL finalization failure leaves status + durable evidence intact
     errs_del = run_real_eval._cleanup_eval_record(
         rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=0),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=_del_status, requests_mod=_Req(del_code=500),
+        delete_status_fn=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("transaction rolled back")),
+        requests_mod=_Req(del_code=500),
     )
-    assert any("DELETE paper" in e for e in errs_del)
+    assert any("status cleanup" in e for e in errs_del)
     assert status_deleted["count"] == 0
-    assert pipeline.get_ingestion_status(owner, paper)["retired_for_cleanup_graph_generation_id"] == "ggen-b1"
+    assert pipeline.get_ingestion_status(owner, paper)["reclaimable_graph_generations"][0]["generation_id"] == "ggen-b1"
 
-    # 3. Non-200 post-delete GET leaves status + durable evidence intact
+    # 3. Rejected finalization leaves status + durable evidence intact
     errs_get = run_real_eval._cleanup_eval_record(
         rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=0),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=_del_status, requests_mod=_Req(del_code=204, get_code=503),
+        delete_status_fn=lambda *_a, **_k: {"status": "rejected_vector_rows"},
+        requests_mod=_Req(del_code=200, get_code=503),
     )
-    assert any("HTTP 503" in e for e in errs_get)
+    assert any("job-fenced deletion was not completed" in e for e in errs_get)
     assert status_deleted["count"] == 0
-    assert pipeline.get_ingestion_status(owner, paper)["retired_for_cleanup_vector_generation_id"] == "vgen-b1"
+    assert pipeline.get_ingestion_status(owner, paper)["reclaimable_vector_generations"][0]["generation_id"] == "vgen-b1"
 
     # 4. Final successful retry runs status/alias deletion ONLY after all upstream gates pass
     errs_final = run_real_eval._cleanup_eval_record(
         rec, owner_id=owner, collection=_Coll(), neo4j_driver=_Driver(cnt=0),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=_del_status, requests_mod=_Req(del_code=204, get_code=200, get_body=[]),
+        delete_status_fn=_del_status, requests_mod=_Req(del_code=200, get_code=200, get_body=[]),
     )
     assert errs_final == []
     assert status_deleted["count"] == 1
@@ -1033,18 +1088,25 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
         def __init__(self, get_code=200, get_body=None):
             self.get_code = get_code
             self.get_body = [] if get_body is None else get_body
+            self.get_calls = 0
 
         def delete(self, *_a, **_k):
             events.append("http_delete")
-            return _FakeResp(204)
+            return _FakeResp(200, [{"id": "p-1", "owner_id": "o-1"}])
 
         def get(self, *_a, **_k):
             events.append("http_get")
+            self.get_calls += 1
+            if self.get_calls == 1:
+                return _FakeResp(200, [{"id": "p-1", "owner_id": "o-1"}])
             return _FakeResp(self.get_code, self.get_body)
 
     class _FakeColl:
         def get(self, **_k):
             return {"ids": []}
+
+        def count_paper_rows(self, _owner, _paper):
+            return 0
 
     class _FakeNeoResult:
         def consume(self):
@@ -1069,21 +1131,25 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
         def session(self):
             return _FakeSession()
 
-    rec = {"paper_id": "p-1", "vec_gen_id": "vgen-1", "graph_gen_id": "ggen-1"}
+    rec = {"paper_id": "p-1", "job_id": "eval-job-1", "vec_gen_id": "vgen-1", "graph_gen_id": "ggen-1"}
+
+    def _delete_status(*_args, **_kwargs):
+        events.append("status_delete")
+        return {"status": "deleted"}
 
     # 1. Retirement failure stops all dependent cleanup
-    monkeypatch.setattr(pipeline, "retire_paper_generations", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("retire boom")))
+    monkeypatch.setattr(pipeline, "retire_evaluation_generations", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("retire boom")))
     errs = run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=lambda *_a: events.append("status_delete"),
+        delete_status_fn=_delete_status,
         requests_mod=_FakeRequests(),
     )
     assert any("Generation retirement" in e for e in errs)
     assert events == []
 
     # 2. Vector reconciliation incomplete stops graph, Paper, status, and paper-row deletion
-    monkeypatch.setattr(pipeline, "retire_paper_generations", lambda *_a, **_k: events.append("retire"))
+    monkeypatch.setattr(pipeline, "retire_evaluation_generations", lambda *_a, **_k: (events.append("retire"), {"vector": ["vgen-1"], "graph": ["ggen-1"]})[1])
     monkeypatch.setattr(
         pipeline,
         "reconcile_vector_generations",
@@ -1092,7 +1158,7 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
     errs_v = run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=lambda *_a: events.append("status_delete"),
+        delete_status_fn=_delete_status,
         requests_mod=_FakeRequests(),
     )
     assert any("Vector reconciliation incomplete" in e for e in errs_v)
@@ -1113,13 +1179,13 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
     errs_g = run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=lambda *_a: events.append("status_delete"),
+        delete_status_fn=_delete_status,
         requests_mod=_FakeRequests(),
     )
     assert any("Graph reconciliation incomplete" in e for e in errs_g)
     assert events == ["retire"]
 
-    # 4. Non-200 post-delete GET produces cleanup error
+    # 4. Atomic finalizer rejection produces cleanup error
     events.clear()
     monkeypatch.setattr(
         pipeline,
@@ -1129,54 +1195,254 @@ def test_cleanup_eval_record_enforces_strict_gates_and_post_delete_http_200(monk
     errs_get = run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=lambda *_a: events.append("status_delete"),
+        delete_status_fn=lambda *_a, **_k: {"status": "rejected_vector_rows"},
         requests_mod=_FakeRequests(get_code=500),
     )
-    assert any("HTTP 500" in e for e in errs_get)
-    assert events == ["retire", "neo4j_delete_paper", "http_delete", "http_get"]
+    assert any("job-fenced deletion was not completed" in e for e in errs_get)
+    assert events == ["retire", "neo4j_delete_paper"]
 
     # 5. Clean full sequence produces zero errors (status_delete runs LAST)
     events.clear()
     errs_ok = run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=lambda *_a: events.append("status_delete"),
+        delete_status_fn=_delete_status,
         requests_mod=_FakeRequests(get_code=200, get_body=[]),
     )
     assert errs_ok == []
-    assert events == ["retire", "neo4j_delete_paper", "http_delete", "http_get", "status_delete"]
+    assert events == ["retire", "neo4j_delete_paper", "status_delete"]
 
-    # 6. Two-attempt partial cleanup retry: vector already reclaimed on attempt 2 succeeds cleanly
+    # Simulate a restarted process after the receipt transaction committed.
+    from backend import postgres_status_store
+    receipt = {"owner_id": "o-1", "paper_id": "p-1", "job_id": "eval-job-1",
+               "vector_generation_ids": ["vgen-1"], "graph_generation_ids": ["ggen-1"],
+               "state": "completed", "completed_at": "now"}
+    class _AbsentRequests:
+        def get(self, *_args, **_kwargs):
+            events.append("http_get")
+            return _FakeResp(200, [])
+
+        def delete(self, *_args, **_kwargs):
+            raise AssertionError("Completed cleanup must not delete again")
+
     events.clear()
-    monkeypatch.setattr(
-        pipeline,
-        "reconcile_vector_generations",
-        lambda *_a, **_k: {
-            "deleted_generations": [],
-            "already_reclaimed_generations": ["vgen-1"],
-            "skipped_generations": [],
-            "remaining_generations": [],
-        },
-    )
-    monkeypatch.setattr(
-        pipeline,
-        "reconcile_graph_generations",
-        lambda *_a, **_k: {
-            "deleted_generations": ["ggen-1"],
-            "already_reclaimed_generations": [],
-            "skipped_generations": [],
-            "remaining_generations": [],
-        },
-    )
-    errs_retry = run_real_eval._cleanup_eval_record(
+    with monkeypatch.context() as m:
+        m.setattr(pipeline, "retire_evaluation_generations", lambda *_a, **_k: (_ for _ in ()).throw(pipeline.PipelineError("missing status")))
+        m.setattr(pipeline, "get_ingestion_status", lambda *_a: None)
+        m.setattr(postgres_status_store, "get_evaluation_cleanup_receipt", lambda *_a: receipt)
+        assert run_real_eval._cleanup_eval_record(
+            rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
+            staging_url="https://s", staging_key="k", jwt_a="j",
+            delete_status_fn=_delete_status, requests_mod=_AbsentRequests(),
+        ) == []
+    assert events == ["http_get"]
+
+    # A retry after an interrupted cleanup accepts already reclaimed vector data.
+    events.clear()
+    monkeypatch.setattr(pipeline, "reconcile_vector_generations", lambda *_a, **_k: {
+        "deleted_generations": [], "already_reclaimed_generations": ["vgen-1"],
+        "skipped_generations": [], "remaining_generations": [],
+    })
+    assert run_real_eval._cleanup_eval_record(
         rec, owner_id="o-1", collection=_FakeColl(), neo4j_driver=_FakeDriver(),
         staging_url="https://s", staging_key="k", jwt_a="j",
-        delete_status_fn=lambda *_a: events.append("status_delete"),
-        requests_mod=_FakeRequests(get_code=200, get_body=[]),
-    )
-    assert errs_retry == []
-    assert events == ["retire", "neo4j_delete_paper", "http_delete", "http_get", "status_delete"]
+        delete_status_fn=_delete_status,
+        requests_mod=_FakeRequests(),
+    ) == []
+    assert events == ["retire", "neo4j_delete_paper", "status_delete"]
 
+
+@pytest.mark.parametrize(
+    "vector_pending,graph_pending,vector_published,graph_published",
+    [
+        (False, False, False, False),  # failure before allocation
+        (True, False, False, False),   # pending vector only
+        (False, True, False, False),   # pending graph only
+        (True, True, False, False),    # both pending
+        (False, True, True, False),   # failure after vector publication
+        (False, False, True, True),   # failure after graph publication
+    ],
+)
+def test_retire_evaluation_generations_handles_partial_lifecycle(
+    monkeypatch, tmp_path, vector_pending, graph_pending, vector_published, graph_published,
+):
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    job = "eval-job"
+    vg, gg = "vgen_000001_aaaaaaaaaaaaaaaa", "ggen_000001_bbbbbbbbbbbbbbbb"
+    pipeline._save_status(
+        owner, paper, job_id=job, status="failed",
+        vector_generation_id=vg if vector_published else None,
+        vector_generation_job_id=job if vector_published else None,
+        graph_generation_id=gg if graph_published else None,
+        graph_generation_job_id=job if graph_published else None,
+        active_pending_vector_generation_id=vg if vector_pending else None,
+        active_pending_graph_generation_id=gg if graph_pending else None,
+        pending_vector_generations=[{"generation_id": vg, "job_id": job, "seq": 1}] if vector_pending else [],
+        pending_graph_generations=[{"generation_id": gg, "job_id": job, "seq": 1}] if graph_pending else [],
+    )
+    result = pipeline.retire_evaluation_generations(owner, paper, expected_job_id=job)
+    assert result == {
+        "vector": [vg] if vector_pending or vector_published else [],
+        "graph": [gg] if graph_pending or graph_published else [],
+    }
+    status = pipeline.get_ingestion_status(owner, paper)
+    assert status["vector_generation_id"] is None
+    assert status["graph_generation_id"] is None
+    assert status["pending_vector_generations"] == []
+    assert status["pending_graph_generations"] == []
+    assert pipeline.retire_evaluation_generations(owner, paper, expected_job_id=job) == result
+
+
+@pytest.mark.parametrize("defect", ["missing", "owner", "paper", "job", "foreign_pending", "foreign_published"])
+def test_retire_evaluation_generations_fails_closed(monkeypatch, tmp_path, defect):
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    job = "eval-job"
+    if defect != "missing":
+        fields = {"job_id": "foreign-job" if defect == "job" else job,
+                  "canonical_paper_id": paper,
+                  "active_pending_vector_generation_id": "vgen-1" if defect == "foreign_pending" else None,
+                  "pending_vector_generations": [{"generation_id": "vgen-1", "job_id": "foreign-job"}] if defect == "foreign_pending" else [],
+                  "vector_generation_id": "vgen-1" if defect == "foreign_published" else None,
+                  "vector_generation_job_id": "foreign-job" if defect == "foreign_published" else None}
+        pipeline._save_status(owner, paper, **fields)
+        if defect in ("paper", "owner"):
+            with pipeline._status_write_tx() as conn:
+                row = conn.execute("SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?", (owner, paper)).fetchone()
+                data = json.loads(row["data"])
+                data["paper_id" if defect == "paper" else "owner_id"] = "other-paper" if defect == "paper" else "other-owner"
+                pipeline._write_status_row_tx(conn, owner, paper, data)
+    with pytest.raises(pipeline.PipelineError):
+        pipeline.retire_evaluation_generations(owner, paper, expected_job_id=job)
+    if defect != "missing":
+        status = pipeline.get_ingestion_status(owner, paper)
+        assert status.get("vector_generation_id") == ("vgen-1" if defect == "foreign_published" else None)
+
+
+def test_retire_evaluation_generations_keeps_other_owner_untouched(monkeypatch, tmp_path):
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    first = "00000000-0000-0000-0000-0000000000aa"
+    second = "00000000-0000-0000-0000-0000000000cc"
+    for owner, job in ((first, "first-job"), (second, "second-job")):
+        pipeline._save_status(
+            owner, paper, job_id=job, status="failed",
+            active_pending_vector_generation_id="vgen-1",
+            pending_vector_generations=[{"generation_id": "vgen-1", "job_id": job}],
+        )
+    before = pipeline.get_ingestion_status(second, paper)
+    assert pipeline.retire_evaluation_generations(first, paper, expected_job_id="first-job") == {
+        "vector": ["vgen-1"], "graph": [],
+    }
+    assert pipeline.get_ingestion_status(second, paper) == before
+
+
+def test_cleanup_eval_record_reconciles_only_pending_job_generations(monkeypatch, tmp_path):
+    from backend import pipeline
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "sqlite")
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    owner = "00000000-0000-0000-0000-0000000000aa"
+    paper = "00000000-0000-0000-0000-0000000000bb"
+    job = "eval-job"
+    vg, gg = "vgen-1", "ggen-1"
+    pipeline._save_status(
+        owner, paper, job_id=job, status="failed",
+        active_pending_vector_generation_id=vg,
+        active_pending_graph_generation_id=gg,
+        pending_vector_generations=[{"generation_id": vg, "job_id": job}],
+        pending_graph_generations=[{"generation_id": gg, "job_id": job}],
+    )
+    targets = []
+
+    def _reconcile(domain, called_owner, called_paper, **kwargs):
+        targets.append((domain, called_owner, called_paper, kwargs["target_generation_ids"]))
+        gid = kwargs["target_generation_ids"][0]
+        return {"deleted_generations": [gid], "remaining_generations": [], "skipped_generations": []}
+
+    monkeypatch.setattr(pipeline, "reconcile_vector_generations", lambda o, p, **kw: _reconcile("vector", o, p, **kw))
+    monkeypatch.setattr(pipeline, "reconcile_graph_generations", lambda o, p, **kw: _reconcile("graph", o, p, **kw))
+
+    class Collection:
+        def get(self, **kwargs):
+            assert kwargs["where"]["$and"] == [
+                {"owner_id": owner}, {"paper_uuid": paper}, {"generation_id": vg},
+            ]
+            return {"ids": []}
+
+        def count_paper_rows(self, called_owner, called_paper):
+            assert (called_owner, called_paper) == (owner, paper)
+            return 0
+
+    class Result:
+        def consume(self):
+            return None
+
+        def single(self):
+            return {"cnt": 0}
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def run(self, _query, **kwargs):
+            assert kwargs == {"owner_id": owner, "paper_uuid": paper}
+            return Result()
+
+    class Driver:
+        def session(self):
+            return Session()
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, rows):
+            self.rows = rows
+
+        def json(self):
+            return self.rows
+
+    class Requests:
+        def __init__(self):
+            self.get_calls = 0
+
+        def delete(self, *_args, **kwargs):
+            assert kwargs["params"] == {"id": f"eq.{paper}", "owner_id": f"eq.{owner}", "select": "id,owner_id"}
+            return Response([{"id": paper, "owner_id": owner}])
+
+        def get(self, *_args, **kwargs):
+            assert kwargs["params"] == {"id": f"eq.{paper}", "owner_id": f"eq.{owner}", "select": "id,owner_id"}
+            self.get_calls += 1
+            return Response([{"id": paper, "owner_id": owner}] if self.get_calls == 1 else [])
+
+    deleted = []
+    rec = {"paper_id": paper, "job_id": job, "vec_gen_id": "", "graph_gen_id": ""}
+    assert run_real_eval._cleanup_eval_record(
+        rec, owner_id=owner, collection=Collection(), neo4j_driver=Driver(),
+        staging_url="https://staging.invalid", staging_key="test", jwt_a="test",
+        delete_status_fn=lambda o, p, **kw: (deleted.append((o, p, kw["expected_job_id"])), {"status": "deleted"})[1], requests_mod=Requests(),
+    ) == []
+    assert targets == [("vector", owner, paper, [vg]), ("graph", owner, paper, [gg])]
+    assert deleted == [(owner, paper, job)]
 
 def test_reconcile_domain_generations_reports_already_reclaimed_only_when_evidenced(monkeypatch):
     from backend import pipeline
@@ -1238,20 +1504,23 @@ def test_delete_paper_status_and_aliases_validates_and_is_owner_scoped(monkeypat
     from contextlib import contextmanager
     from backend import postgres_status_store
 
-    with pytest.raises(ValueError, match="owner_id and paper_id"):
-        postgres_status_store.delete_paper_status_and_aliases("", "p-1")
-    with pytest.raises(ValueError, match="owner_id and paper_id"):
-        postgres_status_store.delete_paper_status_and_aliases("owner-1", "")
+    with pytest.raises(ValueError, match="owner_id, paper_id and expected_job_id"):
+        postgres_status_store.delete_paper_status_and_aliases("", "p-1", expected_job_id="job")
+    with pytest.raises(ValueError, match="owner_id, paper_id and expected_job_id"):
+        postgres_status_store.delete_paper_status_and_aliases("owner-1", "", expected_job_id="job")
+    with pytest.raises(ValueError, match="owner_id, paper_id and expected_job_id"):
+        postgres_status_store.delete_paper_status_and_aliases("owner-1", "p-1", expected_job_id="")
 
     calls: list[tuple[str, tuple]] = []
 
     class _Cur:
-        def __init__(self, rowcount=1, cnt=0):
+        def __init__(self, rowcount=1, cnt=0, row=None):
             self.rowcount = rowcount
             self._cnt = cnt
+            self._row = row
 
         def fetchone(self):
-            return {"cnt": self._cnt}
+            return self._row if self._row is not None else {"cnt": self._cnt}
 
     class _Tx:
         def __init__(self, remaining_cnt=0):
@@ -1259,6 +1528,13 @@ def test_delete_paper_status_and_aliases_validates_and_is_owner_scoped(monkeypat
 
         def execute(self, sql, params=()):
             calls.append((sql, params))
+            if sql.startswith("SELECT state FROM app_private.paper_ingestion_runtime_state"):
+                return _Cur(row={"state": {"paper_id": "paper-a", "job_id": "job-a", "evaluation_cleanup_job_id": "job-a",
+                                            "evaluation_cleanup_vector_generation_ids": [], "evaluation_cleanup_graph_generation_ids": []}})
+            if sql.startswith("SELECT id, owner_id FROM public.papers") or sql.startswith("DELETE FROM public.papers"):
+                return _Cur(row={"id": "paper-a", "owner_id": "owner-a"})
+            if sql.startswith("SELECT COUNT(*) AS cnt FROM app_private.paper_chunks"):
+                return _Cur(cnt=0)
             return _Cur(rowcount=1, cnt=self._remaining_cnt)
 
     @contextmanager
@@ -1266,20 +1542,22 @@ def test_delete_paper_status_and_aliases_validates_and_is_owner_scoped(monkeypat
         yield _Tx(remaining_cnt=0)
 
     monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx)
-    result = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
+    result = postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a", expected_job_id="job-a")
     assert result == {
+        "status": "deleted",
         "aliases_deleted": 1,
         "statuses_deleted": 1,
         "aliases_remaining": 0,
         "statuses_remaining": 0,
     }
-    assert len(calls) == 4
-    assert "paper_ingestion_runtime_aliases" in calls[0][0]
-    assert calls[0][1] == ("owner-a", "paper-a")
-    assert "paper_ingestion_runtime_state" in calls[1][0]
-    assert calls[1][1] == ("owner-a", "paper-a")
-    assert "SELECT COUNT(*)" in calls[2][0]
-    assert "SELECT COUNT(*)" in calls[3][0]
+    assert [s.split()[0] for s, _ in calls] == ["SELECT", "SELECT", "SELECT", "SELECT", "DELETE", "DELETE", "DELETE", "SELECT", "SELECT", "INSERT"]
+    assert "public.papers" in calls[2][0] and "public.papers" in calls[4][0]
+    assert "paper_chunks" in calls[3][0]
+    assert "paper_ingestion_runtime_aliases" in calls[5][0]
+    assert calls[5][1] == ("owner-a", "paper-a")
+    assert "paper_ingestion_runtime_state" in calls[6][0]
+    assert calls[6][1] == ("owner-a", "paper-a")
+    assert "paper_evaluation_cleanup_receipts" in calls[-1][0]
 
     @contextmanager
     def _fake_tx_leftover():
@@ -1287,7 +1565,7 @@ def test_delete_paper_status_and_aliases_validates_and_is_owner_scoped(monkeypat
 
     monkeypatch.setattr(postgres_status_store, "write_transaction", _fake_tx_leftover)
     with pytest.raises(RuntimeError, match="left remaining rows"):
-        postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a")
+        postgres_status_store.delete_paper_status_and_aliases("owner-a", "paper-a", expected_job_id="job-a")
 
 
 def test_evaluate_exit_code_enforces_all_passed_and_no_cleanup_errors():
