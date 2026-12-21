@@ -401,7 +401,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     }
     .hero-flow {
       gap: 10px !important;
-      margin: 26px 0 auto !important;
+      margin: 26px 0 clamp(24px, 5vh, 48px) !important;
     }
     .hf-card {
       padding: 10px 13px !important;
@@ -456,12 +456,63 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     }
   }
 
-  /* Smoother scroll-reveal & card GPU compositing below the fold */
-  .rg-sec, section.sec, .sec {
-    padding-block: clamp(56px, 7vw, 88px);
+  .rg-sec, section.sec, .sec { padding-block: clamp(46px, 5.8vw, 82px); }
+  .sec h2 { text-wrap: balance; }
+  .sec p.s { max-width: 58ch; line-height: 1.65; color: #b7c5dc; }
+  .stats { gap: clamp(12px, 2vw, 22px); }
+  .stats .card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: clamp(16px, 2.3vw, 28px);
+    background: rgba(8, 18, 40, .9);
+    border-color: rgba(145, 184, 232, .24);
+    box-shadow: 0 14px 30px rgba(0, 0, 0, .2);
+    transition: border-color .22s ease, background .22s ease;
   }
-  .btn, .hf-card, .feat div, .src-item {
-    will-change: transform;
+  .stats .card:hover { background: #0d203c; border-color: rgba(100, 203, 240, .48); }
+  .stats .card span { color: #b6c6df; line-height: 1.55; }
+  .cta2 { background: radial-gradient(ellipse at 50% 0, #143258, #091328 70%); }
+  .cmp-wrap { background: rgba(5, 11, 28, .94); }
+  #ui { z-index: 4; }
+  #ui .synthesizer-tag:not(.paper-station-tag) { display: none; }
+  :is(a, button, input):focus-visible { outline: 2px solid #7de3fb; outline-offset: 4px; }
+
+  @media (max-width: 900px) {
+    .hero { padding-top: max(42svh, 196px) !important; }
+    .L { margin-inline: auto !important; width: min(620px, calc(100% - 36px)) !important; }
+    .W { width: min(720px, calc(100% - 36px)); margin-inline: auto; }
+    #ui { display: none; }
+    .L::before {
+      content: "";
+      position: absolute;
+      inset: -24px -18px;
+      z-index: -1;
+      background: radial-gradient(ellipse at 38% 40%, rgba(2, 6, 18, .84) 15%, transparent 80%);
+      pointer-events: none;
+    }
+  }
+  @media (max-width: 520px) {
+    .stats { grid-template-columns: minmax(0, 1fr); }
+    .cta2 { padding: 32px 18px; }
+    header { gap: 10px; padding-inline: 12px !important; }
+    header .logo { gap: 7px; font-size: clamp(13px, 4vw, 16px); white-space: nowrap; }
+    header .logo .mark { width: 29px; height: 29px; flex: 0 0 29px; }
+    header .hr .btn.c { padding: 9px 11px; font-size: 11px; white-space: nowrap; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .hero h1, .hero .lead, .hero .cta { animation: settle-in .65s cubic-bezier(.2,.7,.25,1) both; }
+    .hero .lead { animation-delay: .07s; }
+    .hero .cta { animation-delay: .14s; }
+    .rv.in { animation: settle-in .65s cubic-bezier(.2,.7,.25,1) both; }
+    .stats.in .card { animation: settle-in .5s ease-out both; }
+    .stats.in .card:nth-child(2) { animation-delay: .06s; }
+    .stats.in .card:nth-child(3) { animation-delay: .12s; }
+    .stats.in .card:nth-child(4) { animation-delay: .18s; }
+    @keyframes settle-in {
+      from { opacity: .62; translate: 0 12px; }
+      to { opacity: 1; translate: 0 0; }
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -474,8 +525,8 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
   #rgScrollSun {
     position: fixed;
     top: 8vh;
-    right: -2vw;
-    width: clamp(220px, 28vw, 390px);
+    right: 0;
+    width: clamp(176px, 22vw, 320px);
     aspect-ratio: 1 / 1;
     pointer-events: none;
     z-index: 0;
@@ -490,7 +541,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     height: 100%;
   }
   @media (max-width: 768px) {
-    #rgScrollSun { top: 7vh; right: -10vw; width: 210px; }
+    #rgScrollSun { top: 10vh; right: -5vw; width: clamp(130px, 26vw, 210px); }
   }
   @media (prefers-reduced-motion: reduce) {
     #rgScrollSun, #rgSunAtmo { display: none; }
@@ -763,7 +814,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 </div>
 </div>
 </div></section>
-<section class="sec" id="stats" style="padding-top:0"><div class="W"><div class="stats">
+<section class="sec" id="stats" style="padding-top:0"><div class="W"><div class="stats rv">
 <div class="card"><small>DISCOVERY</small><b style="font-size:clamp(20px,2vw,26px)">Research Paper Discovery</b><span>Search scholarly sources and upload private PDFs into organized workspaces.</span></div>
 <div class="card"><small>RETRIEVAL</small><b style="font-size:clamp(20px,2vw,26px)">Semantic Research Retrieval</b><span>Hybrid vector and keyword search retrieves relevant passages with page provenance.</span></div>
 <div class="card"><small>GRAPH</small><b style="font-size:clamp(20px,2vw,26px)">Knowledge Graph Exploration</b><span>Explore concepts, methods, datasets, and relationships connecting your papers.</span></div>
@@ -777,17 +828,19 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
 <div class="cta-telemetry"><span>OPENALEX &amp; ARXIV</span> · <span>KNOWLEDGE GRAPH EXPLORATION</span> · <span>EVIDENCE-GROUNDED ANSWERS</span></div>
 </div></div></section>
 <footer>© 2026 ResearchGraph AI · Research, Connected.</footer>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/CopyShader.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/LuminosityHighPassShader.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/EffectComposer.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/ShaderPass.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/RenderPass.js"></script><script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/UnrealBloomPass.js"></script>
+<script src="/three.min.js"></script>
 <script>
 (function(){
-const T=THREE,$=id=>document.getElementById(id),D2R=Math.PI/180;
+const T=window.THREE,$=id=>document.getElementById(id),D2R=Math.PI/180;
+if(!T){document.body.classList.add('nogl');return}
+const reduceMotion=matchMedia('(prefers-reduced-motion:reduce)');
 const rnd=(a,b)=>a+Math.random()*(b-a),V=(x,y,z)=>new T.Vector3(x,y,z),cl=(v,a,b)=>Math.max(a,Math.min(b,v)),lerp=(a,b,t)=>a+(b-a)*t,sm=(a,b,x)=>{x=cl((x-a)/(b-a),0,1);return x*x*(3-2*x)};
 const mkc=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};let textureAnisotropy=4;const tex=c=>{const t=new T.CanvasTexture(c);t.anisotropy=textureAnisotropy;return t};
 let R;try{R=new T.WebGLRenderer({canvas:$('c'),antialias:true,powerPreference:'high-performance',alpha:false})}catch(e){document.body.classList.add('nogl');return}
 const deviceMemoryGB=navigator.deviceMemory||8;
 R.setPixelRatio(Math.min(window.devicePixelRatio||1,deviceMemoryGB<=4?1.25:1.5));
 textureAnisotropy=Math.min(8,R.capabilities.getMaxAnisotropy());
-const S=new T.Scene(),FOV=38,TH=Math.tan(FOV*D2R/2),C=new T.PerspectiveCamera(FOV,1,1,2500),SUN=V(-.62,.38,.69).normalize();
+const S=new T.Scene(),FOV=38,TH=Math.tan(FOV*D2R/2),C=new T.PerspectiveCamera(FOV,1,1,2500),SUN=V(.54,.40,.74).normalize();
 const glowT=(()=>{const c=mkc(128,128),x=c.getContext('2d'),g=x.createRadialGradient(64,64,0,64,64,64);g.addColorStop(0,'rgba(255,255,255,1)');g.addColorStop(.25,'rgba(255,255,255,.5)');g.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=g;x.fillRect(0,0,128,128);return tex(c)})();
 const ringT=(()=>{const c=mkc(128,128),x=c.getContext('2d');x.strokeStyle='#fff';x.lineWidth=4;x.beginPath();x.arc(64,64,58,0,7);x.stroke();return tex(c)})();
 const starT=(()=>{const c=mkc(128,128),x=c.getContext('2d'),g=x.createRadialGradient(64,64,0,64,64,30);g.addColorStop(0,'rgba(255,255,255,1)');g.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=g;x.fillRect(0,0,128,128);const h=x.createLinearGradient(0,64,128,64);h.addColorStop(0,'rgba(255,255,255,0)');h.addColorStop(.5,'rgba(255,255,255,.9)');h.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=h;x.fillRect(0,63,128,2);const v=x.createLinearGradient(64,0,64,128);v.addColorStop(0,'rgba(255,255,255,0)');v.addColorStop(.5,'rgba(255,255,255,.9)');v.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=v;x.fillRect(63,0,2,128);return tex(c)})();
@@ -858,7 +911,7 @@ vertexShader:'varying vec2 vUv;varying vec3 vN,vP;void main(){vUv=uv;vN=normaliz
 fragmentShader:`uniform sampler2D dayT,nightT,specT;uniform vec3 sun;varying vec2 vUv;varying vec3 vN,vP;
 void main(){vec3 N=normalize(vN),Vv=normalize(cameraPosition-vP);float nd=dot(N,sun),lit=smoothstep(-.12,.35,nd),dif=max(nd,0.);
 vec3 day=texture2D(dayT,vUv).rgb,nl=texture2D(nightT,vUv).rgb;float sp=texture2D(specT,vUv).r;
-vec3 col=day*(.07+1.05*dif)*mix(vec3(.7,.8,1.),vec3(1.,.96,.9),lit);col+=nl*(1.-lit)*1.5;
+vec3 col=day*(.12+.98*dif)*mix(vec3(.72,.82,1.),vec3(1.,.97,.91),lit);col+=nl*(1.-lit)*1.35;
 vec3 H=normalize(sun+Vv);col+=vec3(.8,.9,1.)*pow(max(dot(N,H),0.),260.)*sp*.55*step(0.,nd);
 float f=pow(1.-max(dot(N,Vv),0.),3.);col+=vec3(.25,.55,1.)*f*(.2+.9*smoothstep(-.3,.6,nd));col+=vec3(.9,.35,.15)*exp(-pow(nd*5.,2.))*.1;gl_FragColor=vec4(col,1.);}`}));spin.add(earth);
 const clouds=new T.Mesh(new T.SphereGeometry(1.012,64,48),new T.MeshLambertMaterial({map:E.cloud,transparent:true,depthWrite:false,opacity:.85}));G.add(clouds);
@@ -916,7 +969,7 @@ const P={grp,m,mats:[mat],am,hero,far,pA:V(0,0,0),pB:V(0,0,0),rot:rnd(.01,.03),m
 if(o.ring){const g=new T.RingGeometry(1.35,2.3,128),p=g.attributes.position,uv=g.attributes.uv,v=new T.Vector3();for(let i=0;i<p.count;i++){v.fromBufferAttribute(p,i);uv.setXY(i,(v.length()-1.35)/.95,.5)}const rm=new T.MeshLambertMaterial({map:ringTex(),color:0xffffff,emissive:0x8a7a5a,transparent:true,side:T.DoubleSide,depthWrite:false}),rmesh=new T.Mesh(g,rm);rmesh.rotation.x=Math.PI/2-.62;rmesh.rotation.y=.2;m.add(rmesh);P.ring=rm}
 (o.moons||[]).forEach(q=>{const mm=new T.MeshStandardMaterial({map:rockTex(q[3]),roughness:1}),mesh=new T.Mesh(new T.SphereGeometry(1,24,16),mm);mesh.scale.setScalar(r*q[0]);grp.add(mesh);P.mats.push(mm);P.moons.push({m:mesh,a:rnd(0,6.28),r:r*q[1],sp:q[2]})});
 planets.push(P)}
-addPlanet('sat',[-.08,.8,300],[-.62,.52,460],14,0xf0d8a0,{ring:1,moons:[[.12,2.9,.4,'#8a8078'],[.08,3.6,.27,'#b8aa90'],[.18,4.6,.15,'#7a7a84']]});
+addPlanet('sat',[.63,.87,300],[-.62,.52,460],10,0xf0d8a0,{ring:1,moons:[[.12,2.9,.4,'#8a8078'],[.08,3.6,.27,'#b8aa90'],[.18,4.6,.15,'#7a7a84']]});
 addPlanet('mars',[-.58,-.82,220],[.3,-.55,360],7,0xff9a70,{bump:.6,moons:[[.16,1.9,.9,'#6a5a50'],[.1,2.5,.5,'#74665c']]});
 addPlanet('ice',[.94,-.8,280],[-.88,-.42,530],13,0x70b0ff,{moons:[[.15,2.4,.3,'#c9a8a8']]});
 addPlanet('venus',[.12,-.88,200],[.9,-.15,300],5,0xffe0b0);
@@ -1374,8 +1427,8 @@ window.addEventListener('scroll',()=>{targetScroll=window.scrollY||0;},{passive:
 
 function loop(){
   if(!loopActive)return;
-  animationFrameId=requestAnimationFrame(loop);
-  const n=performance.now()/1000,dt=Math.min(0.05,n-last);
+  animationFrameId=reduceMotion.matches?0:requestAnimationFrame(loop);
+  const n=performance.now()/1000,dt=reduceMotion.matches?0:Math.min(0.05,n-last);
   last=n;tt+=dt;const t=tt;
 
   if(!drag){sv*=Math.pow(0.92,dt*60);spin.rotation.y+=(0.11+sv*0.5)*dt;}
@@ -1402,10 +1455,14 @@ function loop(){
     ss=targetScroll;
   }
 
-  const sy=ss,dH=cachedScrollHeight;
+  const sy=reduceMotion.matches?0:ss,dH=cachedScrollHeight;
   const scrollProg=dH>0?cl(sy/dH,0,1):0;
   const cm=camAt(scrollProg);
   const e=cm.p1;
+  const warmth=reduceMotion.matches?0:(window.__rgDrawSun?.(scrollProg,t)??0);
+  SUN.set(.54+.18*warmth,.40+.09*warmth,.74).normalize();
+  sunL.position.copy(SUN).multiplyScalar(60);
+  sunL.intensity=1.35+.16*warmth;
 
   C.position.set(cm.x,cm.y,cm.z);
   GPX.x=(cm.nx+1)/2*innerWidth;GPX.y=(1-cm.ny)/2*innerHeight;GPX.r=L0.px*D/cm.z;
@@ -1434,7 +1491,7 @@ function loop(){
       p.m.rotation.y+=p.rot*dt;
       p.mats.forEach(m=>m.color.setScalar(pv));
       p.am.uniforms.k.value=1.4*pv;
-      if(p.ring)p.ring.opacity=Math.min(1,1.1*pv+0.25);
+      if(p.ring)p.ring.opacity=lerp(.29,.64,scrollProg);
       p.moons.forEach(q=>{
         q.a+=dt*q.sp;
         q.m.position.set(Math.cos(q.a)*q.r,Math.sin(q.a)*q.r*0.18,Math.sin(q.a)*q.r);
@@ -1554,7 +1611,15 @@ try{
   comp=null;
 }
 
-addEventListener('resize',layout);
+addEventListener('resize',()=>{
+  layout();
+  if(reduceMotion.matches)loop();
+});
+reduceMotion.addEventListener('change',()=>{
+  cancelAnimationFrame(animationFrameId);
+  last=performance.now()/1000;
+  if(loopActive)loop();
+});
 document.addEventListener('visibilitychange',()=>{
   const shouldRun=document.visibilityState==='visible';
   if(shouldRun===loopActive)return;
@@ -1562,19 +1627,35 @@ document.addEventListener('visibilitychange',()=>{
   if(loopActive){last=performance.now()/1000;animationFrameId=requestAnimationFrame(loop)}
   else cancelAnimationFrame(animationFrameId);
 });
+addEventListener('pagehide',event=>{
+  cancelAnimationFrame(animationFrameId);
+  if(event.persisted)return;
+  S.traverse(object=>{
+    object.geometry?.dispose();
+    const materials=Array.isArray(object.material)?object.material:[object.material];
+    for(const material of materials)material?.dispose();
+  });
+  [glowT,ringT,starT,...Object.values(E)].forEach(texture=>texture?.dispose?.());
+  R.dispose();
+});
+addEventListener('pageshow',event=>{
+  if(event.persisted&&loopActive){cancelAnimationFrame(animationFrameId);last=performance.now()/1000;loop()}
+});
 layout();
 S.traverse(o=>{
   const m=o.material;
   if(m&&m.isMeshStandardMaterial&&m.envMapIntensity===1)m.envMapIntensity=0.7;
 });
 window.__rg={S,C,B,U,papers,planets,bird,ufo,G,V,get merged(){return merged;},loop,step:loop};
-loop();
+if(loopActive)animationFrameId=requestAnimationFrame(loop);
 })();
 </script>
 <script>
 const headerEl=document.querySelector('header');if(headerEl){addEventListener('scroll',()=>headerEl.classList.toggle('sc', (window.scrollY||0)>20),{passive:true});}
-const io=new IntersectionObserver(es=>es.forEach(e=>{if(!e.isIntersecting)return;e.target.classList.add('in');io.unobserve(e.target)}),{threshold:.15});
-document.querySelectorAll('.rv').forEach(e=>io.observe(e));
+if('IntersectionObserver' in window){
+  const io=new IntersectionObserver(es=>es.forEach(e=>{if(!e.isIntersecting)return;e.target.classList.add('in');io.unobserve(e.target)}),{threshold:.15});
+  document.querySelectorAll('.rv').forEach(e=>io.observe(e));
+}
 const inp=document.querySelector('.ask input'),qs=['Ask anything about academic papers...','Which papers extend Transformer models?','Summarize recent GraphRAG research.'];let qi=0,ci=0,dl=0;
 if(!matchMedia('(prefers-reduced-motion:reduce)').matches){setInterval(()=>{const q=qs[qi];if(!dl){ci++;if(ci>q.length+22)dl=1}else{ci-=2;if(ci<=0){dl=0;qi=(qi+1)%qs.length;ci=0}}inp.placeholder=q.slice(0,Math.max(0,Math.min(ci,q.length)))+(ci>0&&ci<=q.length?'▏':'')},65);}
 </script>
@@ -1609,7 +1690,7 @@ window.addEventListener('DOMContentLoaded', () => {
       const targetEl = document.querySelector(href);
       if (targetEl) {
         e.preventDefault();
-        targetEl.scrollIntoView({ behavior: 'smooth' });
+        targetEl.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'instant' : 'smooth' });
         return;
       }
     }
@@ -1740,9 +1821,7 @@ window.addEventListener('DOMContentLoaded', () => {
   var sun = document.getElementById('rgScrollSun');
   var atmo = document.getElementById('rgSunAtmo');
   var c = document.getElementById('rgSunCanvas');
-  if (!sun || !c) return;
-  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (reduce) return;
+  if (!sun || !c || !window.__rg) return;
 
   var gl = c.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: false, powerPreference: 'high-performance' });
   if (!gl) return;
@@ -1822,9 +1901,12 @@ window.addEventListener('DOMContentLoaded', () => {
     return o;
   }
   var pg = gl.createProgram();
-  gl.attachShader(pg, sh(gl.VERTEX_SHADER, vs));
-  gl.attachShader(pg, sh(gl.FRAGMENT_SHADER, fs));
+  var vertex = sh(gl.VERTEX_SHADER, vs), fragment = sh(gl.FRAGMENT_SHADER, fs);
+  gl.attachShader(pg, vertex);
+  gl.attachShader(pg, fragment);
   gl.linkProgram(pg);
+  gl.deleteShader(vertex);
+  gl.deleteShader(fragment);
   if (!gl.getProgramParameter(pg, gl.LINK_STATUS)) return;
   gl.useProgram(pg);
 
@@ -1840,12 +1922,13 @@ window.addEventListener('DOMContentLoaded', () => {
   var uM = gl.getUniformLocation(pg, 'M');
   var uS = gl.getUniformLocation(pg, 'S');
 
-  var scale = Math.min(window.devicePixelRatio || 1, 1.5);
-  var mx = 0.5, my = 0.5, scrollP = 0, targetP = 0, active = false, raf = 0, t0 = performance.now();
+  var lastDraw = -1;
+  var lastProgress = -1;
+  var warmth = 0;
 
   function resize() {
-    var rect = sun.getBoundingClientRect();
-    var side = Math.max(120, Math.round(rect.width * scale));
+    var scale = Math.min(window.devicePixelRatio || 1, 1.25);
+    var side = Math.min(360, Math.max(120, Math.round(sun.clientWidth * scale)));
     if (c.width !== side || c.height !== side) {
       c.width = side;
       c.height = side;
@@ -1854,74 +1937,40 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   resize();
   window.addEventListener('resize', resize, { passive: true });
-  window.addEventListener('pointermove', function (e) {
-    mx = e.clientX / Math.max(1, window.innerWidth);
-    my = 1 - e.clientY / Math.max(1, window.innerHeight);
-  }, { passive: true });
-
-  var frames = 0, lastFps = performance.now();
-  function loop(now) {
-    raf = 0;
-    if (document.hidden || !active) return;
-
-    // Smooth inertia on scroll progress
-    scrollP += (targetP - scrollP) * 0.065;
-
-    // Continuous smooth orbital arc: deep horizon -> close right-side orbital pass -> recedes smoothly
-    var bell = Math.sin(Math.min(1, Math.max(0, scrollP)) * Math.PI); // 0 -> 1 -> 0 smoothly
-    var ease = Math.pow(bell, 0.85);
-    var enter = Math.min(1, Math.max(0, scrollP / 0.36));
-    var enterEase = enter * enter * (3 - 2 * enter);
-    var tx = (1 - enterEase) * 24 - bell * 5;                  // slides smoothly from deep right edge
-    var ty = (1 - enterEase) * -14 + (scrollP - 0.3) * 20;     // glides along an orbital vertical arc
-    var sc = 0.22 + ease * 0.78;                               // emerges from deep distance, recedes gently
-    var op = Math.pow(bell, 1.35) * 0.96;                      // organic fade-in & fade-out with zero popping
-
-    sun.style.opacity = op.toFixed(3);
-    sun.style.transform = 'translate3d(' + tx.toFixed(2) + 'vw,' + ty.toFixed(2) + 'vh,0) scale(' + Math.max(0.18, sc).toFixed(3) + ')';
-
-    // Atmospheric warmth shifts dark blue space -> subtle golden-yellow glow when sun is in scope
-    if (atmo) {
-      var atmoOp = Math.pow(bell, 1.5) * 0.82;
-      atmo.style.opacity = atmoOp.toFixed(3);
-      atmo.style.transform = 'translate3d(' + (tx * 0.35).toFixed(2) + 'vw,' + (ty * 0.35).toFixed(2) + 'vh,0)';
+  window.__rgDrawSun = function (progress, time) {
+    if (progress !== lastProgress && (Math.abs(progress - lastProgress) >= .001 || progress === 0 || progress === 1)) {
+      lastProgress = progress;
+      var bell = Math.sin(progress * Math.PI);
+      warmth = Math.pow(bell, 1.5);
+      var enter = Math.min(1, progress / .36);
+      var ease = enter * enter * (3 - 2 * enter);
+      var x = (1 - ease) * 19 - bell * 3;
+      var y = (1 - ease) * -8 + (progress - .35) * 15;
+      sun.style.opacity = (warmth * .79).toFixed(3);
+      sun.style.transform = 'translate3d(' + x + 'vw,' + y + 'vh,0) scale(' + (.23 + bell * .72) + ')';
+      if (atmo) atmo.style.opacity = (warmth * .46).toFixed(3);
     }
-
-    frames++;
-    if (now - lastFps > 1200) {
-      var fps = frames * 1000 / (now - lastFps);
-      frames = 0;
-      lastFps = now;
-      if (fps < 38 && scale > 0.65) { scale *= 0.82; resize(); }
+    if (warmth > .002 && time - lastDraw >= 1 / 30) {
+      lastDraw = time;
+      gl.uniform2f(uR, c.width, c.height);
+      gl.uniform1f(uT, time);
+      gl.uniform2f(uM, .5, .5);
+      gl.uniform1f(uS, progress);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
-
-    gl.uniform2f(uR, c.width, c.height);
-    gl.uniform1f(uT, (now - t0) / 1000);
-    gl.uniform2f(uM, mx, my);
-    gl.uniform1f(uS, scrollP);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    if (active && !document.hidden) raf = requestAnimationFrame(loop);
-  }
-
-  function onScroll() {
-    var y = window.scrollY || window.pageYOffset || 0;
-    var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-    targetP = Math.min(1, Math.max(0, y / maxScroll));
-    active = targetP > 0.005 || scrollP > 0.005;
-    if (!active) {
-      sun.style.opacity = '0';
-      if (atmo) atmo.style.opacity = '0';
-      return;
-    }
-    if (!raf && !document.hidden) raf = requestAnimationFrame(loop);
-  }
-
-  window.addEventListener('scroll', onScroll, { passive: true });
-  document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && active && !raf) raf = requestAnimationFrame(loop);
+    return warmth;
+  };
+  c.addEventListener('webglcontextlost', function () {
+    window.__rgDrawSun = null;
+    sun.style.opacity = '0';
+    if (atmo) atmo.style.opacity = '0';
   });
-  onScroll();
+  window.addEventListener('pagehide', function (event) {
+    if (event.persisted) return;
+    window.__rgDrawSun = null;
+    gl.deleteBuffer(buf);
+    gl.deleteProgram(pg);
+  });
 })();
 </script>
 </body></html>
