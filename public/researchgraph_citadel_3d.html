@@ -469,6 +469,87 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     .btn, .hf-card, .feat div, .src-item { will-change: auto; transition: none !important; }
   }
 </style>
+<style id="rg-scroll-sun">
+  /* Subtle distant sun as seen from orbit — appears ONLY while scrolling, preserves dark blue space */
+  #rgScrollSun {
+    position: fixed;
+    top: 12vh;
+    right: 6vw;
+    width: 140px;
+    height: 140px;
+    pointer-events: none;
+    z-index: 1;
+    opacity: 0;
+    transform: translate3d(0, 26px, 0) scale(0.92);
+    will-change: transform, opacity;
+  }
+  #rgScrollSun .sun-halo {
+    position: absolute;
+    inset: -110px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle at 50% 50%,
+      rgba(255, 245, 224, 0.16) 0%,
+      rgba(255, 214, 153, 0.08) 22%,
+      rgba(125, 179, 255, 0.04) 48%,
+      transparent 72%
+    );
+  }
+  #rgScrollSun .sun-corona {
+    position: absolute;
+    inset: -18px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle at 50% 50%,
+      rgba(255, 248, 232, 0.42) 0%,
+      rgba(255, 226, 176, 0.18) 38%,
+      rgba(186, 216, 255, 0.05) 64%,
+      transparent 78%
+    );
+    filter: blur(4px);
+  }
+  #rgScrollSun .sun-core {
+    position: absolute;
+    inset: 38px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle at 46% 44%,
+      #ffffff 0%,
+      #fff8e6 38%,
+      #ffebb8 68%,
+      #f6c97a 90%,
+      rgba(246, 201, 122, 0.2) 100%
+    );
+    box-shadow:
+      0 0 18px 2px rgba(255, 244, 214, 0.52),
+      0 0 46px 6px rgba(255, 218, 148, 0.22),
+      0 0 84px 12px rgba(147, 197, 253, 0.10);
+  }
+  #rgScrollSun .sun-flare {
+    position: absolute;
+    left: -90px;
+    right: -90px;
+    top: 50%;
+    height: 1px;
+    margin-top: -0.5px;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(186, 224, 255, 0.12) 26%,
+      rgba(255, 246, 222, 0.36) 50%,
+      rgba(186, 224, 255, 0.12) 74%,
+      transparent 100%
+    );
+  }
+  @media (max-width: 768px) {
+    #rgScrollSun { top: 10vh; right: 3vw; width: 96px; height: 96px; }
+    #rgScrollSun .sun-core { inset: 28px; }
+    #rgScrollSun .sun-flare { left: -46px; right: -46px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #rgScrollSun { display: none; }
+  }
+</style>
 </head><body>
 <canvas id="c" aria-hidden="true"></canvas><div id="ui"></div><div id="feed"></div>
 <header><a class="logo" href="#top"><span class="mark">⚛</span>ResearchGraph <em>AI</em></a>
@@ -1690,5 +1771,42 @@ window.addEventListener('DOMContentLoaded', () => {
     });
   }
 });
+</script>
+<div id="rgScrollSun" aria-hidden="true">
+  <div class="sun-halo"></div>
+  <div class="sun-corona"></div>
+  <div class="sun-flare"></div>
+  <div class="sun-core"></div>
+</div>
+<script id="rg-scroll-sun-js">
+(function () {
+  var sun = document.getElementById('rgScrollSun');
+  if (!sun) return;
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  var ticking = false;
+  function update() {
+    ticking = false;
+    var y = window.scrollY || window.pageYOffset || 0;
+    var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    var p = Math.min(1, Math.max(0, y / maxScroll));
+    // Hidden at top hero (y < 140), softly fades in while scrolling, never dominates the dark blue theme
+    var fadeIn = Math.min(1, Math.max(0, (y - 140) / 380));
+    var fadeOut = p > 0.88 ? Math.max(0.25, 1 - (p - 0.88) / 0.18) : 1;
+    var opacity = +(fadeIn * fadeOut * 0.78).toFixed(3);
+    var tx = +(Math.sin(p * Math.PI) * -28).toFixed(1);
+    var ty = +(26 - p * 42).toFixed(1);
+    var sc = +(0.92 + Math.sin(p * Math.PI) * 0.14).toFixed(3);
+    sun.style.opacity = String(opacity);
+    sun.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0) scale(' + sc + ')';
+  }
+  function onScroll() {
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(update);
+    }
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  update();
+})();
 </script>
 </body></html>
