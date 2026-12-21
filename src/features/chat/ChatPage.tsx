@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, BookOpen, FileText, MessageSquare, Pin, Plus, RotateCcw, Search, Send, Trash2 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { useFeedback } from '../../context/feedbackStore';
+import { aiHealthLabel, type AiHealth } from '../ai/modelSettings';
 import { askResearchSession, createResearchSession, deleteResearchSession, listResearchMessages, listResearchSessions, updateResearchSession, type ResearchChatSession } from '../../services/api';
 import {
   createOptimisticExchange,
@@ -27,6 +28,7 @@ export const ChatPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [ai, setAi] = useState<AiHealth | null>(null);
   const [tab, setTab] = useState<'sessions' | 'chat' | 'evidence'>('chat');
   const [activeMessage, setActiveMessage] = useState<string | null>(null);
   const controller = useRef<AbortController | null>(null);
@@ -59,6 +61,7 @@ export const ChatPage: React.FC = () => {
     setSending(false);
     setMessages([]);
     setActiveMessage(null);
+    setAi(null);
     setError('');
     void listResearchMessages(selectedSessionId, abort.signal).then(result => {
       if (abort.signal.aborted || selectedIdRef.current !== selectedSessionId) return;
@@ -114,6 +117,7 @@ export const ChatPage: React.FC = () => {
 
     if (options.clearInput) setQuestion('');
     setSending(true);
+    setAi(null);
     setError('');
     setMessages(list => [...list, tempUserMessage, tempAssistantMessage]);
     setActiveMessage(tempAssistantId);
@@ -126,6 +130,7 @@ export const ChatPage: React.FC = () => {
       if (abort.signal.aborted || selectedIdRef.current !== sessionId || activeRequestIdRef.current !== requestId) return;
       setMessages(list => reconcileSuccessExchange(list, tempUserId, tempAssistantId, result.user_message, result.assistant_message));
       setActiveMessage(result.assistant_message.id);
+      setAi(result.response.ai ?? null);
       setSelected(result.session);
       setSessions(list => list.map(item => item.id === result.session.id ? result.session : item));
     } catch (cause) {
@@ -212,6 +217,10 @@ export const ChatPage: React.FC = () => {
         {selected?.scope_mode === 'selected' && selected.scoped_paper_ids.length > 0 && <div className="flex flex-wrap gap-1.5 border-b border-gray-200/70 px-4 py-2 dark:border-white/10">{selected.scoped_paper_ids.map(id => <button key={id} onClick={() => { const ids = selected.scoped_paper_ids.filter(p => p !== id); void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The selected paper was removed from this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} className="rounded-full bg-blue-50 px-2 py-1 text-[10px] text-blue-700 dark:bg-blue-500/10 dark:text-blue-200">{allPapers.find(p => p.id === id)?.title || 'Paper'} ×</button>)}</div>}
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {error && <div role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-200">{error}</div>}
+          {ai && <p role="status" className="mb-3 text-xs text-gray-600 dark:text-gray-300">
+            {ai.status === 'available' ? `Answered with ${ai.model}${ai.fallback_used ? ' (fallback)' : ''}` : aiHealthLabel[ai.status]}
+            {ai.no_alternative && ' · No configured alternative available'}
+          </p>}
           {!selected ? (
             <div className="flex h-full flex-col items-center justify-center text-center"><MessageSquare className="h-10 w-10 text-blue-500/70" /><h2 className="mt-4 text-lg font-semibold text-gray-900 dark:text-white">Start a research conversation</h2><p className="mt-2 max-w-sm text-sm text-gray-500">Create a session to ask grounded questions about your library or start a general knowledge chat.</p><button onClick={() => void createSession()} className="mt-5 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white"><Plus className="h-4 w-4" />New session</button></div>
           ) : messages.length === 0 && !sending ? (

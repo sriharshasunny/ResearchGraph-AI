@@ -30,8 +30,9 @@ from urllib.parse import quote, urljoin, urlparse
 import requests
 
 try:
-    from . import status_store
+    from . import ai_models, status_store
 except ImportError:  # Supports backend-root execution: uvicorn main:app
+    import ai_models
     import status_store  # type: ignore[no-redef]
 
 try:
@@ -2329,6 +2330,10 @@ def _extract_safe_rate_limit_metadata(response: Any) -> dict[str, str]:
             continue
         if _SAFE_RATE_LIMIT_SCALAR_RE.fullmatch(raw_val):
             out[out_key] = raw_val
+        elif out_key == "retry_after":
+            delay = _gemini_retry_hint(raw_val)
+            if delay is not None:
+                out[out_key] = str(delay)
     return out
 
 
@@ -2338,6 +2343,8 @@ def _extract_gemini_error_details(exc: Exception) -> dict[str, Any]:
     status_code = int(status_code_raw) if isinstance(status_code_raw, int) and not isinstance(status_code_raw, bool) else None
     rpc_status: str | None = None
     reason: str | None = None
+    retry_hint: float | None = None
+    hard_quota = False
 
     raw_status = str(getattr(exc, "status", "") or "").strip().upper()
     if raw_status in _ALLOWLISTED_GEMINI_STATUSES:
@@ -2360,15 +2367,30 @@ def _extract_gemini_error_details(exc: Exception) -> dict[str, Any]:
                     if not isinstance(item, dict):
                         continue
                     item_reason = str(item.get("reason") or "").strip().upper()
-                    if item_reason in _ALLOWLISTED_GEMINI_REASONS:
+                    if reason is None and item_reason in _ALLOWLISTED_GEMINI_REASONS:
                         reason = item_reason
-                        break
+                    detail_type = item.get("@type")
+                    if detail_type == "type.googleapis.com/google.rpc.RetryInfo":
+                        retry_delay = item.get("retryDelay")
+                        if isinstance(retry_delay, str) and re.fullmatch(r"\d{1,10}(?:\.\d{1,9})?s", retry_delay):
+                            retry_hint = float(retry_delay[:-1])
+                    if detail_type == "type.googleapis.com/google.rpc.QuotaFailure":
+                        violations = item.get("violations")
+                        for violation in violations if isinstance(violations, list) else []:
+                            if isinstance(violation, dict):
+                                quota_id = violation.get("quotaId")
+                                hard_quota |= (violation.get("quotaValue") in (0, "0") or
+                                               isinstance(quota_id, str) and "perday" in quota_id.casefold())
 
     rate_meta = _extract_safe_rate_limit_metadata(getattr(exc, "response", None))
+    if retry_hint is not None:
+        header_hint = _gemini_retry_hint(rate_meta.get("retry_after")) or 0.0
+        rate_meta["retry_after"] = str(max(retry_hint, header_hint))
     return {
         "status_code": status_code,
         "rpc_status": rpc_status,
         "reason": reason,
+        "hard_quota": hard_quota,
         "rate_limit_metadata": rate_meta,
     }
 
@@ -2441,12 +2463,12 @@ def _classify_gemini_api_error(exc: Exception, operation: str) -> AIProviderRequ
             retryable=False,
         )
     if status_code == 429 or rpc_status == "RESOURCE_EXHAUSTED":
-        quota_exhausted = reason == "QUOTA_EXCEEDED"
+        quota_exhausted = reason == "QUOTA_EXCEEDED" or details["hard_quota"]
         return AIProviderRequestError(
             f"Gemini API rate limit or quota exceeded (HTTP {status_code or 429}: {reason or rpc_status or 'RESOURCE_EXHAUSTED'}).",
             status_code=status_code or 429,
             category="quota_exhausted" if quota_exhausted else "rate_limit_or_quota",
-            error_code=reason or rpc_status or "RESOURCE_EXHAUSTED",
+            error_code="QUOTA_EXCEEDED" if quota_exhausted else reason or rpc_status or "RESOURCE_EXHAUSTED",
             error_type=rpc_status or "RESOURCE_EXHAUSTED",
             rate_limit_metadata=rate_meta,
             retryable=not quota_exhausted,
@@ -2489,6 +2511,22 @@ def _classify_gemini_api_error(exc: Exception, operation: str) -> AIProviderRequ
     )
 
 
+def _gemini_retry_hint(raw: str | None) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        delay = float(raw)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return delay if math.isfinite(delay) and delay >= 0 else None
+
+
 def _resolve_gemini_timeout_ms(timeout: tuple[float, float] | float | None) -> int:
     if timeout is None:
         seconds = 90.0
@@ -2507,7 +2545,9 @@ class GeminiProvider:
         self.key_source = "GEMINI_API_KEY" if self.api_key else "missing"
         self.model = os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL
         self.dimension = _configured_embedding_dimension(self.model)
-        self.chat_model = os.getenv("GEMINI_LLM_MODEL", "").strip() or DEFAULT_GEMINI_LLM_MODEL
+        configured = ai_models.models()
+        self.chat_model = (configured[0] if configured else
+                           os.getenv("GEMINI_LLM_MODEL", "").strip() or DEFAULT_GEMINI_LLM_MODEL)
 
     def _run_with_retry(
         self,
@@ -2518,6 +2558,9 @@ class GeminiProvider:
         max_retries: int | None = None,
         timeout: tuple[float, float] | float | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
+        embedding_tokens: int = 0,
+        deadline: float | None = None,
+        on_retry: Callable[[], None] | None = None,
     ) -> Any:
         if not self.api_key:
             raise AIProviderRequestError(
@@ -2537,38 +2580,60 @@ class GeminiProvider:
                 retryable=False,
             ) from exc
 
-        retries = max(0, int(os.getenv("RAG_AI_MAX_RETRIES", "2") if max_retries is None else max_retries))
+        retries = (ai_models.limit("RAG_AI_MAX_RETRIES", 2, maximum=8)
+                   if max_retries is None else max(0, min(8, max_retries)))
         timeout_ms = _resolve_gemini_timeout_ms(timeout)
         sleeper = sleep_fn or time.sleep
-        last_err: AIProviderRequestError | None = None
+        deadline = deadline if deadline is not None else time.monotonic() + ai_models.limit(
+            "GEMINI_MAX_RETRY_SECONDS", 120, minimum=1, maximum=600,
+        )
+        deployed = os.getenv("APP_ENV", "").strip().lower() in {"production", "staging", "prod"}
+        embedding = operation == "embed_content"
+        budget = ai_models.embedding_budget if embedding else ai_models.text_budget
+        rpm = ai_models.limit("GEMINI_EMBED_RPM" if embedding else "GEMINI_TEXT_RPM", 5 if deployed else 0)
+        tpm = ai_models.embedding_tpm() if embedding else 0
+        budget_deadline = min(deadline, time.monotonic() + ai_models.limit(
+            "GEMINI_BUDGET_WAIT_SECONDS", 65 if deployed else 0, maximum=120,
+        ))
 
         for attempt in range(retries + 1):
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise AIProviderRequestError("Gemini request time budget exhausted.", category="connection_or_timeout")
+                wait = budget.reserve(rpm, tpm, embedding_tokens)
+                if not wait:
+                    break
+                if now + wait >= budget_deadline:
+                    raise AIProviderRequestError("Gemini request budget reached. Try again shortly.",
+                        category="local_rate_limit", status_code=429)
+                if on_retry:
+                    on_retry()
+                # Real time must advance before attempting another reservation.
+                time.sleep(wait)
+            remaining_ms = int((deadline - now) * 1000)
+            if remaining_ms <= 0:
+                raise AIProviderRequestError("Gemini request time budget exhausted.", category="connection_or_timeout")
             try:
+                attempt_timeout_ms = min(timeout_ms, remaining_ms)
                 with genai.Client(
                     api_key=self.api_key,
-                    http_options=types.HttpOptions(timeout=timeout_ms),
+                    http_options=types.HttpOptions(timeout=attempt_timeout_ms),
                 ) as client:
-                    return fn(client, types, timeout_ms)
+                    return fn(client, types, attempt_timeout_ms)
             except Exception as exc:
                 mapped = _classify_gemini_api_error(exc, operation)
-                last_err = mapped
                 if mapped.retryable and attempt < retries:
-                    retry_after_raw = mapped.rate_limit_metadata.get("retry_after")
-                    try:
-                        retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
-                    except (TypeError, ValueError):
-                        retry_after = None
-                    delay = (
-                        retry_after
-                        if retry_after is not None
-                        else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
+                    hint = _gemini_retry_hint(mapped.rate_limit_metadata.get("retry_after"))
+                    delay = max(0.05, hint) if hint is not None else min(
+                        5.0, 0.25 * (2 ** attempt) + random.uniform(0.02, 0.15)
                     )
-                    sleeper(delay)
-                    continue
+                    if time.monotonic() + delay < deadline:
+                        if on_retry:
+                            on_retry()
+                        sleeper(delay)
+                        continue
                 raise mapped from exc
-
-        assert last_err is not None
-        raise last_err
 
     def embed(
         self,
@@ -2596,9 +2661,28 @@ class GeminiProvider:
         if isinstance(target_dim, bool) or not isinstance(target_dim, int) or target_dim <= 0:
             raise PipelineError("Embedding dimension must be a positive integer.")
 
+        # UTF-8 bytes are a deliberately high input estimate. Preserve input
+        # boundaries and split batches instead of truncating text to fit TPM.
+        budget = ai_models.embedding_tpm()
+        costs = [len(text.encode("utf-8")) for text in texts]
+        if budget and any(cost > budget for cost in costs):
+            raise AIProviderRequestError(
+                "An embedding input exceeds the configured token budget.",
+                category="local_rate_limit", status_code=429,
+            )
+
         all_vectors: list[list[float]] = []
-        for start in range(0, len(texts), bsize):
-            batch = texts[start : start + bsize]
+        start = 0
+        while start < len(texts):
+            end = start
+            tokens = 0
+            while end < min(start + bsize, len(texts)):
+                if budget and tokens + costs[end] > budget:
+                    break
+                tokens += costs[end]
+                end += 1
+            batch = texts[start:end]
+            start = end
 
             def _do_embed(client: Any, types_mod: Any, timeout_ms: int) -> Any:
                 cfg = types_mod.EmbedContentConfig(
@@ -2619,6 +2703,7 @@ class GeminiProvider:
                 max_retries=max_retries,
                 timeout=timeout,
                 sleep_fn=sleep_fn,
+                embedding_tokens=tokens,
             )
             raw_embeddings = getattr(response, "embeddings", None)
             if not isinstance(raw_embeddings, list) or len(raw_embeddings) != len(batch):
@@ -2694,7 +2779,7 @@ class GeminiProvider:
                 default_cap = 2048
             resolved_max_tokens = min(8192, max(1, default_cap))
 
-        def _do_complete(client: Any, types_mod: Any, timeout_ms: int) -> Any:
+        def _do_complete(client: Any, types_mod: Any, timeout_ms: int, model: str) -> Any:
             contents = [
                 types_mod.Content(role=role, parts=[types_mod.Part.from_text(text=text)])
                 for role, text in convo_messages
@@ -2710,27 +2795,47 @@ class GeminiProvider:
                 cfg_kwargs["response_mime_type"] = "application/json"
             cfg = types_mod.GenerateContentConfig(**cfg_kwargs)
             return client.models.generate_content(
-                model=self.chat_model,
+                model=model,
                 contents=contents,
                 config=cfg,
             )
 
-        response = self._run_with_retry(
-            operation="generate_content",
-            fn=_do_complete,
-            configuration_error="GEMINI_API_KEY is required for grounded answer generation.",
-            max_retries=max_retries,
-            timeout=timeout,
-            sleep_fn=sleep_fn,
-        )
-        raw_text = getattr(response, "text", None)
-        if not isinstance(raw_text, str) or not raw_text.strip():
-            raise AIProviderRequestError(
-                "Gemini provider returned an empty completion.",
-                status_code=None,
-                category="empty_response",
-            )
-        return raw_text
+        routing = ai_models.route.get()
+        candidates = routing.candidates if routing else (self.chat_model,)
+        deadline = time.monotonic() + ai_models.limit("GEMINI_MAX_RETRY_SECONDS", 120, minimum=1, maximum=600)
+        for index, model in enumerate(candidates):
+            try:
+                response = self._run_with_retry(
+                    operation="generate_content",
+                    fn=lambda client, types, ms: _do_complete(client, types, ms, model),
+                    configuration_error="GEMINI_API_KEY is required for grounded answer generation.",
+                    max_retries=max_retries, timeout=timeout, sleep_fn=sleep_fn, deadline=deadline,
+                    on_retry=(lambda: routing.record("retrying", model)) if routing else None,
+                )
+                raw_text = getattr(response, "text", None)
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise AIProviderRequestError("Gemini returned an empty completion.", category="empty_response")
+            except AIProviderRequestError as exc:
+                recoverable = exc.retryable and exc.category in {"rate_limit_or_quota", "provider_unavailable"} and (
+                    exc.status_code in {429, 503} or exc.error_type in {"RESOURCE_EXHAUSTED", "UNAVAILABLE"}
+                )
+                can_switch = routing and routing.fallback and recoverable and index + 1 < len(candidates)
+                hint = _gemini_retry_hint(exc.rate_limit_metadata.get("retry_after")) or 0.0
+                if can_switch and time.monotonic() + hint < deadline:
+                    routing.record("retrying", candidates[index + 1])
+                    if hint:
+                        (sleep_fn or time.sleep)(hint)
+                    continue
+                if routing:
+                    routing.record(
+                        "rate_limited" if exc.status_code == 429 else "temporarily_unavailable",
+                        model, no_alternative=bool(recoverable and index + 1 == len(candidates)),
+                    )
+                raise
+            if routing:
+                routing.record("available", model, fallback_used=index > 0)
+            return raw_text
+        raise PipelineError("No Gemini text model is configured.")
 
 
 def _validate_chroma_collection_compatibility(
@@ -3245,7 +3350,7 @@ def extract_graph_with_diagnostics(
     if _has_gemini_api_key() and chunks:
         max_chunks = max(1, min(int(os.getenv("RAG_GRAPH_MAX_CHUNKS", "32")), 64))
         batch_size = max(1, min(int(os.getenv("RAG_GRAPH_EXTRACT_BATCH_SIZE", "8")), 18))
-        max_workers = max(1, min(int(os.getenv("RAG_GRAPH_MAX_WORKERS", "3")), 4))
+        max_workers = ai_models.limit("RAG_GRAPH_MAX_WORKERS", 1, minimum=1, maximum=4)
 
         chunk_by_id: dict[str, dict[str, Any]] = {}
         excerpts: list[dict[str, Any]] = []
@@ -5913,6 +6018,7 @@ def ingest_paper(
     force_rebuild: bool = False,
     private_pdf_fetcher: Callable[[], Path] | None = None,
     on_asset_status: Callable[[str, str | None, str | None], None] | None = None,
+    raise_provider_failure: bool = False,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -6127,6 +6233,8 @@ def ingest_paper(
             )
         except LeaseLostError:
             return
+        if raise_provider_failure and isinstance(exc, AIProviderRequestError):
+            raise
     except Exception:
         _notify_asset("failed", None, "Unexpected processing failure.")
         try:

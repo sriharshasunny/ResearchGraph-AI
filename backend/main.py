@@ -19,6 +19,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 try:
+    from . import ai_models
+except ImportError:
+    import ai_models
+
+try:
     from .auth import (
         AuthenticatedCaller,
         AuthConfigurationError,
@@ -3492,9 +3497,78 @@ def _structured_paper_information_response(
     }
 
 
+def _ai_settings_response(caller: AuthenticatedCaller, preference: ai_models.ModelPreference):
+    return {
+        "models": ai_models.models(),
+        "preference": preference.model_dump(),
+        "configured": _has_gemini_api_key(),
+        "health": ai_models.health(caller.user_id),
+    }
+
+
+@app.get("/api/ai/settings")
+def get_ai_settings(response: Response, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return _ai_settings_response(caller, ai_models.preferences(caller))
+
+
+@app.put("/api/ai/settings")
+def update_ai_settings(preference: ai_models.ModelPreference, response: Response, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return _ai_settings_response(caller, ai_models.preferences(caller, preference))
+
+
+@app.get("/api/ai/health")
+def ai_health(response: Response, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"health": ai_models.health(caller.user_id)}
+
+
+def _routed_provider_error(routing: ai_models.Routing) -> HTTPException | None:
+    health = routing.result
+    if not health or health["status"] not in {"rate_limited", "temporarily_unavailable"}:
+        return None
+    rate_limited = health["status"] == "rate_limited"
+    detail = ("Gemini is rate limited. Try again later." if rate_limited
+              else "Gemini is temporarily unavailable. Try again later.")
+    if health.get("no_alternative"):
+        detail += " No configured alternative is available."
+    return HTTPException(429 if rate_limited else 503, detail)
+
+
 @app.post("/api/rag/query")
 def rag(request: RagRequest, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
     _enforce_user_rate_limit(caller, "query")
+    configured = ai_models.models()
+    if not configured:
+        return _rag(request, caller)
+    preference = ai_models.preferences(caller)
+    selected = preference.model or configured[0]
+    alternative = next((model for model in configured if model != selected), None)
+    candidates = (selected, alternative) if alternative else (selected,)
+    routing = ai_models.Routing(caller.user_id, candidates, preference.fallback)
+    token = ai_models.route.set(routing)
+    try:
+        try:
+            result = _rag(request, caller)
+        except (HTTPException, PipelineError) as exc:
+            if isinstance(exc, HTTPException) and exc.status_code not in {429, 503}:
+                raise
+            failure = _routed_provider_error(routing)
+            if failure is not None:
+                raise failure from exc
+            raise
+        failure = _routed_provider_error(routing)
+        if failure is not None:
+            raise failure
+        if routing.result:
+            result["ai"] = routing.result
+        return result
+    finally:
+        ai_models.route.reset(token)
+
+
+def _rag(request: RagRequest, caller: AuthenticatedCaller):
     # Preserve the legacy empty-selection response for callers that have not opted into the explicit scope contract.
     mode = request.scope_mode or ("workspace" if request.workspace_id else ("legacy_selected" if request.paper_ids else "legacy_empty"))
     if mode == "general":

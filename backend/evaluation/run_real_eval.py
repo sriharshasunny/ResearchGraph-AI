@@ -775,7 +775,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
     import requests as _requests
 
     run_tag = _uuid.uuid4().hex[:12]
-    provider = pipeline.GeminiProvider() if has_gemini else None
+    provider = pipeline.GeminiProvider() if has_gemini and not live_staging_ready else None
     extracted_all = 0
     embedded_all = 0
     active_owner_id = staging_owner_id or _EVAL_OWNER_ID
@@ -812,6 +812,9 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
             }
 
             vecs: list[list[float]] = []
+            if live_staging_ready:
+                paper_result["embeddings"]["reason"] = "Awaiting verified ingestion vectors."
+                paper_result["graph_extraction"]["reason"] = "Awaiting verified ingestion graph."
             sample_texts = [str(c.get("text") or "").strip() for c in chunks if str(c.get("text") or "").strip()]
             if provider is not None:
                 try:
@@ -835,7 +838,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         **_safe_provider_failure(exc),
                     }
 
-            if has_gemini:
+            if has_gemini and not live_staging_ready:
                 try:
                     entities, relations, diagnostics = pipeline.extract_graph_with_diagnostics(metadata, chunks)
                     paper_result["graph_extraction"] = {
@@ -852,175 +855,188 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         "relations": 0,
                         **_safe_provider_failure(exc),
                     }
-            else:
+            elif not has_gemini:
                 entities, relations = [], []
                 paper_result["graph_extraction"]["reason"] = "GEMINI_API_KEY not configured."
 
-            if live_staging_ready and collection is not None and provider is not None and neo4j_driver is not None:
-                if paper_result["embeddings"]["status"] == "PASSED" and paper_result["graph_extraction"]["status"] == "PASSED":
-                    eval_stage = "paper_identity"
-                    pid = ""
-                    job_id = ""
-                    try:
-                        doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
-                        created = paper_identity.resolve_or_create_paper(
-                            access_token=jwt_a,
-                            identifiers=[doi],
-                            paper=paper_identity.PaperMetadataInput(
-                                title=str(item.get("title") or pkey),
-                                source_provider="manual_upload",
-                            ),
-                        )
-                        pid = str(created.paper_id)
-                        rec_entry: dict[str, str] = {"paper_id": pid, "job_id": "", "vec_gen_id": "", "graph_gen_id": ""}
-                        created_records.append(rec_entry)
+            if live_staging_ready and collection is not None and neo4j_driver is not None:
+                eval_stage = "paper_identity"
+                pid = ""
+                job_id = ""
+                try:
+                    doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
+                    created = paper_identity.resolve_or_create_paper(
+                        access_token=jwt_a,
+                        identifiers=[doi],
+                        paper=paper_identity.PaperMetadataInput(
+                            title=str(item.get("title") or pkey),
+                            source_provider="manual_upload",
+                        ),
+                    )
+                    pid = str(created.paper_id)
+                    rec_entry: dict[str, str] = {"paper_id": pid, "job_id": "", "vec_gen_id": "", "graph_gen_id": ""}
+                    created_records.append(rec_entry)
 
-                        # Copy PDF and register immediately for guaranteed outer cleanup.
-                        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-                            pdf_copy = Path(tf.name)
-                            temp_pdf_copies.append(pdf_copy)
-                        shutil.copy2(Path(item["path"]), pdf_copy)
-                        provider_meta = {
-                            "id": pid,
-                            "paper_uuid": pid,
-                            "title": str(item.get("title") or pkey),
-                            "doi": doi.normalized_value,
-                            "source_provider": "private_upload",
-                            "access_type": "private_upload",
-                        }
-                        eval_stage = "status_claim"
-                        claimed_status, should_enqueue = pipeline.claim_ingestion_status(
-                            active_owner_id,
-                            pid,
-                            provider_metadata=provider_meta,
-                        )
-                        if not should_enqueue:
-                            raise RuntimeError(f"claim_ingestion_status did not grant enqueue ownership for {pid}.")
-                        job_id = str((claimed_status or {}).get("job_id") or "").strip()
-                        if not job_id:
-                            raise RuntimeError(f"claim_ingestion_status returned no job_id for {pid}.")
-                        rec_entry["job_id"] = job_id
-                        eval_stage = "ingestion"
-                        pipeline.ingest_paper(
-                            active_owner_id,
-                            pid,
-                            provider_metadata=provider_meta,
-                            job_id=job_id,
-                            private_pdf_fetcher=lambda p=pdf_copy: p,
-                        )
+                    # Copy PDF and register immediately for guaranteed outer cleanup.
+                    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                        pdf_copy = Path(tf.name)
+                        temp_pdf_copies.append(pdf_copy)
+                    shutil.copy2(Path(item["path"]), pdf_copy)
+                    provider_meta = {
+                        "id": pid,
+                        "paper_uuid": pid,
+                        "title": str(item.get("title") or pkey),
+                        "doi": doi.normalized_value,
+                        "source_provider": "private_upload",
+                        "access_type": "private_upload",
+                    }
+                    eval_stage = "status_claim"
+                    claimed_status, should_enqueue = pipeline.claim_ingestion_status(
+                        active_owner_id,
+                        pid,
+                        provider_metadata=provider_meta,
+                    )
+                    if not should_enqueue:
+                        raise RuntimeError(f"claim_ingestion_status did not grant enqueue ownership for {pid}.")
+                    job_id = str((claimed_status or {}).get("job_id") or "").strip()
+                    if not job_id:
+                        raise RuntimeError(f"claim_ingestion_status returned no job_id for {pid}.")
+                    rec_entry["job_id"] = job_id
+                    eval_stage = "ingestion"
+                    pipeline.ingest_paper(
+                        active_owner_id,
+                        pid,
+                        provider_metadata=provider_meta,
+                        job_id=job_id,
+                        private_pdf_fetcher=lambda p=pdf_copy: p,
+                        raise_provider_failure=True,
+                    )
 
-                        # Explicitly verify strict terminal ingestion status & generation pointers.
-                        eval_stage = "publication_verification"
-                        status_row = pipeline.get_ingestion_status(active_owner_id, pid) or {}
-                        pub_pairs = pipeline._published_vector_generations_for_papers(active_owner_id, [pid])
-                        pub_vec_gen, pub_graph_gen = _verify_terminal_ingestion_status(
-                            status_row,
-                            expected_owner_id=active_owner_id,
-                            expected_paper_id=pid,
-                            published_vector_map=dict(pub_pairs),
-                        )
-                        rec_entry["vec_gen_id"] = pub_vec_gen
-                        rec_entry["graph_gen_id"] = pub_graph_gen
+                    # Explicitly verify strict terminal ingestion status & generation pointers.
+                    eval_stage = "publication_verification"
+                    status_row = pipeline.get_ingestion_status(active_owner_id, pid) or {}
+                    pub_pairs = pipeline._published_vector_generations_for_papers(active_owner_id, [pid])
+                    pub_vec_gen, pub_graph_gen = _verify_terminal_ingestion_status(
+                        status_row,
+                        expected_owner_id=active_owner_id,
+                        expected_paper_id=pid,
+                        published_vector_map=dict(pub_pairs),
+                    )
+                    rec_entry["vec_gen_id"] = pub_vec_gen
+                    rec_entry["graph_gen_id"] = pub_graph_gen
 
-                        # Authoritative owner-scoped chunk retrieval via production API (nested metadata dict).
-                        auth_chunks = pipeline.get_paper_chunks(active_owner_id, pid, limit=max(100, len(chunks) + 10))
-                        published_chunk_meta_map = _normalize_authoritative_chunk_map(
-                            auth_chunks,
-                            expected_owner_id=active_owner_id,
-                            expected_paper_id=pid,
-                            expected_vector_generation_id=pub_vec_gen,
-                        )
-                        paper_result["vector_storage_and_retrieval"] = {
-                            "status": "PASSED" if len(published_chunk_meta_map) > 0 else "FAILED",
-                            "published_generation_id": pub_vec_gen,
-                            "stored_count": len(published_chunk_meta_map),
-                        }
+                    # Authoritative owner-scoped chunk retrieval via production API (nested metadata dict).
+                    expected_count = int(status_row.get("chunk_count") or 0)
+                    auth_chunks = pipeline.get_paper_chunks(active_owner_id, pid, limit=max(100, expected_count + 1))
+                    published_chunk_meta_map = _normalize_authoritative_chunk_map(
+                        auth_chunks,
+                        expected_owner_id=active_owner_id,
+                        expected_paper_id=pid,
+                        expected_vector_generation_id=pub_vec_gen,
+                    )
+                    paper_result["vector_storage_and_retrieval"] = {
+                        "status": "PASSED" if len(published_chunk_meta_map) > 0 else "FAILED",
+                        "published_generation_id": pub_vec_gen,
+                        "stored_count": len(published_chunk_meta_map),
+                    }
+                    vector_count = len(published_chunk_meta_map)
+                    embedded_all += vector_count
+                    paper_result["embeddings"] = {
+                        "status": "PASSED" if vector_count > 0 and vector_count == expected_count else "FAILED",
+                        "count": vector_count, "dimension": 768,
+                    }
 
-                        # Strict camelCase Neo4j read-after-write verification.
-                        graph_read = pipeline.get_graph_for_paper(active_owner_id, pid)
-                        paper_result["neo4j_persistence"] = _verify_graph_read_after_write(
-                            graph_read,
-                            expected_paper_id=pid,
-                            expected_graph_generation_id=pub_graph_gen,
-                            expected_vector_generation_id=pub_vec_gen,
-                            published_chunk_ids=set(published_chunk_meta_map.keys()),
-                        )
+                    # Strict camelCase Neo4j read-after-write verification.
+                    graph_read = pipeline.get_graph_for_paper(active_owner_id, pid)
+                    paper_result["neo4j_persistence"] = _verify_graph_read_after_write(
+                        graph_read,
+                        expected_paper_id=pid,
+                        expected_graph_generation_id=pub_graph_gen,
+                        expected_vector_generation_id=pub_vec_gen,
+                        published_chunk_ids=set(published_chunk_meta_map.keys()),
+                    )
+                    paper_result["graph_extraction"] = {
+                        "status": paper_result["neo4j_persistence"]["status"],
+                        "entities": status_row.get("entity_count", 0),
+                        "relations": status_row.get("relationship_count", 0),
+                        "diagnostics": status_row.get("graph_diagnostics") or {},
+                    }
 
-                        # Production RAG answer generation & full evidence/provenance verification.
-                        q_text = f"What is the main method and contribution of {item.get('title') or pkey}?"
-                        rag_resp = pipeline.query_research(active_owner_id, q_text, paper_ids=[pid])
-                        answer_type = str(rag_resp.get("answer_type") or "")
-                        rag_meta = rag_resp.get("rag_metadata") or {}
-                        retrieved_count = int(rag_meta.get("retrieved_count") or 0)
-                        vector_evidence = list(rag_resp.get("vector_evidence") or [])
-                        evidence_chunk_ids = {
-                            str(ev.get("chunk_id") or "").strip()
-                            for ev in vector_evidence
-                            if str(ev.get("chunk_id") or "").strip()
-                        }
-                        citations = list(rag_resp.get("citations") or [])
-                        prov = _verify_citations_against_chunks(
-                            citations,
-                            published_chunk_meta_map,
-                            expected_owner_id=active_owner_id,
-                            expected_paper_id=pid,
-                            expected_vector_generation_id=pub_vec_gen,
-                            evidence_chunk_ids=evidence_chunk_ids,
-                        )
-                        rag_ok = (
-                            answer_type != "insufficient_context"
-                            and retrieved_count > 0
-                            and bool(str(rag_resp.get("answer") or "").strip())
-                            and prov["verified"]
-                        )
-                        paper_result["rag_qa"] = {
-                            "status": "PASSED" if rag_ok else "FAILED",
-                            "answer_type": answer_type,
-                            "retrieved_count": retrieved_count,
-                            "evidence_count": len(vector_evidence),
-                            "provenance": prov,
-                        }
+                    # Production RAG answer generation & full evidence/provenance verification.
+                    q_text = f"What is the main method and contribution of {item.get('title') or pkey}?"
+                    rag_resp = pipeline.query_research(active_owner_id, q_text, paper_ids=[pid])
+                    answer_type = str(rag_resp.get("answer_type") or "")
+                    rag_meta = rag_resp.get("rag_metadata") or {}
+                    retrieved_count = int(rag_meta.get("retrieved_count") or 0)
+                    vector_evidence = list(rag_resp.get("vector_evidence") or [])
+                    evidence_chunk_ids = {
+                        str(ev.get("chunk_id") or "").strip()
+                        for ev in vector_evidence
+                        if str(ev.get("chunk_id") or "").strip()
+                    }
+                    citations = list(rag_resp.get("citations") or [])
+                    prov = _verify_citations_against_chunks(
+                        citations,
+                        published_chunk_meta_map,
+                        expected_owner_id=active_owner_id,
+                        expected_paper_id=pid,
+                        expected_vector_generation_id=pub_vec_gen,
+                        evidence_chunk_ids=evidence_chunk_ids,
+                    )
+                    rag_ok = (
+                        answer_type != "insufficient_context"
+                        and retrieved_count > 0
+                        and bool(str(rag_resp.get("answer") or "").strip())
+                        and prov["verified"]
+                    )
+                    paper_result["rag_qa"] = {
+                        "status": "PASSED" if rag_ok else "FAILED",
+                        "answer_type": answer_type,
+                        "retrieved_count": retrieved_count,
+                        "evidence_count": len(vector_evidence),
+                        "provenance": prov,
+                    }
 
-                        all_ok = (
-                            paper_result["vector_storage_and_retrieval"]["status"] == "PASSED"
-                            and paper_result["neo4j_persistence"]["status"] == "PASSED"
-                            and paper_result["rag_qa"]["status"] == "PASSED"
-                        )
-                        paper_result["workflow"] = {"status": "PASSED" if all_ok else "FAILED"}
-                    except Exception as exc:
-                        state = pipeline.get_ingestion_status(active_owner_id, pid) if pid else None
-                        state = state or {}
-                        visible_paper_row: bool | None = None
-                        if pid:
-                            try:
-                                probe = _requests.get(
-                                    f"{staging_url}/rest/v1/papers",
-                                    params={"id": f"eq.{pid}", "owner_id": f"eq.{active_owner_id}", "select": "id,owner_id"},
-                                    headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
-                                    timeout=10,
-                                )
-                                if probe.status_code == 200 and probe.json() == [{"id": pid, "owner_id": active_owner_id}]:
-                                    visible_paper_row = True
-                            except Exception:
-                                pass
-                        paper_result["workflow"] = {
-                            "status": "FAILED", "stage": eval_stage,
-                            "owner_id": active_owner_id, "paper_id": pid or None,
-                            "failure_before_job_claim": not bool(job_id),
-                            "paper_row_remains": visible_paper_row,
-                            "manual_review_required": bool(pid and not job_id),
-                            "error_type": type(exc).__name__,
-                            "error_description": (
-                                f"Gemini {exc.category} (HTTP {exc.status_code or 'unknown'}; code {exc.error_code or 'unknown'})"
-                                if isinstance(exc, pipeline.AIProviderRequestError) else
-                                "Evaluation failed; inspect the stage and authoritative status."
-                            ),
-                            "status_claimed": bool(state.get("job_id")),
-                            "pending_vector_generation_id": state.get("active_pending_vector_generation_id"),
-                            "pending_graph_generation_id": state.get("active_pending_graph_generation_id"),
-                            "published_vector_generation_id": state.get("vector_generation_id"),
-                            "published_graph_generation_id": state.get("graph_generation_id"),
-                        }
+                    all_ok = (
+                        paper_result["embeddings"]["status"] == "PASSED"
+                        and paper_result["vector_storage_and_retrieval"]["status"] == "PASSED"
+                        and paper_result["neo4j_persistence"]["status"] == "PASSED"
+                        and paper_result["rag_qa"]["status"] == "PASSED"
+                    )
+                    paper_result["workflow"] = {"status": "PASSED" if all_ok else "FAILED"}
+                except Exception as exc:
+                    state = pipeline.get_ingestion_status(active_owner_id, pid) if pid else None
+                    state = state or {}
+                    failed_stage = state.get("stage")
+                    failed_gate = {"embeddings": "embeddings", "knowledge_graph": "graph_extraction"}.get(failed_stage)
+                    if failed_gate and paper_result[failed_gate]["status"] == "BLOCKED":
+                        paper_result[failed_gate].update(status="FAILED", **_safe_provider_failure(exc))
+                    visible_paper_row: bool | None = None
+                    if pid:
+                        try:
+                            probe = _requests.get(
+                                f"{staging_url}/rest/v1/papers",
+                                params={"id": f"eq.{pid}", "owner_id": f"eq.{active_owner_id}", "select": "id,owner_id"},
+                                headers={"apikey": staging_key, "Authorization": f"Bearer {jwt_a}"},
+                                timeout=10,
+                            )
+                            if probe.status_code == 200 and probe.json() == [{"id": pid, "owner_id": active_owner_id}]:
+                                visible_paper_row = True
+                        except Exception:
+                            pass
+                    paper_result["workflow"] = {
+                        "status": "FAILED", "stage": eval_stage,
+                        "owner_id": active_owner_id, "paper_id": pid or None,
+                        "failure_before_job_claim": not bool(job_id),
+                        "paper_row_remains": visible_paper_row,
+                        "manual_review_required": bool(pid and not job_id),
+                        **_safe_provider_failure(exc),
+                        "status_claimed": bool(state.get("job_id")),
+                        "pending_vector_generation_id": state.get("active_pending_vector_generation_id"),
+                        "pending_graph_generation_id": state.get("active_pending_graph_generation_id"),
+                        "published_vector_generation_id": state.get("vector_generation_id"),
+                        "published_graph_generation_id": state.get("graph_generation_id"),
+                    }
 
             per_paper.append(paper_result)
     finally:

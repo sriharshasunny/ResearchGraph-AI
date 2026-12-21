@@ -21,6 +21,51 @@ def _write_manifest(tmp_path: Path, papers: list[dict]) -> Path:
     return manifest_path
 
 
+def test_configured_evaluation_uses_ingestion_without_duplicate_provider_prepasses(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend import auth, paper_identity, pipeline, postgres_status_store, postgres_vector_store, staging_preflight
+
+    for key in (
+        "GEMINI_API_KEY", "TEST_POSTGRES_DSN", "RG_STAGING_PROJECT_ALLOWLIST", "TEST_SUPABASE_URL",
+        "TEST_SUPABASE_PUBLISHABLE_KEY", "TEST_SUPABASE_USER_A_JWT", "TEST_NEO4J_URI",
+        "TEST_NEO4J_USER", "TEST_NEO4J_PASSWORD",
+    ):
+        monkeypatch.setenv(key, "staged-test-only")
+    for key in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
+        monkeypatch.setenv(key, "test-before")
+    owner = "00000000-0000-0000-0000-000000000001"
+    paper = "00000000-0000-0000-0000-000000000002"
+    monkeypatch.setattr(staging_preflight, "verify_non_production_staging_target",
+                        lambda **kw: {"verified_non_production": True})
+    monkeypatch.setattr(auth, "verify_access_token", lambda token: owner)
+    monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: SimpleNamespace(verify_connectivity=lambda: None))
+    monkeypatch.setattr(postgres_vector_store, "PostgresVectorCollection",
+                        lambda **kw: SimpleNamespace(heartbeat=lambda: None))
+    monkeypatch.setattr(postgres_status_store, "close_pool", lambda: None)
+    monkeypatch.setattr(pipeline, "_extract_pdf", lambda path: [{"text": "example"}])
+    monkeypatch.setattr(pipeline, "_chunks", lambda *args: [{"text": "example"}])
+    monkeypatch.setattr(pipeline, "GeminiProvider", lambda: pytest.fail("Duplicate embedding prepass"))
+    monkeypatch.setattr(pipeline, "extract_graph_with_diagnostics",
+                        lambda *args: pytest.fail("Duplicate graph extraction prepass"))
+    monkeypatch.setattr(paper_identity, "resolve_or_create_paper", lambda **kw: SimpleNamespace(paper_id=paper))
+    monkeypatch.setattr(pipeline, "claim_ingestion_status", lambda *args, **kw: ({"job_id": "evaluation-job"}, True))
+    monkeypatch.setattr(pipeline, "get_ingestion_status",
+                        lambda *args: {"stage": "embeddings", "status": "failed"})
+    monkeypatch.setattr(pipeline, "_published_vector_generations_for_papers", lambda *args: [])
+    monkeypatch.setattr("requests.get", lambda *args, **kw: SimpleNamespace(status_code=200, json=lambda: []))
+    monkeypatch.setattr(run_real_eval, "_cleanup_eval_record", lambda *args, **kw: [])
+    calls = []
+    monkeypatch.setattr(pipeline, "ingest_paper", lambda *args, **kw: calls.append((args, kw["job_id"])))
+    pdf = tmp_path / "sample.pdf"
+    pdf.write_bytes(b"sample")
+    report = run_real_eval.run_full_real_eval(
+        [{"path": str(pdf), "paper_key": "sample", "checksum_verified": True}]
+    )
+    assert calls == [((owner, paper), "evaluation-job")]
+    assert report["per_paper"][0]["embeddings"]["status"] == "FAILED"
+    assert report["per_paper"][0]["graph_extraction"]["status"] == "BLOCKED"
+
+
 @pytest.mark.parametrize("stage", ["embeddings", "graph_extraction"])
 @pytest.mark.parametrize("category,status,code,retryable,header,expected_delay", [
     ("provider_unavailable", 503, "UNAVAILABLE", True, "2", 2.0),
