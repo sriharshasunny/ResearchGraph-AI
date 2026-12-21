@@ -470,17 +470,18 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
   }
 </style>
 <style id="rg-scroll-sun">
-  /* Photorealistic procedural molten-lava sun (appears ONLY while scrolling, preserves dark blue space) */
+  /* Real-time WebGL Molten Sun — emerges from deep space with scroll-linked orbital rotation */
   #rgScrollSun {
     position: fixed;
-    top: 6vh;
-    right: 3vw;
-    width: 280px;
-    height: 280px;
+    top: 8vh;
+    right: -2vw;
+    width: clamp(220px, 28vw, 390px);
+    aspect-ratio: 1 / 1;
     pointer-events: none;
     z-index: 0;
     opacity: 0;
-    transform: translate3d(0, 32px, 0) scale(0.94);
+    transform-origin: center center;
+    transform: translate3d(18vw, -8vh, 0) scale(0.26);
     will-change: transform, opacity;
   }
   #rgScrollSun canvas {
@@ -489,7 +490,7 @@ footer{position:relative;z-index:6;background:#02040f;padding:36px 32px calc(26p
     height: 100%;
   }
   @media (max-width: 768px) {
-    #rgScrollSun { top: 7vh; right: 1vw; width: 170px; height: 170px; }
+    #rgScrollSun { top: 7vh; right: -10vw; width: 210px; }
   }
   @media (prefers-reduced-motion: reduce) {
     #rgScrollSun { display: none; }
@@ -1718,207 +1719,184 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 </script>
 <div id="rgScrollSun" aria-hidden="true">
-  <canvas id="rgSunCanvas" width="220" height="220"></canvas>
+  <canvas id="rgSunCanvas"></canvas>
 </div>
 <script id="rg-scroll-sun-js">
 (function () {
   var sun = document.getElementById('rgScrollSun');
-  var canvas = document.getElementById('rgSunCanvas');
-  if (!sun || !canvas) return;
-  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  var ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  var c = document.getElementById('rgSunCanvas');
+  if (!sun || !c) return;
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduce) return;
 
-  var W = 220, H = 220, CX = W / 2, CY = H / 2, R = 68;
+  var gl = c.getContext('webgl', { alpha: true, premultipliedAlpha: false, antialias: false, powerPreference: 'high-performance' });
+  if (!gl) return;
 
-  // Deterministic tileable value noise + fBm for molten lava solar granulation
-  function hash(x, y) {
-    var n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
-    return n - Math.floor(n);
+  var vs = 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}';
+  var fs = [
+    'precision highp float;',
+    'uniform vec2 R;uniform float T;uniform vec2 M;uniform float S;',
+    'float h(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}',
+    'float n(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);',
+    'return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),',
+    'mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}',
+    'float fbm(vec3 p){float a=.5,s=0.;for(int i=0;i<5;i++){s+=a*n(p);p=p*2.03+7.1;a*=.5;}return s;}',
+    'vec3 heat(float t){t=clamp(t,0.,1.);',
+    'return mix(mix(mix(vec3(.05,0.,0.),vec3(.7,.05,0.),smoothstep(0.,.35,t)),vec3(1.,.35,0.),smoothstep(.3,.65,t)),mix(vec3(1.,.8,.2),vec3(1.,.97,.8),smoothstep(.8,1.,t)),smoothstep(.55,.95,t));}',
+    'void main(){',
+    'vec2 uv=(gl_FragCoord.xy*2.-R)/min(R.x,R.y);',
+    'vec2 m=(M-.5)*.6;',
+    'float r=length(uv);float rad=.58;',
+    'vec3 col=vec3(0.);',
+    'float alpha=0.;',
+    // Corona + flares (transparent outside so dark blue space stays intact)
+    'float ang=atan(uv.y,uv.x);',
+    'float rays=fbm(vec3(cos(ang)*2.2,sin(ang)*2.2,T*.15+S*.6));',
+    'float cor=exp(-max(r-rad,0.)*5.2)*(.55+rays*1.1);',
+    'float cor2=exp(-max(r-rad,0.)*12.)*.75;',
+    'float pr=fbm(vec3(cos(ang)*3.,sin(ang)*3.,T*.35+4.+S*.8));',
+    'float pe=smoothstep(.52,.88,pr)*exp(-(r-rad)*6.2)*step(rad,r);',
+    'if(r>=rad*.96){',
+    '  col+=vec3(1.,.28,.04)*cor*.95;',
+    '  col+=vec3(1.,.5,.1)*cor2;',
+    '  col+=vec3(1.,.4,.05)*pe*1.8;',
+    '  alpha=clamp((cor*.78+cor2*.72+pe*1.15)*smoothstep(1.02,0.58,r),0.,1.);',
+    '}',
+    'if(r<rad){',
+    '  float z=sqrt(1.-(r/rad)*(r/rad));',
+    '  vec3 N=vec3(uv/rad,z);',
+    // Continuous rotation + scroll-driven orbital spin
+    '  float rt=T*.045+S*2.6;float cs=cos(rt),sn=sin(rt);',
+    '  float tilt=S*.35;float ct=cos(tilt),st=sin(tilt);',
+    '  vec3 N2=vec3(N.x,N.y*ct-N.z*st,N.y*st+N.z*ct);',
+    '  vec3 P=vec3(N2.x*cs+N2.z*sn,N2.y,-N2.x*sn+N2.z*cs)*2.2;',
+    // Plasma boil
+    '  vec3 w=vec3(fbm(P*1.3+T*.12),fbm(P*1.3+9.+T*.1),fbm(P*1.3+19.));',
+    '  float pl=fbm(P*2.2+w*1.6+vec3(0,0,T*.25));',
+    '  float fine=fbm(P*9.+w*2.);',
+    // Split lava cracks
+    '  float c1=abs(fbm(P*1.5+w*.9)-.5)*2.;',
+    '  float c2=abs(fbm(P*3.4+w*.7+5.)-.5)*2.;',
+    '  float crack=1.-smoothstep(0.,.075,c1);',
+    '  float crack2=(1.-smoothstep(0.,.05,c2))*.55;',
+    '  float cr=clamp(crack+crack2,0.,1.);',
+    // Crust vs hot lava
+    '  float crust=smoothstep(.38,.62,pl*.8+fine*.35);',
+    '  vec3 plates=mix(vec3(1.,.62,.06),vec3(.85,.1,.0),crust)*(.85+fine*.7);',
+    '  float pulse=.85+.15*sin(T*2.+pl*12.);',
+    '  vec3 lava=heat(.82+pl*.3)*2.4*pulse;',
+    '  vec3 surf=mix(plates,lava,cr);',
+    '  surf+=heat(.6+fine*.4)*smoothstep(.62,.9,pl)*(1.-crust)*.9;',
+    '  float mu=z;',
+    '  surf*=mix(.7,1.2,pow(mu,.55));',
+    '  vec3 L=normalize(vec3(-.4+m.x,.5+m.y,.8));',
+    '  surf+=vec3(.5,.1,0.)*pow(max(dot(N,L),0.),3.)*.35*crust;',
+    '  surf+=vec3(1.,.35,.02)*pow(1.-mu,3.)*1.5;',
+    '  col=surf+vec3(1.,.4,.05)*exp(-(rad-r)*22.)*.9;',
+    '  alpha=1.;',
+    '}',
+    'col=col/(1.+col*.35);',
+    'col=pow(max(col,0.),vec3(.88));',
+    'gl_FragColor=vec4(col,alpha);}'
+  ].join('\n');
+
+  function sh(t, s) {
+    var o = gl.createShader(t);
+    gl.shaderSource(o, s);
+    gl.compileShader(o);
+    return o;
   }
-  function vnoise(x, y, px, py) {
-    var xi = Math.floor(x), yi = Math.floor(y);
-    var xf = x - xi, yf = y - yi;
-    var u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
-    var x0 = ((xi % px) + px) % px, x1 = (x0 + 1) % px;
-    var y0 = ((yi % py) + py) % py, y1 = (y0 + 1) % py;
-    var a = hash(x0, y0), b = hash(x1, y0), c = hash(x0, y1), d = hash(x1, y1);
-    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
-  }
-  function fbm(u, v) {
-    var val = 0, amp = 0.55;
-    var freqs = [6, 12, 24, 48];
-    for (var i = 0; i < freqs.length; i++) {
-      var f = freqs[i];
-      val += amp * vnoise(u * f, v * f, f, f);
-      amp *= 0.5;
+  var pg = gl.createProgram();
+  gl.attachShader(pg, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(pg, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(pg);
+  if (!gl.getProgramParameter(pg, gl.LINK_STATUS)) return;
+  gl.useProgram(pg);
+
+  var buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  var loc = gl.getAttribLocation(pg, 'p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  var uR = gl.getUniformLocation(pg, 'R');
+  var uT = gl.getUniformLocation(pg, 'T');
+  var uM = gl.getUniformLocation(pg, 'M');
+  var uS = gl.getUniformLocation(pg, 'S');
+
+  var scale = Math.min(window.devicePixelRatio || 1, 1.5);
+  var mx = 0.5, my = 0.5, scrollP = 0, targetP = 0, active = false, raf = 0, t0 = performance.now();
+
+  function resize() {
+    var rect = sun.getBoundingClientRect();
+    var side = Math.max(120, Math.round(rect.width * scale));
+    if (c.width !== side || c.height !== side) {
+      c.width = side;
+      c.height = side;
+      gl.viewport(0, 0, side, side);
     }
-    return val;
   }
+  resize();
+  window.addEventListener('resize', resize, { passive: true });
+  window.addEventListener('pointermove', function (e) {
+    mx = e.clientX / Math.max(1, window.innerWidth);
+    my = 1 - e.clientY / Math.max(1, window.innerHeight);
+  }, { passive: true });
 
-  // Precompute 256x128 equirectangular molten solar plasma map once
-  var TW = 256, TH = 128;
-  var tex = new Float32Array(TW * TH);
-  for (var ty = 0; ty < TH; ty++) {
-    for (var tx = 0; tx < TW; tx++) {
-      var u = tx / TW, v = ty / TH;
-      var warp = fbm(u + 0.37, v + 0.19) * 0.12;
-      var n = fbm(u + warp, v - warp * 0.7);
-      // Ridged lava veins + dark sunspot cells
-      var ridge = 1.0 - Math.abs(n * 2.0 - 1.0);
-      var spot = n < 0.28 ? (n / 0.28) * 0.45 : 1.0;
-      tex[ty * TW + tx] = Math.min(1, Math.max(0, (n * 0.55 + ridge * 0.55) * spot));
-    }
-  }
-
-  // Precompute sphere pixel coordinates (fast per-frame lookup)
-  var img = ctx.createImageData(W, H);
-  var d = img.data;
-  var map = [];
-  for (var y = 0; y < H; y++) {
-    for (var x = 0; x < W; x++) {
-      var dx = (x - CX) / R, dy = (y - CY) / R;
-      var r2 = dx * dx + dy * dy;
-      if (r2 <= 1.0) {
-        var nz = Math.sqrt(1.0 - r2);
-        var lat = Math.asin(Math.max(-1, Math.min(1, dy)));
-        var lon = Math.atan2(dx, nz);
-        var u0 = (lon + Math.PI) / (2 * Math.PI);
-        var v0 = (lat + Math.PI / 2) / Math.PI;
-        // Realistic limb darkening
-        var limb = Math.pow(nz, 0.42);
-        map.push({ idx: (y * W + x) * 4, u: u0, v: v0, limb: limb, nz: nz });
-      }
-    }
-  }
-
-  // Realistic red-hot lava / NASA SDO color ramp
-  function ramp(t) {
-    // 0.0 -> deep crimson charcoal, 0.35 -> fiery red-orange, 0.65 -> molten gold, 0.92 -> blazing white-yellow
-    if (t < 0.22) {
-      var k = t / 0.22;
-      return [70 + k * 130, 8 + k * 16, 2];
-    } else if (t < 0.52) {
-      var k = (t - 0.22) / 0.30;
-      return [200 + k * 55, 24 + k * 96, 2 + k * 10];
-    } else if (t < 0.80) {
-      var k = (t - 0.52) / 0.28;
-      return [255, 120 + k * 112, 12 + k * 78];
-    } else {
-      var k = (t - 0.80) / 0.20;
-      return [255, 232 + k * 23, 90 + k * 155];
-    }
-  }
-
-  var t = 0, currentOpacity = 0, ticking = false, raf = 0;
-
-  function render() {
+  var frames = 0, lastFps = performance.now();
+  function loop(now) {
     raf = 0;
-    if (currentOpacity <= 0.01 || document.hidden) return;
-    t += 0.0028;
+    if (document.hidden || !active) return;
 
-    ctx.clearRect(0, 0, W, H);
+    // Smooth inertia on scroll progress
+    scrollP += (targetP - scrollP) * 0.085;
 
-    // 1. Hot crimson-amber corona glow behind disc
-    var halo = ctx.createRadialGradient(CX, CY, R * 0.78, CX, CY, W * 0.5);
-    halo.addColorStop(0, 'rgba(255, 130, 32, 0.82)');
-    halo.addColorStop(0.28, 'rgba(235, 68, 16, 0.36)');
-    halo.addColorStop(0.62, 'rgba(180, 42, 14, 0.09)');
-    halo.addColorStop(1, 'rgba(180, 42, 14, 0)');
-    ctx.fillStyle = halo;
-    ctx.fillRect(0, 0, W, H);
+    // Emerge from deep space on the right horizon -> curve forward to hero orbital position -> rotate & settle
+    var enter = Math.min(1, Math.max(0, (scrollP - 0.04) / 0.34));
+    var ease = 1 - Math.pow(1 - enter, 3);
+    var tx = (1 - ease) * 20 - Math.sin(scrollP * Math.PI) * 5; // vw
+    var ty = (1 - ease) * -12 + (scrollP - 0.25) * 14;         // vh
+    var sc = 0.26 + ease * 0.74 - Math.max(0, scrollP - 0.78) * 0.35;
+    var op = Math.min(1, Math.max(0, (scrollP - 0.03) / 0.16));
 
-    // 2. Dynamic flickering solar flame tongues around the rim
-    ctx.save();
-    ctx.translate(CX, CY);
-    ctx.globalCompositeOperation = 'lighter';
-    var FL = 42;
-    for (var i = 0; i < FL; i++) {
-      var ang = (i / FL) * Math.PI * 2 + Math.sin(t * 9 + i * 1.7) * 0.04;
-      var pulse = Math.sin(t * 14 + i * 2.3) * 0.5 + 0.5;
-      var flare = Math.pow(Math.sin(t * 6 + i * 3.1) * 0.5 + 0.5, 2.2);
-      var len = 7 + pulse * 14 + flare * 20;
-      var x0 = Math.cos(ang) * (R - 2), y0 = Math.sin(ang) * (R - 2);
-      var cx1 = Math.cos(ang + 0.08 * Math.sin(t * 11 + i)) * (R + len * 0.55);
-      var cy1 = Math.sin(ang + 0.08 * Math.sin(t * 11 + i)) * (R + len * 0.55);
-      var x1 = Math.cos(ang + 0.05 * Math.cos(t * 8 + i)) * (R + len);
-      var y1 = Math.sin(ang + 0.05 * Math.cos(t * 8 + i)) * (R + len);
-      var fg = ctx.createLinearGradient(x0, y0, x1, y1);
-      fg.addColorStop(0, 'rgba(255, 196, 86, ' + (0.42 + flare * 0.3).toFixed(2) + ')');
-      fg.addColorStop(0.45, 'rgba(255, 86, 18, ' + (0.28 + flare * 0.24).toFixed(2) + ')');
-      fg.addColorStop(1, 'rgba(180, 22, 4, 0)');
-      ctx.strokeStyle = fg;
-      ctx.lineWidth = 3.5 + flare * 4.5;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.quadraticCurveTo(cx1, cy1, x1, y1);
-      ctx.stroke();
-    }
-    ctx.restore();
+    sun.style.opacity = op.toFixed(3);
+    sun.style.transform = 'translate3d(' + tx.toFixed(2) + 'vw,' + ty.toFixed(2) + 'vh,0) scale(' + Math.max(0.22, sc).toFixed(3) + ')';
 
-    // 3. Rotating molten-lava sphere pixels
-    var shift = t * 0.38;
-    for (var p = 0; p < map.length; p++) {
-      var m = map[p];
-      var su = ((m.u + shift) % 1 + 1) % 1;
-      var sv = m.v;
-      var tx1 = Math.floor(su * TW) % TW;
-      var ty1 = Math.floor(sv * TH) % TH;
-      var tx2 = Math.floor(((m.u - shift * 0.45) % 1 + 1) % 1 * TW) % TW;
-      var ty2 = Math.floor(((sv + t * 0.12) % 1 + 1) % 1 * TH) % TH;
-      var v = tex[ty1 * TW + tx1] * 0.68 + tex[ty2 * TW + tx2] * 0.38;
-      // Intense molten edge rim fire
-      var rim = Math.pow(1.0 - m.nz, 2.8) * 0.32;
-      var heat = Math.min(1, Math.max(0, v * (0.42 + m.limb * 0.78) + rim * 0.6));
-      var rgb = ramp(heat);
-      var i4 = m.idx;
-      d[i4] = rgb[0];
-      d[i4 + 1] = rgb[1];
-      d[i4 + 2] = rgb[2];
-      d[i4 + 3] = 255;
+    frames++;
+    if (now - lastFps > 1200) {
+      var fps = frames * 1000 / (now - lastFps);
+      frames = 0;
+      lastFps = now;
+      if (fps < 38 && scale > 0.65) { scale *= 0.82; resize(); }
     }
 
-    // Draw sphere onto an offscreen canvas so corona glow layers cleanly
-    if (!render.off) {
-      render.off = document.createElement('canvas');
-      render.off.width = W;
-      render.off.height = H;
-      render.octx = render.off.getContext('2d');
-    }
-    render.octx.putImageData(img, 0, 0);
-    ctx.drawImage(render.off, 0, 0);
+    gl.uniform2f(uR, c.width, c.height);
+    gl.uniform1f(uT, (now - t0) / 1000);
+    gl.uniform2f(uM, mx, my);
+    gl.uniform1f(uS, scrollP);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    raf = requestAnimationFrame(render);
-  }
-
-  function updateScroll() {
-    ticking = false;
-    var y = window.scrollY || window.pageYOffset || 0;
-    var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-    var p = Math.min(1, Math.max(0, y / maxScroll));
-    var fadeIn = Math.min(1, Math.max(0, (y - 140) / 360));
-    var fadeOut = p > 0.90 ? Math.max(0.35, 1 - (p - 0.90) / 0.15) : 1;
-    currentOpacity = +(fadeIn * fadeOut * 0.95).toFixed(3);
-    var tx = +(Math.sin(p * Math.PI) * -28).toFixed(1);
-    var ty = +(32 - p * 44).toFixed(1);
-    var sc = +(0.94 + Math.sin(p * Math.PI) * 0.12).toFixed(3);
-    sun.style.opacity = String(currentOpacity);
-    sun.style.transform = 'translate3d(' + tx + 'px,' + ty + 'px,0) scale(' + sc + ')';
-    if (currentOpacity > 0.01 && !raf && !document.hidden) raf = requestAnimationFrame(render);
+    if (active && !document.hidden) raf = requestAnimationFrame(loop);
   }
 
   function onScroll() {
-    if (!ticking) {
-      ticking = true;
-      requestAnimationFrame(updateScroll);
+    var y = window.scrollY || window.pageYOffset || 0;
+    var maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    targetP = Math.min(1, Math.max(0, y / maxScroll));
+    active = targetP > 0.025;
+    if (!active) {
+      sun.style.opacity = '0';
+      return;
     }
+    if (!raf && !document.hidden) raf = requestAnimationFrame(loop);
   }
+
   window.addEventListener('scroll', onScroll, { passive: true });
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && currentOpacity > 0.01 && !raf) raf = requestAnimationFrame(render);
+    if (!document.hidden && active && !raf) raf = requestAnimationFrame(loop);
   });
-  updateScroll();
+  onScroll();
 })();
 </script>
 </body></html>
