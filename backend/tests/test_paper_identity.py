@@ -1724,3 +1724,150 @@ def test_workspace_organizer_helpers_rls_isolation_and_crud(monkeypatch):
     delete_workspace_milestone(caller_a, ws_a1.workspace_id, ms.milestone_id)
     delete_workspace_chat_session(caller_a, ws_a1.workspace_id, session.session_id)
     delete_owned_workspace(caller_a, ws_a2.workspace_id)
+
+
+def test_record_research_activity_supports_modern_secret_and_legacy_jwt_keys(monkeypatch):
+    from backend.paper_identity import (
+        IdentityAuthenticationError,
+        IdentityConfigurationError,
+        delete_research_activity,
+        list_research_activity,
+        record_research_activity,
+    )
+
+    monkeypatch.setenv("SUPABASE_URL", PROJECT_URL)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+
+    captured: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    def _fake_post(url, params=None, json=None, headers=None, timeout=None):
+        captured.append({"method": "POST", "url": url, "params": params, "json": json, "headers": dict(headers or {})})
+        return _FakeResp(201, [{"id": "evt-1", **(json or {})}])
+
+    def _fake_get(url, params=None, headers=None, timeout=None):
+        captured.append({"method": "GET", "url": url, "params": params, "headers": dict(headers or {})})
+        return _FakeResp(200, [])
+
+    def _fake_delete(url, params=None, headers=None, timeout=None):
+        captured.append({"method": "DELETE", "url": url, "params": params, "headers": dict(headers or {})})
+        return _FakeResp(200, [{"id": "evt-1"}])
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    monkeypatch.setattr(requests, "get", _fake_get)
+    monkeypatch.setattr(requests, "delete", _fake_delete)
+
+    caller = AuthenticatedCaller(user_id=USER_A, access_token="user-a-access-jwt")
+    spoofed_values = {"event_type": "paper_opened", "title": "Paper", "owner_id": USER_B}
+
+    # 1. Modern sb_secret_... key: sent ONLY in apikey, NO Authorization header
+    modern_secret = "sb_secret_super_secret_value_12345"
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", modern_secret)
+    res_modern = record_research_activity(caller, spoofed_values)
+    assert res_modern is not None
+    assert res_modern["owner_id"] == USER_A
+    req_modern = captured[-1]
+    assert req_modern["headers"]["apikey"] == modern_secret
+    assert "Authorization" not in req_modern["headers"]
+    assert req_modern["json"]["owner_id"] == USER_A
+
+    # 2. Legacy service-role JWT: publishable key in apikey + legacy JWT in Authorization Bearer
+    legacy_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signature_part"
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", legacy_jwt)
+    res_legacy = record_research_activity(caller, spoofed_values)
+    assert res_legacy is not None
+    req_legacy = captured[-1]
+    assert req_legacy["headers"]["apikey"] == "sb_publishable_test_key"
+    assert req_legacy["headers"]["Authorization"] == f"Bearer {legacy_jwt}"
+    assert req_legacy["json"]["owner_id"] == USER_A
+
+    # 3. Ordinary caller-scoped activity reads/deletes still use the user's JWT and owner_id filter
+    list_research_activity(caller)
+    req_list = captured[-1]
+    assert req_list["headers"]["apikey"] == "sb_publishable_test_key"
+    assert req_list["headers"]["Authorization"] == "Bearer user-a-access-jwt"
+    assert req_list["params"]["owner_id"] == f"eq.{USER_A}"
+
+    delete_research_activity(caller)
+    req_del = captured[-1]
+    assert req_del["headers"]["apikey"] == "sb_publishable_test_key"
+    assert req_del["headers"]["Authorization"] == "Bearer user-a-access-jwt"
+    assert req_del["params"]["owner_id"] == f"eq.{USER_A}"
+
+    # 4. Missing, invalid, wrong-role JWT, malformed payload, and unsupported keys fail safely
+    import base64 as _b64
+    import json as _json
+
+    def _make_jwt(payload_obj) -> str:
+        hdr = _b64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+        pld = _b64.urlsafe_b64encode(_json.dumps(payload_obj).encode("utf-8")).decode("ascii").rstrip("=")
+        return f"{hdr}.{pld}.signature_part"
+
+    calls_before = len(captured)
+    for bad_key in (
+        "",
+        "   ",
+        "sb_secret_",
+        "sb_secret_has space",
+        "sb_publishable_should_be_rejected",
+        "plain-unsupported-token-secret-xyz",
+        "two.part",
+        _make_jwt({"role": "anon"}),
+        _make_jwt({"role": "authenticated"}),
+        _make_jwt({"sub": "no-role-claim"}),
+        _make_jwt(["not", "a", "dict"]),
+        "hdr.not-valid-base64!!!.sig",
+        "hdr.bm90LWpzb24.sig",  # decodes to "not-json"
+    ):
+        monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", bad_key)
+        with pytest.raises(IdentityConfigurationError) as exc_info:
+            record_research_activity(caller, spoofed_values)
+        err_text = str(exc_info.value)
+        if bad_key.strip():
+            assert bad_key.strip() not in err_text
+        assert "user-a-access-jwt" not in err_text
+    assert len(captured) == calls_before
+
+    # 5. Explicit SUPABASE_SECRET_KEY takes precedence over SUPABASE_SERVICE_ROLE_KEY
+    explicit_secret = "sb_secret_explicit_env_var_value"
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", explicit_secret)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", legacy_jwt)
+    res_explicit = record_research_activity(caller, spoofed_values)
+    assert res_explicit is not None
+    req_explicit = captured[-1]
+    assert req_explicit["headers"]["apikey"] == explicit_secret
+    assert "Authorization" not in req_explicit["headers"]
+    assert req_explicit["json"]["owner_id"] == USER_A
+
+    # Invalid/empty SUPABASE_SECRET_KEY fails closed (never falls back to legacy or caller JWT)
+    calls_before_fail = len(captured)
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "   ")
+    with pytest.raises(IdentityConfigurationError):
+        record_research_activity(caller, spoofed_values)
+    monkeypatch.setenv("SUPABASE_SECRET_KEY", "invalid-format-xyz")
+    with pytest.raises(IdentityConfigurationError) as bad_exc:
+        record_research_activity(caller, spoofed_values)
+    assert "invalid-format-xyz" not in str(bad_exc.value)
+    assert len(captured) == calls_before_fail
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+
+    # 6. Absent/invalid caller fails before making any PostgREST request
+    calls_before_caller = len(captured)
+    with pytest.raises(Exception):
+        record_research_activity(None, spoofed_values)  # type: ignore[arg-type]
+    assert len(captured) == calls_before_caller
+
+    # 7. 401 and 403 responses raise IdentityAuthenticationError without leaking secret key
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", modern_secret)
+    for status in (401, 403):
+        monkeypatch.setattr(requests, "post", lambda *_a, _s=status, **_k: _FakeResp(_s, {"message": "denied"}))
+        with pytest.raises(IdentityAuthenticationError) as auth_exc:
+            record_research_activity(caller, spoofed_values)
+        assert modern_secret not in str(auth_exc.value)

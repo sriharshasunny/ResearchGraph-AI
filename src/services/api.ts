@@ -128,6 +128,7 @@ export interface RagMetadata {
 }
 
 export interface RagResponse {
+  ai?: import('../features/ai/modelSettings').AiHealth;
   answer: string;
   answer_type: 'grounded_generation' | 'retrieval_only' | 'insufficient_context' | 'general_knowledge' | 'workspace_metadata';
   citations: RagCitation[];
@@ -511,6 +512,20 @@ const backendRequest = async <T,>(path: string, init?: RequestInit): Promise<T> 
   if (!response.ok) throw new Error(data.detail || `Research request failed (${response.status}).`);
   return data as T;
 };
+
+export interface AiSettings {
+  models: string[];
+  preference: import('../features/ai/modelSettings').AiPreference;
+  configured: boolean;
+  health: import('../features/ai/modelSettings').AiHealth | null;
+}
+
+export const getAiSettings = (signal?: AbortSignal) =>
+  backendRequest<AiSettings>('/api/ai/settings', { signal, cache: 'no-store' });
+export const putAiSettings = (preference: AiSettings['preference'], signal?: AbortSignal) =>
+  backendRequest<AiSettings>('/api/ai/settings', { method: 'PUT', body: JSON.stringify(preference), signal });
+export const getAiHealth = (signal?: AbortSignal) =>
+  backendRequest<Pick<AiSettings, 'health'>>('/api/ai/health', { signal, cache: 'no-store' });
 
 export const ingestPaper = (paperId: string) => backendRequest<IngestionStatus>('/api/papers/ingest', {
   method: 'POST', body: JSON.stringify({ paper_id: paperId }),

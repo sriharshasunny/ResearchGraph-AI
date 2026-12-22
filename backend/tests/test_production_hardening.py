@@ -635,7 +635,8 @@ def test_explicit_ai_smoke_endpoint_is_gated_and_validates_providers():
         assert body["llm"]["available"] is True
         assert body["llm"]["max_tokens"] <= 16
         assert captured_complete_kwargs.get("max_tokens") == 16
-        assert captured_complete_kwargs.get("max_retries") == 0
+        assert captured_complete_kwargs.get("max_retries") == 2
+        assert captured_complete_kwargs.get("timeout") == (10.0, 90.0)
         raw_text = res.text
         assert "SECRET_CANARY_COMPLETION" not in raw_text
         assert "AIza-gemini-secret" not in raw_text
@@ -1246,6 +1247,7 @@ def _make_fake_genai_client(embed_fn, generate_fn):
         (404, "NOT_FOUND", "MODEL_NOT_FOUND", "model_or_endpoint_not_found"),
         (400, "INVALID_ARGUMENT", None, "invalid_config_or_request"),
         (429, "RESOURCE_EXHAUSTED", None, "rate_limit_or_quota"),
+        (429, "RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED", "quota_exhausted"),
         (503, "UNAVAILABLE", None, "provider_unavailable"),
     ],
 )
@@ -1536,3 +1538,129 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
     assert "GEMINI_LLM_MODEL=gemini-3.1-flash-lite" in env_example
     assert "GEMINI_EMBEDDING_MODEL=gemini-embedding-001" in env_example
     assert "GEMINI_EMBEDDING_DIMENSION=768" in env_example
+
+
+def test_llm_smoke_test_uses_90s_default_and_configurable_timeout(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummySmokeTimeoutKey0000000000")
+    monkeypatch.delenv("RG_AI_SMOKE_LLM_TIMEOUT_SECONDS", raising=False)
+
+    captured: list[dict] = []
+
+    def _fake_complete(self, messages, **kwargs):
+        captured.append(dict(kwargs))
+        return "ok"
+
+    monkeypatch.setattr(pipeline.GeminiProvider, "complete", _fake_complete)
+    smoke_default = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+    assert smoke_default["ok"] is True
+    assert smoke_default["llm"]["available"] is True
+    assert captured[-1]["timeout"] == (10.0, 90.0)
+    assert captured[-1]["max_retries"] == 2
+    assert pipeline._resolve_gemini_timeout_ms(captured[-1]["timeout"]) == 90000
+
+    monkeypatch.setenv("RG_AI_SMOKE_LLM_TIMEOUT_SECONDS", "45")
+    smoke_custom = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+    assert smoke_custom["ok"] is True
+    assert captured[-1]["timeout"] == (10.0, 45.0)
+    assert pipeline._resolve_gemini_timeout_ms(captured[-1]["timeout"]) == 45000
+
+    # Non-finite, empty, and invalid values fall back to 90.0 seconds
+    for bad_timeout in ("nan", "inf", "-inf", "not-a-number", ""):
+        monkeypatch.setenv("RG_AI_SMOKE_LLM_TIMEOUT_SECONDS", bad_timeout)
+        smoke_bad = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+        assert smoke_bad["ok"] is True
+        assert captured[-1]["timeout"] == (10.0, 90.0)
+        assert pipeline._resolve_gemini_timeout_ms(captured[-1]["timeout"]) == 90000
+
+    # Minimum timeout of 1 second is preserved
+    monkeypatch.setenv("RG_AI_SMOKE_LLM_TIMEOUT_SECONDS", "0.2")
+    smoke_min = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+    assert smoke_min["ok"] is True
+    assert captured[-1]["timeout"] == (10.0, 1.0)
+    assert pipeline._resolve_gemini_timeout_ms(captured[-1]["timeout"]) == 1000
+
+
+def test_llm_smoke_test_recovers_from_transient_504_deadline_exceeded(monkeypatch):
+    from google.genai import errors as genai_errors
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummySmokeRetry504Key00000000")
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _s: None)
+
+    attempts = {"count": 0}
+
+    def _gen_transient_504(**_kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise genai_errors.APIError(
+                504,
+                {"error": {"code": 504, "status": "DEADLINE_EXCEEDED"}},
+                SimpleNamespace(headers={}),
+            )
+        return SimpleNamespace(text="ok")
+
+    fake_client = _make_fake_genai_client(lambda **_k: None, _gen_transient_504)
+    with patch("google.genai.Client", return_value=fake_client):
+        smoke = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+
+    assert attempts["count"] == 2
+    assert smoke["ok"] is True
+    assert smoke["llm"]["available"] is True
+    assert smoke["llm"]["status_code"] == 200
+    assert smoke["llm"]["category"] == "ok"
+
+
+def test_llm_smoke_test_fails_unavailable_after_persistent_504_retries(monkeypatch):
+    from google.genai import errors as genai_errors
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummySmokePersist504Key000000")
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _s: None)
+
+    attempts = {"count": 0}
+
+    def _gen_always_504(**_kwargs):
+        attempts["count"] += 1
+        raise genai_errors.APIError(
+            504,
+            {"error": {"code": 504, "status": "DEADLINE_EXCEEDED"}},
+            SimpleNamespace(headers={}),
+        )
+
+    fake_client = _make_fake_genai_client(lambda **_k: None, _gen_always_504)
+    with patch("google.genai.Client", return_value=fake_client):
+        smoke = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+
+    # 1 initial attempt + 2 retries = 3 total calls
+    assert attempts["count"] == 3
+    assert smoke["ok"] is False
+    assert smoke["llm"]["available"] is False
+    assert smoke["llm"]["status_code"] == 504
+    assert smoke["llm"]["category"] == "provider_unavailable"
+    assert smoke["llm"]["retryable"] is True
+
+
+def test_llm_smoke_test_does_not_retry_auth_or_permission_errors(monkeypatch):
+    from google.genai import errors as genai_errors
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyDummySmokeAuthErrKey000000000")
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _s: None)
+
+    for status_code, status_name in ((401, "UNAUTHENTICATED"), (403, "PERMISSION_DENIED")):
+        attempts = {"count": 0}
+
+        def _gen_auth_err(**_kwargs):
+            attempts["count"] += 1
+            raise genai_errors.APIError(
+                status_code,
+                {"error": {"code": status_code, "status": status_name}},
+                SimpleNamespace(headers={}),
+            )
+
+        fake_client = _make_fake_genai_client(lambda **_k: None, _gen_auth_err)
+        with patch("google.genai.Client", return_value=fake_client):
+            smoke = pipeline.run_ai_smoke_test(test_embeddings=False, test_llm=True)
+
+        assert attempts["count"] == 1
+        assert smoke["ok"] is False
+        assert smoke["llm"]["available"] is False
+        assert smoke["llm"]["status_code"] == status_code
+        assert smoke["llm"]["retryable"] is False

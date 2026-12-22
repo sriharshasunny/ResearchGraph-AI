@@ -115,6 +115,7 @@ def test_postgres_startup_requires_runtime_state_and_alias_relations(
             return {
                 "runtime_state": state_relation,
                 "runtime_aliases": alias_relation,
+                    "cleanup_receipts": "cleanup_receipts_table",
                 "paper_chunks": "paper_chunks_table",
             }
 
@@ -226,3 +227,41 @@ def test_pipeline_can_read_legacy_sqlite_status_before_alias_table_exists(monkey
     assert status is not None
     assert status["status"] == "ready"
     assert status["paper_id"] == "opaque:paper"
+def test_postgres_alias_cleanup_uses_migration_paper_id_column(monkeypatch):
+    from contextlib import contextmanager
+    from pathlib import Path
+    from backend import postgres_status_store
+
+    schema = Path('supabase/migrations/20261216134926_paper_ingestion_runtime_aliases.sql').read_text()
+    assert 'paper_id text NOT NULL' in schema
+    assert 'canonical_paper_id' not in schema
+    statements = []
+
+    class Cursor:
+        rowcount = 1
+        def __init__(self, row=None):
+            self.row = row
+        def fetchone(self):
+            return self.row if self.row is not None else {'cnt': 0}
+
+    class Transaction:
+        def execute(self, query, params):
+            statements.append((query, params))
+            if query.startswith('SELECT state FROM app_private.paper_ingestion_runtime_state'):
+                return Cursor({'state': {'paper_id': 'paper-a', 'job_id': 'job-a', 'evaluation_cleanup_job_id': 'job-a',
+                                         'evaluation_cleanup_vector_generation_ids': [], 'evaluation_cleanup_graph_generation_ids': []}})
+            if query.startswith('SELECT id, owner_id FROM public.papers') or query.startswith('DELETE FROM public.papers'):
+                return Cursor({'id': 'paper-a', 'owner_id': 'owner-a'})
+            return Cursor()
+
+    @contextmanager
+    def transaction():
+        yield Transaction()
+
+    monkeypatch.setattr(postgres_status_store, 'write_transaction', transaction)
+    result = postgres_status_store.delete_paper_status_and_aliases('owner-a', 'paper-a', expected_job_id='job-a')
+    assert result['aliases_remaining'] == 0
+    alias_queries = [query for query, _ in statements if 'paper_ingestion_runtime_aliases' in query]
+    assert len(alias_queries) == 2
+    assert all('owner_id = ? AND paper_id = ?' in query for query in alias_queries)
+    assert all(params == ('owner-a', 'paper-a') for query, params in statements if 'paper_ingestion_runtime_aliases' in query)

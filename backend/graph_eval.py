@@ -91,6 +91,7 @@ class InMemoryEvalGraphStore:
                 "generation_id": generation_id,
                 "predicate": fact["predicate"],
                 "evidence_text": fact["evidence_text"],
+                "source_kind": fact["source_kind"],
                 "chunk_id": fact.get("chunk_id"),
                 "page": fact.get("page") if fact.get("page") is not None else cmeta.get("page"),
                 "section": fact.get("section") or cmeta.get("section"),

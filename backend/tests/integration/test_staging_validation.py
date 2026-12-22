@@ -597,3 +597,406 @@ def test_live_staging_pgvector_adapter_acceptance(monkeypatch):
         postgres_status_store.close_pool()
         if cleanup_error is not None:
             raise cleanup_error
+
+
+@pytest.mark.skipif(
+    not (has_live_staging_supabase() and os.getenv("TEST_POSTGRES_DSN", "").strip())
+    and not _strict_live_mode(),
+    reason="Live staging Supabase TEST_SUPABASE_* and TEST_POSTGRES_DSN are not configured.",
+)
+def test_live_staging_pgvector_batch_rollback_and_isolation(monkeypatch):
+    """Verify real pgvector batch upsert, rollback, large batch, metadata, and owner isolation."""
+    target = staging_preflight.verify_non_production_staging_target(
+        require_allowlist=True,
+        require_dsn=True,
+    )
+    if not target.get("verified_non_production"):
+        pytest.fail(
+            f"Refusing pgvector batch integration test against an unverified target: {target.get('reason')}"
+        )
+
+    url = os.environ.get("TEST_SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+    jwt_a = os.environ.get("TEST_SUPABASE_USER_A_JWT", "").strip()
+    jwt_b = os.environ.get("TEST_SUPABASE_USER_B_JWT", "").strip()
+    dsn = os.environ.get("TEST_POSTGRES_DSN", "").strip()
+    if not (url.startswith("https://") and key and jwt_a and jwt_b and dsn):
+        pytest.fail(
+            "Incomplete TEST_SUPABASE_* or TEST_POSTGRES_DSN credentials for live pgvector batch test."
+        )
+
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("INGESTION_STATUS_BACKEND", "postgres")
+    monkeypatch.setenv("SUPABASE_URL", url)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", key)
+    monkeypatch.setenv("SUPABASE_DB_URL", dsn)
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "768")
+
+    import hashlib
+    import requests
+    from backend import postgres_status_store, private_assets
+    from backend.auth import AuthenticatedCaller, verify_access_token
+    from backend.identifiers import normalize_doi
+    from backend.postgres_vector_store import PgVectorStoreError, PostgresVectorCollection
+
+    owner_a = str(verify_access_token(jwt_a))
+    owner_b = str(verify_access_token(jwt_b))
+    assert owner_a != owner_b
+    caller_a = AuthenticatedCaller(user_id=owner_a, access_token=jwt_a)
+    caller_b = AuthenticatedCaller(user_id=owner_b, access_token=jwt_b)
+
+    run_tag = uuid.uuid4().hex[:12]
+    paper_id: str | None = None
+    collection = PostgresVectorCollection(
+        embedding_model="gemini-embedding-001",
+        embedding_dimension=768,
+        schema_version="8c3.v1",
+    )
+
+    def _vec(seed_idx: int) -> list[float]:
+        v = [0.0] * 768
+        v[seed_idx % 768] = 1.0
+        return v
+
+    def _meta(pid: str, gen_id: str, gen_seq: int, chunk_id: str, idx: int, *, section: str = "Methods", page: int = 1) -> dict:
+        return {
+            "owner_id": owner_a,
+            "paper_uuid": pid,
+            "paper_id": pid,
+            "generation_id": gen_id,
+            "generation_seq": gen_seq,
+            "chunk_id": chunk_id,
+            "chunk_index": idx,
+            "embedding_model": "gemini-embedding-001",
+            "embedding_dimension": 768,
+            "chunker_version": "section.v1",
+            "content_fingerprint": f"cf-{run_tag}",
+            "text_fingerprint": f"tf-{run_tag}-{idx}",
+            "metadata_fingerprint": f"mf-{run_tag}",
+            "title": f"Live pgvector Batch {run_tag}",
+            "section": section,
+            "page": page,
+        }
+
+    gen_published = f"gen-pub-{run_tag}"
+    gen_failed = f"gen-fail-{run_tag}"
+    gen_large = f"gen-large-{run_tag}"
+    cleanup_error: Exception | None = None
+    try:
+        doi = normalize_doi(f"10.99999/rg-pgv-batch-{run_tag}")
+        created = paper_identity.resolve_or_create_paper(
+            access_token=jwt_a,
+            identifiers=[doi],
+            paper=paper_identity.PaperMetadataInput(
+                title=f"Live pgvector Batch {run_tag}",
+                source_provider="manual_upload",
+            ),
+        )
+        paper_id = str(created.paper_id)
+
+        # 1. Single-row insert + metadata persistence
+        single_id = f"{owner_a}:{paper_id}:{gen_published}:c0"
+        collection.upsert(
+            ids=[single_id],
+            documents=["Initial single-row chunk."],
+            metadatas=[_meta(paper_id, gen_published, 1, "c0", 0, section="Introduction", page=2)],
+            embeddings=[_vec(0)],
+        )
+
+        # 2. Multi-row batch insert + duplicate upsert on c0
+        batch_ids = [
+            single_id,
+            f"{owner_a}:{paper_id}:{gen_published}:c1",
+            f"{owner_a}:{paper_id}:{gen_published}:c2",
+        ]
+        collection.upsert(
+            ids=batch_ids,
+            documents=["Updated c0 chunk.", "Batch chunk c1.", "Batch chunk c2."],
+            metadatas=[
+                _meta(paper_id, gen_published, 1, "c0", 0, section="Introduction", page=2),
+                _meta(paper_id, gen_published, 1, "c1", 1, section="Results", page=4),
+                _meta(paper_id, gen_published, 1, "c2", 2, section="Discussion", page=6),
+            ],
+            embeddings=[_vec(0), _vec(1), _vec(2)],
+        )
+        got_pub = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_published}]},
+            include=["documents", "metadatas"],
+        )
+        assert len(got_pub["ids"]) == 3
+        by_id = dict(zip(got_pub["ids"], zip(got_pub["documents"], got_pub["metadatas"])))
+        assert by_id[single_id][0] == "Updated c0 chunk."
+        assert by_id[single_id][1]["section"] == "Introduction"
+        assert by_id[single_id][1]["page"] == 2
+
+        # 2b. Create an owner-scoped public.paper_assets record and record its publication pointer
+        asset_checksum = hashlib.sha256(f"rg-batch-test-{run_tag}".encode("utf-8")).hexdigest()
+        created_asset = private_assets.create_paper_asset_record(
+            caller_a,
+            paper_id=paper_id,
+            storage_path=private_assets.build_private_storage_path(owner_a, paper_id),
+            file_name=f"batch-{run_tag}.pdf",
+            byte_size=1024,
+            checksum_sha256=asset_checksum,
+            version_number=1,
+            processing_status="uploaded",
+        )
+        promoted_asset = private_assets.update_paper_asset_status(
+            caller_a,
+            created_asset.asset_id,
+            processing_status="indexed",
+            published_generation_id=gen_published,
+            clear_error=True,
+        )
+        assert promoted_asset is not None
+        before_asset = private_assets.get_latest_paper_asset(caller_a, paper_id)
+        assert before_asset is not None
+        assert before_asset.asset_id == created_asset.asset_id
+        assert before_asset.processing_status == "indexed"
+        assert before_asset.published_generation_id == gen_published
+        assert private_assets.get_latest_paper_asset(caller_b, paper_id) is None
+
+        # 3. Invalid row in a batch (dimension mismatch) must fail and leave zero rows for gen_failed
+        with pytest.raises(PgVectorStoreError, match="dimension mismatch"):
+            collection.upsert(
+                ids=[
+                    f"{owner_a}:{paper_id}:{gen_failed}:ok",
+                    f"{owner_a}:{paper_id}:{gen_failed}:bad",
+                ],
+                documents=["Should not commit.", "Invalid dim."],
+                metadatas=[
+                    _meta(paper_id, gen_failed, 2, "ok", 0),
+                    _meta(paper_id, gen_failed, 2, "bad", 1),
+                ],
+                embeddings=[_vec(0), [0.1] * 767],
+            )
+        got_fail = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_failed}]},
+        )
+        assert got_fail["ids"] == []
+
+        # 3b. Genuine PostgreSQL UniqueViolation mid-batch through PostgresVectorCollection.upsert()
+        # Row 0 & Row 1 pass all Python validation and insert into gen_failed.
+        # Row 2 uses a distinct PK (gen_failed, 'dup_record') so ON CONFLICT (owner_id, paper_uuid,
+        # generation_id, chunk_id) does NOT match, but reuses single_id (already owned by
+        # gen_published:c0) which triggers PostgreSQL's UNIQUE constraint on record_id.
+        import psycopg
+
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            collection.upsert(
+                ids=[
+                    f"{owner_a}:{paper_id}:{gen_failed}:ok0",
+                    f"{owner_a}:{paper_id}:{gen_failed}:ok1",
+                    single_id,
+                ],
+                documents=[
+                    "Must roll back row 0.",
+                    "Must roll back row 1.",
+                    "Triggers genuine Postgres UNIQUE(record_id) violation.",
+                ],
+                metadatas=[
+                    _meta(paper_id, gen_failed, 2, "ok0", 0),
+                    _meta(paper_id, gen_failed, 2, "ok1", 1),
+                    _meta(paper_id, gen_failed, 2, "dup_record", 2),
+                ],
+                embeddings=[_vec(0), _vec(1), _vec(2)],
+            )
+        got_constraint_fail = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_failed}]},
+        )
+        assert got_constraint_fail["ids"] == []
+
+        # 3c. Explicit SQL transaction rollback inside write_transaction() using exact migration columns
+        from backend import postgres_status_store as _pg_db
+        with pytest.raises(RuntimeError, match="forced mid-batch rollback"):
+            with _pg_db.write_transaction() as tx:
+                tx.execute(
+                    "INSERT INTO app_private.paper_chunks ("
+                    "owner_id, paper_uuid, generation_id, generation_seq, record_id, chunk_id, "
+                    "chunk_index, content, embedding, embedding_model, embedding_dimension, chunker_version, "
+                    "content_fingerprint, text_fingerprint, metadata_fingerprint, metadata"
+                    ") VALUES ("
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?::extensions.vector, ?, ?, ?, ?, ?, ?, ?::jsonb"
+                    ")",
+                    (
+                        owner_a,
+                        paper_id,
+                        gen_failed,
+                        2,
+                        f"{owner_a}:{paper_id}:{gen_failed}:txrow",
+                        "txrow",
+                        0,
+                        "Should roll back.",
+                        "[" + ",".join(str(x) for x in _vec(0)) + "]",
+                        "gemini-embedding-001",
+                        768,
+                        "section.v1",
+                        f"cf-{run_tag}",
+                        f"tf-{run_tag}-tx",
+                        f"mf-{run_tag}",
+                        '{"section":"Rollback","page":1}',
+                    ),
+                )
+                raise RuntimeError("forced mid-batch rollback")
+        got_tx_fail = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_failed}]},
+        )
+        assert got_tx_fail["ids"] == []
+
+        # 4. Published generation remains completely intact with original content & metadata
+        got_pub_after = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_published}]},
+            include=["documents", "metadatas"],
+        )
+        assert sorted(got_pub_after["ids"]) == sorted(batch_ids)
+        after_by_id = dict(zip(got_pub_after["ids"], zip(got_pub_after["documents"], got_pub_after["metadatas"])))
+        assert after_by_id[single_id][0] == "Updated c0 chunk."
+        assert after_by_id[single_id][1]["section"] == "Introduction"
+        assert after_by_id[single_id][1]["page"] == 2
+
+        # 4b. Verify publication pointer and status on public.paper_assets are unchanged
+        after_asset = private_assets.get_latest_paper_asset(caller_a, paper_id)
+        assert after_asset is not None
+        assert after_asset.asset_id == before_asset.asset_id
+        assert after_asset.published_generation_id == gen_published
+        assert after_asset.published_generation_id != gen_failed
+        assert after_asset.processing_status == before_asset.processing_status == "indexed"
+        assert after_asset.error_message == before_asset.error_message
+        assert private_assets.get_latest_paper_asset(caller_b, paper_id) is None
+
+        # 5. Large batch (60 rows) + two-owner isolation
+        large_n = 60
+        large_ids = [f"{owner_a}:{paper_id}:{gen_large}:l{i}" for i in range(large_n)]
+        collection.upsert(
+            ids=large_ids,
+            documents=[f"Large batch row {i}" for i in range(large_n)],
+            metadatas=[_meta(paper_id, gen_large, 3, f"l{i}", i, section="Appendix", page=(i % 10) + 1) for i in range(large_n)],
+            embeddings=[_vec(i) for i in range(large_n)],
+        )
+        got_large_a = collection.get(
+            where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gen_large}]},
+        )
+        assert len(got_large_a["ids"]) == large_n
+        got_large_b = collection.get(
+            where={"$and": [{"owner_id": owner_b}, {"paper_uuid": paper_id}, {"generation_id": gen_large}]},
+        )
+        assert got_large_b["ids"] == []
+
+        # Clean up test chunks explicitly
+        for gid in (gen_published, gen_large):
+            collection.delete(
+                where={"$and": [{"owner_id": owner_a}, {"paper_uuid": paper_id}, {"generation_id": gid}]}
+            )
+    finally:
+        if paper_id is not None:
+            try:
+                res = requests.delete(
+                    f"{url}/rest/v1/papers",
+                    params={"id": f"eq.{paper_id}"},
+                    headers={
+                        "apikey": key,
+                        "Authorization": f"Bearer {jwt_a}",
+                    },
+                    timeout=10,
+                )
+                if res.status_code not in (200, 204):
+                    raise AssertionError(
+                        f"Cleanup DELETE /rest/v1/papers failed with HTTP {res.status_code}."
+                    )
+            except Exception as exc:
+                cleanup_error = exc
+        postgres_status_store.close_pool()
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+@pytest.mark.skipif(
+    not (
+        has_live_staging_supabase()
+        and bool(
+            (
+                os.getenv("TEST_SUPABASE_SECRET_KEY", "").strip()
+                or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+            )
+        )
+    )
+    and not _strict_live_mode(),
+    reason="Live staging TEST_SUPABASE_* and TEST_SUPABASE_SECRET_KEY are not configured.",
+)
+def test_live_staging_research_activity_write_read_delete_and_isolation(monkeypatch):
+    """Verify real staging activity writes via modern secret key, owner enforcement, and cleanup."""
+    target = staging_preflight.verify_non_production_staging_target(
+        require_allowlist=True,
+        require_dsn=True,
+    )
+    if not target.get("verified_non_production"):
+        pytest.fail(
+            f"Refusing live activity write test against an unverified target: {target.get('reason')}"
+        )
+
+    url = os.environ.get("TEST_SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("TEST_SUPABASE_PUBLISHABLE_KEY", "").strip()
+    jwt_a = os.environ.get("TEST_SUPABASE_USER_A_JWT", "").strip()
+    jwt_b = os.environ.get("TEST_SUPABASE_USER_B_JWT", "").strip()
+    secret_key = (
+        os.environ.get("TEST_SUPABASE_SECRET_KEY", "").strip()
+        or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    )
+    if not (url.startswith("https://") and key and jwt_a and jwt_b and secret_key):
+        pytest.fail(
+            "Incomplete TEST_SUPABASE_* or TEST_SUPABASE_SECRET_KEY credentials for live activity write test."
+        )
+
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("SUPABASE_URL", url)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", key)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", secret_key)
+
+    from backend.auth import AuthenticatedCaller, verify_access_token
+
+    owner_a = str(verify_access_token(jwt_a))
+    owner_b = str(verify_access_token(jwt_b))
+    assert owner_a != owner_b, "Staging test users A and B must be distinct."
+    caller_a = AuthenticatedCaller(user_id=owner_a, access_token=jwt_a)
+    caller_b = AuthenticatedCaller(user_id=owner_b, access_token=jwt_b)
+
+    run_tag = uuid.uuid4().hex[:12]
+    event_id: str | None = None
+    cleanup_error: Exception | None = None
+    try:
+        # Attempt to spoof owner_id=owner_b; record_research_activity must enforce caller_a's owner_id.
+        created = paper_identity.record_research_activity(
+            caller_a,
+            {
+                "owner_id": owner_b,
+                "event_type": "search_executed",
+                "category": "search",
+                "title": f"Staging Activity Verification {run_tag}",
+                "status": "completed",
+                "metadata": {"source": "staging_verification", "run_tag": run_tag},
+                "idempotency_key": f"rg-staging-activity-{run_tag}",
+            },
+        )
+        assert created is not None
+        event_id = str(created["id"])
+        assert created["owner_id"] == owner_a
+        assert created["owner_id"] != owner_b
+
+        # Caller A reads the persisted event through the caller-scoped RLS read path.
+        events_a = paper_identity.list_research_activity(caller_a, limit=50)
+        assert any(str(row.get("id")) == event_id for row in events_a)
+
+        # Caller B must never see Caller A's activity event.
+        events_b = paper_identity.list_research_activity(caller_b, limit=50)
+        assert not any(str(row.get("id")) == event_id for row in events_b)
+    finally:
+        if event_id is not None:
+            try:
+                deleted = paper_identity.delete_research_activity(caller_a, event_id)
+                assert deleted == 1, f"Expected 1 deleted activity event, got {deleted}."
+                remaining_a = paper_identity.list_research_activity(caller_a, limit=50)
+                assert not any(str(row.get("id")) == event_id for row in remaining_a)
+            except Exception as exc:
+                cleanup_error = exc
+        if cleanup_error is not None:
+            raise cleanup_error

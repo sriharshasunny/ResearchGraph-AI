@@ -30,8 +30,9 @@ from urllib.parse import quote, urljoin, urlparse
 import requests
 
 try:
-    from . import status_store
+    from . import ai_models, status_store
 except ImportError:  # Supports backend-root execution: uvicorn main:app
+    import ai_models
     import status_store  # type: ignore[no-redef]
 
 try:
@@ -138,6 +139,12 @@ class PaperNotFound(PipelineError):
 
 class LeaseLostError(PipelineError):
     pass
+
+
+class GraphExtractionResponseError(PipelineError):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 class IngestionAliasConflictError(PipelineError):
@@ -509,7 +516,13 @@ class _LeaseHeartbeat:
         self._thread: threading.Thread | None = None
 
     def _run(self) -> None:
-        while not self._stop.wait(self._interval_seconds):
+        hb_logger = logging.getLogger("researchgraph.ingestion")
+        retry_delay = min(0.05, max(0.01, self._interval_seconds * 0.5))
+        first_tick = True
+        while not self._stop.is_set():
+            if not first_tick and self._stop.wait(self._interval_seconds):
+                return
+            first_tick = False
             try:
                 _renew_lease(
                     self._owner_id,
@@ -517,9 +530,24 @@ class _LeaseHeartbeat:
                     expected_job_id=self._job_id,
                     lease_seconds=self._lease_seconds,
                 )
-            except Exception:
+            except LeaseLostError:
+                hb_logger.warning(
+                    "event=lease_heartbeat_lost paper_id=%s job_id=%s",
+                    self._paper_id,
+                    self._job_id,
+                )
                 self._lost.set()
                 return
+            except Exception as exc:
+                hb_logger.warning(
+                    "event=lease_heartbeat_transient_error paper_id=%s job_id=%s exc=%s",
+                    self._paper_id,
+                    self._job_id,
+                    exc.__class__.__name__,
+                )
+                if self._stop.wait(retry_delay):
+                    return
+                first_tick = True
 
     def ensure_valid(self) -> None:
         if self._lost.is_set():
@@ -991,6 +1019,18 @@ def claim_ingestion_status(
             if existing_canonical and existing_canonical != status_paper_id:
                 raise IngestionAliasConflictError(candidate_key, existing_canonical, status_paper_id)
         if candidates:
+            if any(
+                isinstance(cand, dict)
+                and (
+                    cand.get("retired_for_cleanup_vector_generation_id")
+                    or cand.get("retired_for_cleanup_graph_generation_id")
+                    or cand.get("evaluation_cleanup_job_id")
+                )
+                for _key, cand in candidates
+            ):
+                raise PipelineError(
+                    f"Refusing to claim ingestion for {status_paper_id}: incomplete generation cleanup markers exist."
+                )
             winning_key, winning_raw, consolidated = _consolidate_owner_status_candidates(
                 candidates,
                 primary_key=status_paper_id,
@@ -1490,12 +1530,20 @@ def _arxiv_metadata(value: str) -> dict[str, Any] | None:
     if not arxiv_id:
         return None
     _, input_arxiv_doi = _arxiv_doi_from_value(value)
+    response = None
     try:
         response = _session().get(ARXIV_API, params={"id_list": arxiv_id}, timeout=(5, 30))
         response.raise_for_status()
         root = ET.fromstring(response.text)
     except (requests.RequestException, ET.ParseError) as exc:
         raise PipelineError("arXiv metadata could not be retrieved.") from exc
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
     ns = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
     entry = root.find("a:entry", ns)
     if entry is None or entry.findtext("a:id", default="", namespaces=ns).endswith("/api/errors"):
@@ -2287,6 +2335,10 @@ def _extract_safe_rate_limit_metadata(response: Any) -> dict[str, str]:
             continue
         if _SAFE_RATE_LIMIT_SCALAR_RE.fullmatch(raw_val):
             out[out_key] = raw_val
+        elif out_key == "retry_after":
+            delay = _gemini_retry_hint(raw_val)
+            if delay is not None:
+                out[out_key] = str(delay)
     return out
 
 
@@ -2296,12 +2348,16 @@ def _extract_gemini_error_details(exc: Exception) -> dict[str, Any]:
     status_code = int(status_code_raw) if isinstance(status_code_raw, int) and not isinstance(status_code_raw, bool) else None
     rpc_status: str | None = None
     reason: str | None = None
+    retry_hint: float | None = None
+    hard_quota = False
 
     raw_status = str(getattr(exc, "status", "") or "").strip().upper()
     if raw_status in _ALLOWLISTED_GEMINI_STATUSES:
         rpc_status = raw_status
 
     resp_json = getattr(exc, "response_json", None)
+    if not isinstance(resp_json, dict):
+        resp_json = getattr(exc, "details", None)
     if isinstance(resp_json, dict):
         err_obj = resp_json.get("error")
         if isinstance(err_obj, dict):
@@ -2316,15 +2372,30 @@ def _extract_gemini_error_details(exc: Exception) -> dict[str, Any]:
                     if not isinstance(item, dict):
                         continue
                     item_reason = str(item.get("reason") or "").strip().upper()
-                    if item_reason in _ALLOWLISTED_GEMINI_REASONS:
+                    if reason is None and item_reason in _ALLOWLISTED_GEMINI_REASONS:
                         reason = item_reason
-                        break
+                    detail_type = item.get("@type")
+                    if detail_type == "type.googleapis.com/google.rpc.RetryInfo":
+                        retry_delay = item.get("retryDelay")
+                        if isinstance(retry_delay, str) and re.fullmatch(r"\d{1,10}(?:\.\d{1,9})?s", retry_delay):
+                            retry_hint = float(retry_delay[:-1])
+                    if detail_type == "type.googleapis.com/google.rpc.QuotaFailure":
+                        violations = item.get("violations")
+                        for violation in violations if isinstance(violations, list) else []:
+                            if isinstance(violation, dict):
+                                quota_id = violation.get("quotaId")
+                                hard_quota |= (violation.get("quotaValue") in (0, "0") or
+                                               isinstance(quota_id, str) and "perday" in quota_id.casefold())
 
     rate_meta = _extract_safe_rate_limit_metadata(getattr(exc, "response", None))
+    if retry_hint is not None:
+        header_hint = _gemini_retry_hint(rate_meta.get("retry_after")) or 0.0
+        rate_meta["retry_after"] = str(max(retry_hint, header_hint))
     return {
         "status_code": status_code,
         "rpc_status": rpc_status,
         "reason": reason,
+        "hard_quota": hard_quota,
         "rate_limit_metadata": rate_meta,
     }
 
@@ -2397,14 +2468,15 @@ def _classify_gemini_api_error(exc: Exception, operation: str) -> AIProviderRequ
             retryable=False,
         )
     if status_code == 429 or rpc_status == "RESOURCE_EXHAUSTED":
+        quota_exhausted = reason == "QUOTA_EXCEEDED" or details["hard_quota"]
         return AIProviderRequestError(
             f"Gemini API rate limit or quota exceeded (HTTP {status_code or 429}: {reason or rpc_status or 'RESOURCE_EXHAUSTED'}).",
             status_code=status_code or 429,
-            category="rate_limit_or_quota",
-            error_code=reason or rpc_status or "RESOURCE_EXHAUSTED",
+            category="quota_exhausted" if quota_exhausted else "rate_limit_or_quota",
+            error_code="QUOTA_EXCEEDED" if quota_exhausted else reason or rpc_status or "RESOURCE_EXHAUSTED",
             error_type=rpc_status or "RESOURCE_EXHAUSTED",
             rate_limit_metadata=rate_meta,
-            retryable=True,
+            retryable=not quota_exhausted,
         )
     if status_code in (400, 422) or rpc_status == "INVALID_ARGUMENT":
         return AIProviderRequestError(
@@ -2444,6 +2516,22 @@ def _classify_gemini_api_error(exc: Exception, operation: str) -> AIProviderRequ
     )
 
 
+def _gemini_retry_hint(raw: str | None) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        delay = float(raw)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return delay if math.isfinite(delay) and delay >= 0 else None
+
+
 def _resolve_gemini_timeout_ms(timeout: tuple[float, float] | float | None) -> int:
     if timeout is None:
         seconds = 90.0
@@ -2462,7 +2550,9 @@ class GeminiProvider:
         self.key_source = "GEMINI_API_KEY" if self.api_key else "missing"
         self.model = os.getenv("GEMINI_EMBEDDING_MODEL", "").strip() or DEFAULT_GEMINI_EMBEDDING_MODEL
         self.dimension = _configured_embedding_dimension(self.model)
-        self.chat_model = os.getenv("GEMINI_LLM_MODEL", "").strip() or DEFAULT_GEMINI_LLM_MODEL
+        configured = ai_models.models()
+        self.chat_model = (configured[0] if configured else
+                           os.getenv("GEMINI_LLM_MODEL", "").strip() or DEFAULT_GEMINI_LLM_MODEL)
 
     def _run_with_retry(
         self,
@@ -2473,6 +2563,9 @@ class GeminiProvider:
         max_retries: int | None = None,
         timeout: tuple[float, float] | float | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
+        embedding_tokens: int = 0,
+        deadline: float | None = None,
+        on_retry: Callable[[], None] | None = None,
     ) -> Any:
         if not self.api_key:
             raise AIProviderRequestError(
@@ -2492,38 +2585,74 @@ class GeminiProvider:
                 retryable=False,
             ) from exc
 
-        retries = max(0, int(os.getenv("RAG_AI_MAX_RETRIES", "2") if max_retries is None else max_retries))
+        retries = (ai_models.limit("RAG_AI_MAX_RETRIES", 3, maximum=8)
+                   if max_retries is None else max(0, min(8, max_retries)))
         timeout_ms = _resolve_gemini_timeout_ms(timeout)
         sleeper = sleep_fn or time.sleep
-        last_err: AIProviderRequestError | None = None
+        deadline = deadline if deadline is not None else time.monotonic() + ai_models.limit(
+            "GEMINI_MAX_RETRY_SECONDS", 120, minimum=1, maximum=600,
+        )
+        deployed = os.getenv("APP_ENV", "").strip().lower() in {"production", "staging", "prod"}
+        embedding = operation == "embed_content"
+        budget = ai_models.embedding_budget if embedding else ai_models.text_budget
+        rpm = ai_models.limit("GEMINI_EMBED_RPM" if embedding else "GEMINI_TEXT_RPM", 5 if deployed else 0)
+        tpm = ai_models.embedding_tpm() if embedding else 0
+        budget_deadline = min(deadline, time.monotonic() + ai_models.limit(
+            "GEMINI_BUDGET_WAIT_SECONDS", 65 if deployed else 0, maximum=120,
+        ))
 
+        last_error: AIProviderRequestError | None = None
         for attempt in range(retries + 1):
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    if last_error is not None:
+                        raise last_error
+                    raise AIProviderRequestError("Gemini request time budget exhausted.", category="connection_or_timeout")
+                wait = budget.reserve(rpm, tpm, embedding_tokens)
+                if not wait:
+                    break
+                if now + wait >= budget_deadline:
+                    if last_error is not None:
+                        raise last_error
+                    raise AIProviderRequestError("Gemini request budget reached. Try again shortly.",
+                        category="local_rate_limit", status_code=429)
+                if on_retry:
+                    on_retry()
+                # Real time must advance before attempting another reservation.
+                time.sleep(wait)
+            remaining_ms = int((deadline - now) * 1000)
+            if remaining_ms <= 0:
+                if last_error is not None:
+                    raise last_error
+                raise AIProviderRequestError("Gemini request time budget exhausted.", category="connection_or_timeout")
             try:
+                attempt_timeout_ms = min(timeout_ms, remaining_ms)
                 with genai.Client(
                     api_key=self.api_key,
-                    http_options=types.HttpOptions(timeout=timeout_ms),
+                    http_options=types.HttpOptions(timeout=attempt_timeout_ms),
                 ) as client:
-                    return fn(client, types, timeout_ms)
+                    return fn(client, types, attempt_timeout_ms)
             except Exception as exc:
                 mapped = _classify_gemini_api_error(exc, operation)
-                last_err = mapped
                 if mapped.retryable and attempt < retries:
-                    retry_after_raw = mapped.rate_limit_metadata.get("retry_after")
-                    try:
-                        retry_after = min(5.0, max(0.05, float(retry_after_raw))) if retry_after_raw else None
-                    except (TypeError, ValueError):
-                        retry_after = None
-                    delay = (
-                        retry_after
-                        if retry_after is not None
-                        else min(5.0, (0.25 * (2 ** attempt)) + random.uniform(0.02, 0.15))
-                    )
-                    sleeper(delay)
-                    continue
+                    hint = _gemini_retry_hint(mapped.rate_limit_metadata.get("retry_after"))
+                    if mapped.category == "provider_unavailable":
+                        # Brief sub-second retries are unlikely to outlast a provider outage.
+                        backoff = min(20.0, 2.0 * (2 ** attempt) * random.uniform(1.0, 1.25))
+                        delay = max(backoff, hint or 0.0)
+                    else:
+                        delay = max(0.05, hint) if hint is not None else min(
+                            5.0, 0.25 * (2 ** attempt) + random.uniform(0.02, 0.15)
+                        )
+                    if time.monotonic() + delay < deadline:
+                        last_error = mapped
+                        last_error.__cause__ = exc
+                        if on_retry:
+                            on_retry()
+                        sleeper(delay)
+                        continue
                 raise mapped from exc
-
-        assert last_err is not None
-        raise last_err
 
     def embed(
         self,
@@ -2551,9 +2680,28 @@ class GeminiProvider:
         if isinstance(target_dim, bool) or not isinstance(target_dim, int) or target_dim <= 0:
             raise PipelineError("Embedding dimension must be a positive integer.")
 
+        # UTF-8 bytes are a deliberately high input estimate. Preserve input
+        # boundaries and split batches instead of truncating text to fit TPM.
+        budget = ai_models.embedding_tpm()
+        costs = [len(text.encode("utf-8")) for text in texts]
+        if budget and any(cost > budget for cost in costs):
+            raise AIProviderRequestError(
+                "An embedding input exceeds the configured token budget.",
+                category="local_rate_limit", status_code=429,
+            )
+
         all_vectors: list[list[float]] = []
-        for start in range(0, len(texts), bsize):
-            batch = texts[start : start + bsize]
+        start = 0
+        while start < len(texts):
+            end = start
+            tokens = 0
+            while end < min(start + bsize, len(texts)):
+                if budget and tokens + costs[end] > budget:
+                    break
+                tokens += costs[end]
+                end += 1
+            batch = texts[start:end]
+            start = end
 
             def _do_embed(client: Any, types_mod: Any, timeout_ms: int) -> Any:
                 cfg = types_mod.EmbedContentConfig(
@@ -2574,6 +2722,7 @@ class GeminiProvider:
                 max_retries=max_retries,
                 timeout=timeout,
                 sleep_fn=sleep_fn,
+                embedding_tokens=tokens,
             )
             raw_embeddings = getattr(response, "embeddings", None)
             if not isinstance(raw_embeddings, list) or len(raw_embeddings) != len(batch):
@@ -2649,7 +2798,7 @@ class GeminiProvider:
                 default_cap = 2048
             resolved_max_tokens = min(8192, max(1, default_cap))
 
-        def _do_complete(client: Any, types_mod: Any, timeout_ms: int) -> Any:
+        def _do_complete(client: Any, types_mod: Any, timeout_ms: int, model: str) -> Any:
             contents = [
                 types_mod.Content(role=role, parts=[types_mod.Part.from_text(text=text)])
                 for role, text in convo_messages
@@ -2665,27 +2814,47 @@ class GeminiProvider:
                 cfg_kwargs["response_mime_type"] = "application/json"
             cfg = types_mod.GenerateContentConfig(**cfg_kwargs)
             return client.models.generate_content(
-                model=self.chat_model,
+                model=model,
                 contents=contents,
                 config=cfg,
             )
 
-        response = self._run_with_retry(
-            operation="generate_content",
-            fn=_do_complete,
-            configuration_error="GEMINI_API_KEY is required for grounded answer generation.",
-            max_retries=max_retries,
-            timeout=timeout,
-            sleep_fn=sleep_fn,
-        )
-        raw_text = getattr(response, "text", None)
-        if not isinstance(raw_text, str) or not raw_text.strip():
-            raise AIProviderRequestError(
-                "Gemini provider returned an empty completion.",
-                status_code=None,
-                category="empty_response",
-            )
-        return raw_text
+        routing = ai_models.route.get()
+        candidates = routing.candidates if routing else (self.chat_model,)
+        deadline = time.monotonic() + ai_models.limit("GEMINI_MAX_RETRY_SECONDS", 120, minimum=1, maximum=600)
+        for index, model in enumerate(candidates):
+            try:
+                response = self._run_with_retry(
+                    operation="generate_content",
+                    fn=lambda client, types, ms: _do_complete(client, types, ms, model),
+                    configuration_error="GEMINI_API_KEY is required for grounded answer generation.",
+                    max_retries=max_retries, timeout=timeout, sleep_fn=sleep_fn, deadline=deadline,
+                    on_retry=(lambda: routing.record("retrying", model)) if routing else None,
+                )
+                raw_text = getattr(response, "text", None)
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise AIProviderRequestError("Gemini returned an empty completion.", category="empty_response")
+            except AIProviderRequestError as exc:
+                recoverable = exc.retryable and exc.category in {"rate_limit_or_quota", "provider_unavailable"} and (
+                    exc.status_code in {429, 503} or exc.error_type in {"RESOURCE_EXHAUSTED", "UNAVAILABLE"}
+                )
+                can_switch = routing and routing.fallback and recoverable and index + 1 < len(candidates)
+                hint = _gemini_retry_hint(exc.rate_limit_metadata.get("retry_after")) or 0.0
+                if can_switch and time.monotonic() + hint < deadline:
+                    routing.record("retrying", candidates[index + 1])
+                    if hint:
+                        (sleep_fn or time.sleep)(hint)
+                    continue
+                if routing:
+                    routing.record(
+                        "rate_limited" if exc.status_code == 429 else "temporarily_unavailable",
+                        model, no_alternative=bool(recoverable and index + 1 == len(candidates)),
+                    )
+                raise
+            if routing:
+                routing.record("available", model, fallback_used=index > 0)
+            return raw_text
+        raise PipelineError("No Gemini text model is configured.")
 
 
 def _validate_chroma_collection_compatibility(
@@ -3052,9 +3221,11 @@ def _extract_graph_batch(
     try:
         extracted = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise PipelineError("The graph extractor did not return valid JSON; graph indexing was not completed.") from exc
+        raise GraphExtractionResponseError(
+            "graph_response_invalid_json", "The graph extractor did not return valid JSON; graph indexing was not completed."
+        ) from exc
     if not isinstance(extracted, dict) or not isinstance(extracted.get("entities"), list) or not isinstance(extracted.get("relationships"), list):
-        raise PipelineError("The graph extractor response did not match the expected schema.")
+        raise GraphExtractionResponseError("graph_response_invalid_schema", "The graph extractor response did not match the expected schema.")
     return extracted
 
 
@@ -3200,7 +3371,7 @@ def extract_graph_with_diagnostics(
     if _has_gemini_api_key() and chunks:
         max_chunks = max(1, min(int(os.getenv("RAG_GRAPH_MAX_CHUNKS", "32")), 64))
         batch_size = max(1, min(int(os.getenv("RAG_GRAPH_EXTRACT_BATCH_SIZE", "8")), 18))
-        max_workers = max(1, min(int(os.getenv("RAG_GRAPH_MAX_WORKERS", "3")), 4))
+        max_workers = ai_models.limit("RAG_GRAPH_MAX_WORKERS", 1, minimum=1, maximum=4)
 
         chunk_by_id: dict[str, dict[str, Any]] = {}
         excerpts: list[dict[str, Any]] = []
@@ -3499,11 +3670,12 @@ def _normalize_graph_facts(
         evidence_hash = hashlib.sha256(evidence_text.encode("utf-8")).hexdigest()
         raw_chunk_id = _clean_optional_str(rel.get("chunk_id"))
         explicit_kind = _clean_optional_str(rel.get("source_kind"))
-        if explicit_kind == "chunk" or (explicit_kind is None and raw_chunk_id and raw_chunk_id in chunk_ids_present):
+        if explicit_kind == "chunk" and raw_chunk_id in chunk_ids_present:
             source_kind = "chunk"
-        else:
+        elif explicit_kind == "metadata" and not raw_chunk_id:
             source_kind = "metadata"
-            raw_chunk_id = None if explicit_kind == "metadata" else raw_chunk_id
+        else:
+            continue
         cid_for_tuple = raw_chunk_id or ""
         conf_str = f"{_coerce_confidence(rel.get('confidence'), default=1.0 if source_kind == 'metadata' else 0.85):.4f}"
         fact_tuple = (
@@ -4415,6 +4587,7 @@ def _publish_vector_generation(
         current.update({
             "vector_generation_seq": max(_extract_vector_snapshot_seq(current), generation_seq),
             "vector_generation_id": generation_id,
+            "vector_generation_job_id": expected_job_id,
             "vector_ready": True,
             "vector_text_fingerprint": fingerprints["vector_text_fingerprint"],
             "vector_metadata_fingerprint": fingerprints["vector_metadata_fingerprint"],
@@ -4471,6 +4644,7 @@ def _publish_graph_generation(
         current.update({
             "graph_generation_seq": max(_extract_graph_snapshot_seq(current), generation_seq),
             "graph_generation_id": generation_id,
+            "graph_generation_job_id": expected_job_id,
             "source_vector_generation_id": active_vgen,
             "graph_content_fingerprint": graph_content_fingerprint,
             "graph_extraction_version": extraction_version,
@@ -4873,9 +5047,15 @@ def _reconcile_domain_generations(
     delete_remote_fn: Callable[[str], None],
     grace_seconds: float | None = None,
     before_delete_cb: Callable[[str], Any] | None = None,
+    target_generation_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     legacy_grace = _configured_legacy_grace_seconds()
     reclaim_grace = _configured_reclaim_grace_seconds(grace_seconds)
+    target_allowlist = (
+        {str(g).strip() for g in target_generation_ids if str(g).strip()}
+        if target_generation_ids is not None
+        else None
+    )
 
     snapshot = get_ingestion_status(owner_id, paper_uuid)
     now_utc = _utc_now()
@@ -4886,6 +5066,9 @@ def _reconcile_domain_generations(
     candidates: list[str] = []
     skipped: list[str] = []
     for gid, gseq in sorted(discovered.items(), key=lambda item: (item[1] or 0, item[0])):
+        if target_allowlist is not None and gid not in target_allowlist:
+            protected.add(gid)
+            continue
         if gid in protected:
             continue
         if gseq is not None and gseq > snapshot_seq:
@@ -4910,6 +5093,38 @@ def _reconcile_domain_generations(
     post_scan = list_remote_fn()
     fresh_status = get_ingestion_status(owner_id, paper_uuid)
     fresh_protected = _protected_generations_for_domain(fresh_status, domain, _utc_now(), legacy_grace)
+    spec = _GENERATION_DOMAIN_CONFIG[domain]
+    reclaimable_entries = (
+        list((fresh_status or {}).get(spec["reclaimable_list_field"]) or [])
+        if isinstance(fresh_status, dict)
+        else []
+    )
+    reclaimable_ids = {
+        str(e.get("generation_id") or "").strip()
+        for e in reclaimable_entries
+        if isinstance(e, dict) and str(e.get("generation_id") or "").strip()
+    }
+    retired_marker_field = (
+        "retired_for_cleanup_vector_generation_id"
+        if domain == "vector"
+        else "retired_for_cleanup_graph_generation_id"
+    )
+    retired_marker_id = (
+        str((fresh_status or {}).get(retired_marker_field) or "").strip()
+        if isinstance(fresh_status, dict)
+        else ""
+    )
+    already_reclaimed: list[str] = []
+    if target_allowlist is not None:
+        for gid in sorted(target_allowlist):
+            if (
+                gid not in discovered
+                and gid not in post_scan
+                and gid not in deleted
+                and gid not in fresh_protected
+                and (gid in reclaimable_ids or gid == retired_marker_id)
+            ):
+                already_reclaimed.append(gid)
     pruned = _finalize_reclaimable_generation_tracking(
         owner_id,
         paper_uuid,
@@ -4925,10 +5140,227 @@ def _reconcile_domain_generations(
         "discovered_generations": sorted(discovered.keys()),
         "protected_generations": sorted(protected),
         "deleted_generations": deleted,
+        "already_reclaimed_generations": already_reclaimed,
         "skipped_generations": skipped,
         "remaining_generations": sorted(post_scan.keys()),
         "pruned_reclaimable_generations": pruned,
     }
+
+
+def retire_paper_generations(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_vector_generation_id: str,
+    expected_graph_generation_id: str,
+) -> dict[str, Any]:
+    """Safely retire an exact pair of published vector and graph generations for one owner/paper.
+
+    Preserves generation sequence counters, records the retired IDs in the
+    reclaimable tracking lists, clears published pointers/readiness flags, and
+    refuses to modify the row if either published pointer has changed.
+    """
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    exp_vec = str(expected_vector_generation_id or "").strip()
+    exp_graph = str(expected_graph_generation_id or "").strip()
+    if not exp_vec or not exp_graph:
+        raise PipelineError("expected_vector_generation_id and expected_graph_generation_id are required.")
+
+    now_iso = _utc_now().isoformat()
+    with status_store.write_transaction(_status_db(), _ensure_status_schema) as conn:
+        if hasattr(conn, "lock_keys"):
+            conn.lock_keys(owner_id, [paper_uuid])
+        found = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_uuid),
+        ).fetchone()
+        if found is None:
+            raise PipelineError(f"Ingestion status not found for paper {paper_uuid}.")
+        raw_data = found["data"] if isinstance(found, dict) else found[0]
+        row = json.loads(raw_data) if isinstance(raw_data, str) else dict(raw_data)
+        current_vec = str(row.get("vector_generation_id") or "").strip()
+        current_graph = str(row.get("graph_generation_id") or "").strip()
+        reclaimable_vecs = list(row.get("reclaimable_vector_generations") or [])
+        reclaimable_graphs = list(row.get("reclaimable_graph_generations") or [])
+        vec_already_reclaimable = any(
+            isinstance(e, dict) and e.get("generation_id") == exp_vec for e in reclaimable_vecs
+        )
+        graph_already_reclaimable = any(
+            isinstance(e, dict) and e.get("generation_id") == exp_graph for e in reclaimable_graphs
+        )
+        has_pending_conflict = bool(
+            row.get("active_pending_vector_generation_id")
+            or row.get("active_pending_graph_generation_id")
+            or row.get("pending_vector_generations")
+            or row.get("pending_graph_generations")
+        )
+        if has_pending_conflict:
+            raise PipelineError(
+                f"Refusing to retire generations for {paper_uuid}: active or pending generation conflict exists."
+            )
+        vec_evidenced = vec_already_reclaimable or (
+            str(row.get("retired_for_cleanup_vector_generation_id") or "").strip() == exp_vec
+        )
+        graph_evidenced = graph_already_reclaimable or (
+            str(row.get("retired_for_cleanup_graph_generation_id") or "").strip() == exp_graph
+        )
+        if not current_vec and not current_graph:
+            if vec_evidenced and graph_evidenced:
+                return {
+                    "owner_id": owner_id,
+                    "paper_uuid": paper_uuid,
+                    "retired_vector_generation_id": exp_vec,
+                    "retired_graph_generation_id": exp_graph,
+                    "already_retired": True,
+                }
+            raise PipelineError(
+                f"Refusing idempotent retirement for {paper_uuid}: expected generations are not both evidenced as retired."
+            )
+        if current_vec != exp_vec:
+            raise PipelineError(
+                f"Refusing to retire vector generation: expected {exp_vec!r}, found {current_vec!r}."
+            )
+        if current_graph != exp_graph:
+            raise PipelineError(
+                f"Refusing to retire graph generation: expected {exp_graph!r}, found {current_graph!r}."
+            )
+
+        if not vec_already_reclaimable:
+            reclaimable_vecs.append({"generation_id": exp_vec, "retired_at": now_iso})
+        if not graph_already_reclaimable:
+            reclaimable_graphs.append({"generation_id": exp_graph, "retired_at": now_iso})
+
+        updated = {
+            **row,
+            "vector_generation_id": None,
+            "graph_generation_id": None,
+            "source_vector_generation_id": None,
+            "vector_ready": False,
+            "graph_ready": False,
+            "retired_for_cleanup_vector_generation_id": exp_vec,
+            "retired_for_cleanup_graph_generation_id": exp_graph,
+            "reclaimable_vector_generations": reclaimable_vecs,
+            "reclaimable_graph_generations": reclaimable_graphs,
+            "updated_at": now_iso,
+        }
+        _write_status_row_tx(conn, owner_id, paper_uuid, updated)
+    return {
+        "owner_id": owner_id,
+        "paper_uuid": paper_uuid,
+        "retired_vector_generation_id": exp_vec,
+        "retired_graph_generation_id": exp_graph,
+    }
+
+
+def retire_evaluation_generations(
+    owner_id: str,
+    paper_uuid: str,
+    *,
+    expected_job_id: str,
+    expected_vector_generation_id: str = "",
+    expected_graph_generation_id: str = "",
+) -> dict[str, list[str]]:
+    """Atomically fence and retire only generations proven to belong to one job."""
+    owner_id = _require_owner_id(owner_id)
+    paper_uuid = _require_canonical_paper_uuid(paper_uuid)
+    job_id = str(expected_job_id or "").strip()
+    if not job_id:
+        raise PipelineError("Evaluation cleanup requires its recorded job ID.")
+    expected = {
+        "vector": str(expected_vector_generation_id or "").strip(),
+        "graph": str(expected_graph_generation_id or "").strip(),
+    }
+    with _status_write_tx() as conn:
+        if hasattr(conn, "lock_keys"):
+            conn.lock_keys(owner_id, [paper_uuid])
+        row = conn.execute(
+            "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
+            (owner_id, paper_uuid),
+        ).fetchone()
+        if not row:
+            raise PipelineError("Evaluation ingestion status is missing.")
+        raw = row["data"] if isinstance(row, dict) else row[0]
+        current = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        if current.get("paper_id") != paper_uuid or current.get("job_id") != job_id:
+            raise PipelineError("Evaluation paper or job does not match authoritative status.")
+        if current.get("owner_id") not in (None, owner_id):
+            raise PipelineError("Evaluation owner does not match authoritative status.")
+        if _is_row_active(current, _utc_now(), _configured_legacy_grace_seconds()):
+            raise PipelineError("Evaluation ingestion is still active; cleanup must wait.")
+        cleanup_job = _clean_optional_str(current.get("evaluation_cleanup_job_id"))
+        if cleanup_job and cleanup_job != job_id:
+            raise PipelineError("Evaluation cleanup belongs to another job.")
+
+        result: dict[str, list[str]] = {}
+        changes: dict[str, list[dict[str, Any]]] = {}
+        for domain, cfg in _GENERATION_DOMAIN_CONFIG.items():
+            pub = _clean_optional_str(current.get(cfg["pub_id_field"]))
+            pub_job = _clean_optional_str(current.get(f"{domain}_generation_job_id"))
+            pending = current.get(cfg["pending_list_field"]) or []
+            reclaimable = current.get(cfg["reclaimable_list_field"]) or []
+            active = _clean_optional_str(current.get(cfg["active_pending_field"]))
+            if not isinstance(pending, list) or not isinstance(reclaimable, list):
+                raise PipelineError("Malformed generation tracking in evaluation status.")
+            if pub and pub_job != job_id:
+                raise PipelineError("Published generation ownership is unproven.")
+            pending_ids: list[str] = []
+            for entry in pending:
+                if not isinstance(entry, dict) or entry.get("job_id") != job_id:
+                    raise PipelineError("Pending generation belongs to another job.")
+                gid = _clean_optional_str(entry.get("generation_id"))
+                if not gid or gid in pending_ids:
+                    raise PipelineError("Invalid pending generation identity.")
+                pending_ids.append(gid)
+            if active and active not in pending_ids:
+                raise PipelineError("Active pending generation ownership is unproven.")
+            retired_ids = [
+                _clean_optional_str(e.get("generation_id"))
+                for e in reclaimable if isinstance(e, dict) and e.get("job_id") == job_id
+            ]
+            cleanup_ids = current.get(f"evaluation_cleanup_{domain}_generation_ids") or []
+            if not isinstance(cleanup_ids, list) or (cleanup_ids and cleanup_job != job_id):
+                raise PipelineError("Evaluation cleanup tracking is inconsistent.")
+            if any(not isinstance(g, str) or not g.strip() for g in cleanup_ids):
+                raise PipelineError("Invalid evaluation cleanup generation identity.")
+            ids = list(dict.fromkeys(g for g in [pub, *pending_ids, *retired_ids, *cleanup_ids] if g))
+            if expected[domain] and expected[domain] not in ids:
+                raise PipelineError("Recorded evaluation generation differs from status.")
+            if pub and expected[domain] and pub != expected[domain]:
+                raise PipelineError("Published generation changed since evaluation.")
+            result[domain] = ids
+            existing = {
+                _clean_optional_str(e.get("generation_id"))
+                for e in reclaimable if isinstance(e, dict)
+            }
+            if any(
+                isinstance(e, dict) and _clean_optional_str(e.get("generation_id")) in ids
+                and e.get("job_id") != job_id
+                for e in reclaimable
+            ):
+                raise PipelineError("Generation is tracked by another job.")
+            changes[domain] = list(reclaimable)
+            for gid in ids:
+                if gid not in existing:
+                    changes[domain].append({
+                        "generation_id": gid, "job_id": job_id,
+                        "retired_at": _format_utc(_utc_now()), "verified_empty_passes": 0,
+                    })
+
+        for domain, cfg in _GENERATION_DOMAIN_CONFIG.items():
+            current[cfg["pub_id_field"]] = None
+            current[f"{domain}_generation_job_id"] = None
+            current[cfg["active_pending_field"]] = None
+            current[cfg["pending_list_field"]] = []
+            current[cfg["reclaimable_list_field"]] = changes[domain]
+            current[f"evaluation_cleanup_{domain}_generation_ids"] = result[domain]
+        current["evaluation_cleanup_job_id"] = job_id
+        current["vector_ready"] = False
+        current["graph_ready"] = False
+        current["source_vector_generation_id"] = None
+        current["updated_at"] = _format_utc(_utc_now())
+        _write_status_row_tx(conn, owner_id, paper_uuid, current)
+    return result
 
 
 def reconcile_vector_generations(
@@ -4939,6 +5371,7 @@ def reconcile_vector_generations(
     grace_seconds: float | None = None,
     page_size: int = 200,
     before_delete_cb: Callable[[str], Any] | None = None,
+    target_generation_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Discover and idempotently reclaim unprotected ChromaDB vector generations for one paper."""
     owner_id = _require_owner_id(owner_id)
@@ -4952,6 +5385,7 @@ def reconcile_vector_generations(
         delete_remote_fn=lambda gid: _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, gid),
         grace_seconds=grace_seconds,
         before_delete_cb=before_delete_cb,
+        target_generation_ids=target_generation_ids,
     )
 
 
@@ -4962,6 +5396,7 @@ def reconcile_graph_generations(
     driver: Any | None = None,
     grace_seconds: float | None = None,
     before_delete_cb: Callable[[str], Any] | None = None,
+    target_generation_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Discover and idempotently reclaim unprotected Neo4j graph generations for one paper."""
     owner_id = _require_owner_id(owner_id)
@@ -4977,6 +5412,7 @@ def reconcile_graph_generations(
             delete_remote_fn=lambda gid: _delete_graph_generation_in_neo4j(active_driver, owner_id, paper_uuid, gid),
             grace_seconds=grace_seconds,
             before_delete_cb=before_delete_cb,
+            target_generation_ids=target_generation_ids,
         )
     finally:
         if owns_driver:
@@ -5177,6 +5613,7 @@ def _index_chunks(
     embeddings_override: Sequence[Sequence[float]] | None = None,
     collection: Any | None = None,
     heartbeat_cb: Callable[[], Any] | None = None,
+    expected_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Embed (unless verified embeddings_override supplied) and upsert canonical generation chunks."""
     owner_id = _require_owner_id(owner_id)
@@ -5271,12 +5708,17 @@ def _index_chunks(
             )
         if heartbeat_cb is not None:
             heartbeat_cb()
-        coll.upsert(
-            ids=record_ids,
-            documents=[chunk["text"] for chunk in batch],
-            metadatas=metadatas,
-            embeddings=vectors,
-        )
+        upsert_kwargs = {
+            "ids": record_ids,
+            "documents": [chunk["text"] for chunk in batch],
+            "metadatas": metadatas,
+            "embeddings": vectors,
+        }
+        fenced_upsert = getattr(coll, "upsert_for_job", None)
+        if expected_job_id and callable(fenced_upsert):
+            fenced_upsert(expected_job_id=expected_job_id, **upsert_kwargs)
+        else:
+            coll.upsert(**upsert_kwargs)
     return {
         "generation_id": clean_gen_id,
         "generation_seq": resolved_seq,
@@ -5298,6 +5740,7 @@ def _execute_canonical_vector_stage(
     lease_seconds: float,
     heartbeat_cb: Callable[[], Any] | None,
     force_rebuild: bool = False,
+    on_published: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run CoW vector stage: exact reuse, verified zero-reembed metadata copy, or full build."""
     active_chunker = _configured_chunker_version()
@@ -5344,6 +5787,8 @@ def _execute_canonical_vector_stage(
             generation_id=published_vgen,
             expected_chunk_count=len(ordered_chunks),
         ):
+            if on_published is not None:
+                on_published()
             return ordered_chunks
 
     embeddings_override: list[list[float]] | None = None
@@ -5377,6 +5822,7 @@ def _execute_canonical_vector_stage(
                 embeddings_override=embeddings_override,
                 collection=coll,
                 heartbeat_cb=heartbeat_cb,
+                expected_job_id=job_id,
             )
             _, retired_now = _publish_vector_generation(
                 owner_id,
@@ -5392,6 +5838,8 @@ def _execute_canonical_vector_stage(
                 provider_metadata=provider_metadata,
                 lease_seconds=lease_seconds,
             )
+            if on_published is not None:
+                on_published()
             for old_gen in retired_now:
                 if _pre_delete_vector_recheck(owner_id, paper_uuid, old_gen):
                     _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, old_gen)
@@ -5422,6 +5870,7 @@ def _execute_canonical_vector_stage(
         embedding_dimension=active_dim,
         collection=coll,
         heartbeat_cb=heartbeat_cb,
+        expected_job_id=job_id,
     )
     _, retired_now = _publish_vector_generation(
         owner_id,
@@ -5437,6 +5886,8 @@ def _execute_canonical_vector_stage(
         provider_metadata=provider_metadata,
         lease_seconds=lease_seconds,
     )
+    if on_published is not None:
+        on_published()
     for old_gen in retired_now:
         if _pre_delete_vector_recheck(owner_id, paper_uuid, old_gen):
             _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, old_gen)
@@ -5485,6 +5936,7 @@ def _execute_canonical_graph_stage(
     lease_seconds: float,
     heartbeat_cb: Callable[[], Any] | None,
     force_rebuild: bool = False,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run canonical CoW graph stage: causal fingerprint check, reuse, or transactional publish."""
     ext_ver = _configured_graph_extraction_version()
@@ -5500,6 +5952,8 @@ def _execute_canonical_graph_stage(
         graph_schema_version=schema_ver,
         sorted_fact_tuples=sorted_tuples,
     )
+    if on_progress is not None:
+        on_progress("graph_open")
     driver = _neo4j_driver()
     try:
         status_row = get_ingestion_status(owner_id, paper_uuid) or {}
@@ -5520,6 +5974,8 @@ def _execute_canonical_graph_stage(
             )
         )
         if can_reuse and published_ggen:
+            if on_progress is not None:
+                on_progress("graph_published")
             return {
                 "generation_id": published_ggen,
                 "source_vector_generation_id": source_vector_generation_id,
@@ -5528,6 +5984,8 @@ def _execute_canonical_graph_stage(
                 "relationship_count": len(canonical_facts),
             }
 
+        if on_progress is not None:
+            on_progress("graph_allocate")
         ggen_id, gseq, _ = _allocate_pending_graph_generation(
             owner_id,
             paper_uuid,
@@ -5535,6 +5993,8 @@ def _execute_canonical_graph_stage(
             source_vector_generation_id=source_vector_generation_id,
             lease_seconds=lease_seconds,
         )
+        if on_progress is not None:
+            on_progress("graph_write")
         result = _write_canonical_graph(
             owner_id,
             paper_uuid,
@@ -5551,6 +6011,8 @@ def _execute_canonical_graph_stage(
             driver=driver,
             heartbeat_cb=heartbeat_cb,
         )
+        if on_progress is not None:
+            on_progress("graph_publish")
         _, retired_now = _publish_graph_generation(
             owner_id,
             paper_uuid,
@@ -5566,6 +6028,8 @@ def _execute_canonical_graph_stage(
             provider_metadata=provider_metadata,
             lease_seconds=lease_seconds,
         )
+        if on_progress is not None:
+            on_progress("graph_published")
         for old_ggen in retired_now:
             if _pre_delete_graph_recheck(owner_id, paper_uuid, old_ggen):
                 _delete_graph_generation_in_neo4j(driver, owner_id, paper_uuid, old_ggen)
@@ -5595,6 +6059,8 @@ def ingest_paper(
     force_rebuild: bool = False,
     private_pdf_fetcher: Callable[[], Path] | None = None,
     on_asset_status: Callable[[str, str | None, str | None], None] | None = None,
+    raise_provider_failure: bool = False,
+    on_failure: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -5602,6 +6068,23 @@ def ingest_paper(
     status_id = _require_paper_id(paper_id)
     temp: Path | None = None
     metadata: dict[str, Any] = dict(provider_metadata) if isinstance(provider_metadata, dict) else {}
+    stage = "metadata"
+    operation = "lease"
+    vector_published = False
+    graph_publication_started = False
+    graph_published = False
+
+    def _vector_published() -> None:
+        nonlocal vector_published
+        vector_published = True
+
+    def _graph_progress(checkpoint: str) -> None:
+        nonlocal operation, graph_publication_started, graph_published
+        operation = checkpoint
+        if checkpoint == "graph_publish":
+            graph_publication_started = True
+        if checkpoint == "graph_published":
+            graph_published = True
 
     def _notify_asset(proc_status: str, pub_gen: str | None = None, err: str | None = None) -> None:
         if on_asset_status is None:
@@ -5612,6 +6095,9 @@ def ingest_paper(
             pass
 
     def _update(target_id: str, **fields: Any) -> dict[str, Any]:
+        nonlocal stage, operation
+        stage = fields.get("stage", stage)
+        operation = "status_write"
         if job_id is not None:
             return _save_status_for_job(
                 owner_id,
@@ -5623,12 +6109,17 @@ def ingest_paper(
         return _save_status(owner_id, target_id, **fields)
 
     def _check_lease() -> None:
+        nonlocal operation
+        previous = operation
+        operation = "lease"
         if job_id is not None:
             _renew_lease(owner_id, status_id, expected_job_id=job_id, lease_seconds=ttl)
+        operation = previous
 
     def _run_pipeline(heartbeat_ctx: _LeaseHeartbeat | None) -> None:
-        nonlocal metadata, temp
+        nonlocal metadata, temp, operation
         _update(status_id, status="metadata_available", stage="metadata", error=None)
+        operation = "metadata"
         if not metadata:
             metadata = get_paper_metadata(paper_id)
         canonical = metadata.get("id") or status_id
@@ -5667,6 +6158,7 @@ def ingest_paper(
         else:
             chunks = []
             _update(target_status_id, status="downloading", stage="download", paper=metadata, error=None)
+            operation = "pdf_download"
             if use_private_pdf:
                 _notify_asset("processing", None, None)
                 assert private_pdf_fetcher is not None
@@ -5674,6 +6166,7 @@ def ingest_paper(
             else:
                 temp = _download_pdf(metadata["pdf_url"])
             _update(target_status_id, status="extracting", stage="extract", paper=metadata)
+            operation = "pdf_extract"
             pages = _extract_pdf(temp)
             metadata = _enrich_pdf_metadata(metadata, pages)
             chunks = (
@@ -5686,6 +6179,7 @@ def ingest_paper(
 
         _update(target_status_id, status="indexing", stage="embeddings", paper=metadata, chunk_count=len(chunks))
         _check_lease()
+        operation = "vector_index"
         heartbeat_cb = heartbeat_ctx.ensure_valid if heartbeat_ctx is not None else None
         if job_id is not None and canonical_uuid and _index_chunks is _ORIGINAL_INDEX_CHUNKS:
             chunks = _execute_canonical_vector_stage(
@@ -5697,6 +6191,7 @@ def ingest_paper(
                 lease_seconds=ttl,
                 heartbeat_cb=heartbeat_cb,
                 force_rebuild=force_rebuild,
+                on_published=_vector_published,
             )
         elif _accepts_keyword_arg(_index_chunks, "heartbeat_cb"):
             _index_chunks(owner_id, chunks, heartbeat_cb=heartbeat_cb)
@@ -5707,6 +6202,7 @@ def ingest_paper(
             status="indexing", stage="knowledge_graph",
             paper=metadata, chunk_count=len(chunks), vector_ready=True,
         )
+        operation = "graph_extract"
         if _extract_graph is _ORIGINAL_EXTRACT_GRAPH:
             entities, relations, graph_diagnostics = extract_graph_with_diagnostics(metadata, chunks)
         else:
@@ -5714,10 +6210,12 @@ def ingest_paper(
             graph_diagnostics = _summarize_graph_diagnostics(entities, relations, chunks_processed=len(chunks))
         _check_lease()
         if job_id is not None and canonical_uuid and _write_graph is _ORIGINAL_WRITE_GRAPH:
+            operation = "graph_source_status_read"
             active_vgen = _clean_optional_str(
                 (get_ingestion_status(owner_id, canonical_uuid) or {}).get("vector_generation_id")
             )
             if active_vgen:
+                operation = "graph_prepare"
                 graph_summary = _execute_canonical_graph_stage(
                     owner_id=owner_id,
                     paper_uuid=canonical_uuid,
@@ -5730,18 +6228,22 @@ def ingest_paper(
                     lease_seconds=ttl,
                     heartbeat_cb=heartbeat_cb,
                     force_rebuild=force_rebuild,
+                    on_progress=_graph_progress,
                 )
                 entity_count = int(graph_summary["entity_count"]) + 1
                 relationship_count = int(graph_summary["relationship_count"])
             else:
+                operation = "graph_write"
                 _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
                 entity_count = len(entities) + 1
                 relationship_count = len(relations)
         elif _accepts_keyword_arg(_write_graph, "heartbeat_cb"):
+            operation = "graph_write"
             _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
             entity_count = len(entities) + 1
             relationship_count = len(relations)
         else:
+            operation = "graph_write"
             _write_graph(owner_id, metadata, entities, relations)
             entity_count = len(entities) + 1
             relationship_count = len(relations)
@@ -5764,6 +6266,7 @@ def ingest_paper(
             message=ready_message,
         )
         if not abstract_only:
+            operation = "final_status_read"
             final_status = get_ingestion_status(owner_id, target_status_id) or {}
             _notify_asset(
                 "indexed",
@@ -5783,49 +6286,61 @@ def ingest_paper(
                 _run_pipeline(hb)
         else:
             _run_pipeline(None)
-    except LeaseLostError:
-        return
-    except PaperNotFound as exc:
-        _notify_asset("failed", None, str(exc))
+    except Exception as exc:
+        lost_lease = isinstance(exc, LeaseLostError)
+        failure = {
+            "error_type": type(exc).__name__,
+            "processing_stage": stage,
+            "operation": operation,
+            "failure_code": (
+                "lease_lost" if lost_lease else
+                exc.code if isinstance(exc, GraphExtractionResponseError) else
+                "provider_request_failed" if isinstance(exc, AIProviderRequestError) else
+                f"{operation}_failed"
+            ),
+            "lease_lost": lost_lease,
+            "vector_published": vector_published,
+            "graph_publication_started": graph_publication_started,
+            "graph_published": graph_published,
+        }
+        if exc.__cause__ is not None:
+            failure["cause_error_type"] = type(exc.__cause__).__name__
         try:
-            err_target = status_id if job_id is not None else paper_id
-            _update(err_target, status="failed", stage="metadata", error=str(exc), retryable=True)
-        except LeaseLostError:
-            return
-    except PipelineError as exc:
-        _notify_asset("failed", None, str(exc))
-        try:
+            if lost_lease:
+                return
+            message = {
+                "graph_extract": "Knowledge graph extraction failed.",
+                "graph_publish": "Knowledge graph publication failed.",
+                "graph_write": "Knowledge graph storage failed.",
+                "vector_index": "Vector indexing failed.",
+            }.get(operation, "Paper processing failed.")
+            if isinstance(exc, PaperNotFound):
+                message = "The paper could not be found."
+            _notify_asset("failed", None, message)
             current_id = status_id if job_id is not None else metadata.get("id", paper_id)
             current = get_ingestion_status(owner_id, current_id) or {}
             _update(
                 current_id,
                 status="failed",
-                stage=current.get("stage", "processing"),
+                stage=current.get("stage") or stage,
                 paper=metadata or current.get("paper"),
                 vector_ready=bool(current.get("vector_ready")),
                 graph_ready=bool(current.get("graph_ready")),
-                error=str(exc),
-                retryable=True,
+                error=message,
+                retryable=exc.retryable if isinstance(exc, AIProviderRequestError) else True,
             )
         except LeaseLostError:
+            failure["lease_lost"] = True
             return
-    except Exception:
-        _notify_asset("failed", None, "Unexpected processing failure.")
-        try:
-            current_id = status_id if job_id is not None else metadata.get("id", paper_id)
-            current = get_ingestion_status(owner_id, current_id) or {}
-            _update(
-                current_id,
-                status="failed",
-                stage=current.get("stage", "processing"),
-                paper=metadata or current.get("paper"),
-                vector_ready=bool(current.get("vector_ready")),
-                graph_ready=bool(current.get("graph_ready")),
-                error="Unexpected processing failure.",
-                retryable=True,
-            )
-        except LeaseLostError:
-            return
+        except Exception as status_exc:
+            failure["failure_status_error_type"] = type(status_exc).__name__
+            raise
+        finally:
+            logging.getLogger("researchgraph.ingestion").warning("event=ingestion_failed diagnostic=%s", failure)
+            if on_failure is not None:
+                on_failure(failure)
+        if raise_provider_failure and isinstance(exc, AIProviderRequestError):
+            raise
     finally:
         if temp:
             temp.unlink(missing_ok=True)
@@ -6657,7 +7172,7 @@ def _build_rag_context(
             snippet = snippet[:avail].rstrip()
             block = f"{header}\n{snippet}\n...[truncated]\n</evidence_passage>"
             truncated_count += 1
-        selected.append(chunk)
+        selected.append({**chunk, "context_passage": snippet})
         blocks.append(block)
         used_chars += len(block) + 2
         if paper_uuid:
@@ -6695,6 +7210,15 @@ def _validate_graph_citations(answer: str, graph_evidence: list[dict[str, Any]])
     valid = [by_id[source_id] for source_id in source_ids if source_id in by_id]
     invalid = [source_id for source_id in source_ids if source_id not in by_id]
     return valid, invalid
+
+
+def _normalize_rag_citation_groups(answer: str) -> str:
+    """Allow grouped typed references without relaxing validation of any source ID."""
+    return re.sub(
+        r"\[((?:[SGAM][0-9]+\s*[,;]\s*)+[SGAM][0-9]+)\]",
+        lambda match: " ".join(f"[{source}]" for source in re.split(r"\s*[,;]\s*", match[1])),
+        answer,
+    )
 
 
 def _consistent_graph_generation_for_status(status_row: dict[str, Any] | None) -> str | None:
@@ -6774,7 +7298,7 @@ def _query_graph(owner_id: str, paper_ids: list[str], terms: list[str]) -> list[
             "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id AND e.owner_id=$owner_id "
             "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
             "AND ev.generation_id IN $generation_ids "
-            "AND coalesce(ev.evidence_text, ev.evidence, '') <> '' "
+            "AND coalesce(ev.evidence_text, '') <> '' "
             "AND ("
             "any(term IN $terms WHERE toLower(coalesce(e.canonical_name, e.name, '')) CONTAINS toLower(term)) "
             "OR any(term IN $terms WHERE any(al IN coalesce(e.aliases, []) WHERE toLower(al) CONTAINS toLower(term)))"
@@ -6782,8 +7306,8 @@ def _query_graph(owner_id: str, paper_ids: list[str], terms: list[str]) -> list[
             "RETURN coalesce(p.paper_uuid, p.paper_id) AS paper_id,"
             "coalesce(p.title, p.name, '') AS paper_title,"
             "ev.predicate AS relation,coalesce(e.canonical_name, e.name, '') AS entity,"
-            "coalesce(e.entity_type, e.type, 'Concept') AS entity_type,"
-            "coalesce(ev.evidence_text, ev.evidence, '') AS evidence,"
+            "coalesce(e.entity_type, 'Concept') AS entity_type,"
+            "coalesce(ev.evidence_text, '') AS evidence,"
             "ev.chunk_id AS chunk_id,ev.page AS page,ev.section AS section,"
             "ev.confidence AS confidence,ev.extraction_method AS extraction_method,"
             "ev.generation_id AS generation_id,"
@@ -6852,6 +7376,7 @@ def query_research(
     *,
     answer_plan: dict[str, Any] | None = None,
     conversation_history: list[dict[str, Any]] | None = None,
+    require_full_text_citations: bool = False,
 ) -> dict[str, Any]:
     paper_ids = list(dict.fromkeys(paper_ids or []))
     if len(paper_ids) > 50:
@@ -6996,7 +7521,7 @@ def query_research(
                 "page": meta.get("page"),
                 "section": meta.get("section") or None,
                 "chunk_id": chunk["chunk_id"],
-                "supporting_passage": str(chunk.get("text") or "")[:1200],
+                "supporting_passage": chunk["context_passage"][:1200],
                 "access_type": access_val,
                 "score": score_val,
             }
@@ -7011,7 +7536,7 @@ def query_research(
                 "section": meta.get("section") or None,
                 "access_type": access_val,
                 "score": score_val,
-                "supporting_passage": str(chunk.get("text") or "")[:600],
+                "supporting_passage": chunk["context_passage"][:600],
             }
         )
 
@@ -7054,8 +7579,14 @@ def query_research(
         "Follow the user's requested style, depth, and format. Cover every requested component in a multi-part question. "
         "If a structured answer plan is supplied, use it as guidance while preserving the original question's intent. "
         "Cite full-text claims with supplied [S#] identifiers. Cite a Knowledge Graph relationship with its supplied [G#] identifier, "
-        "but never present a graph relationship as proof of an experimental result. Use only identifiers provided in the evidence."
+        "but never present a graph relationship as proof of an experimental result. Use only identifiers provided in the evidence. "
+        "Write each citation in its own brackets, for example [S1] [S2], using the exact ID of the cited passage."
     )
+    if require_full_text_citations:
+        system_prompt += (
+            " Ground the main method and contribution in the full-text passages. Graph evidence alone is insufficient. "
+            "If the passages cannot support the requested answer, return exactly INSUFFICIENT_EVIDENCE."
+        )
     paper_profiles_note = ""
     if multi_paper_profiles:
         compact_profiles = [
@@ -7097,12 +7628,33 @@ def query_research(
         f"Verified Knowledge Graph evidence (may be empty):\n{graph_context}"
     )
     try:
-        answer = GeminiProvider().complete(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-        )
+        provider = GeminiProvider()
+        for attempt in range(2 if require_full_text_citations else 1):
+            instruction = system_prompt
+            if attempt:
+                instruction += (
+                    " The previous response did not cite valid full-text passages. Answer afresh using the supplied passages. "
+                    "Cite only passages that directly support the claim, or return INSUFFICIENT_EVIDENCE."
+                )
+            answer = _normalize_rag_citation_groups(provider.complete(
+                [
+                    {"role": "system", "content": instruction},
+                    {"role": "user", "content": user_prompt},
+                ]
+            ))
+            valid_citations, invalid_indices = _validate_rag_citations(answer, citations)
+            valid_graph_refs, invalid_graph_refs = _validate_graph_citations(answer, graph_evidence)
+            unsupported_typed_refs = list(dict.fromkeys(re.findall(r"\[(?:A|M)\d+\]", answer)))
+            if answer.strip() == "INSUFFICIENT_EVIDENCE":
+                citation_failure = "model_abstained"
+                break
+            if invalid_indices or invalid_graph_refs or unsupported_typed_refs:
+                citation_failure = "invalid_source_reference"
+            elif not valid_citations and (require_full_text_citations or not valid_graph_refs):
+                citation_failure = "missing_full_text_citation" if valid_graph_refs else "missing_citation"
+            else:
+                citation_failure = None
+                break
     except PipelineError as exc:
         return {
             "answer": "Relevant passages were retrieved, but answer generation is temporarily unavailable. Review the supporting citations below or retry.",
@@ -7113,13 +7665,10 @@ def query_research(
             "shared_entities": shared_entities,
             "graph_connections": graph_connections,
             "graph_partial": graph_partial,
-            "rag_metadata": {**rag_meta, "llm_unavailable": True},
+            "rag_metadata": {**rag_meta, "llm_unavailable": True, "citation_failure": "generation_unavailable"},
         }
 
-    valid_citations, invalid_indices = _validate_rag_citations(answer, citations)
-    valid_graph_refs, invalid_graph_refs = _validate_graph_citations(answer, graph_evidence)
-    unsupported_typed_refs = list(dict.fromkeys(re.findall(r"\[(?:A|M)\d+\]", str(answer or ""))))
-    if invalid_indices or invalid_graph_refs or unsupported_typed_refs or (not valid_citations and not valid_graph_refs):
+    if citation_failure:
         return {
             "answer": "The retrieved passages did not support a verifiably grounded answer with valid citations to this question.",
             "answer_type": "insufficient_context",
@@ -7129,7 +7678,12 @@ def query_research(
             "shared_entities": shared_entities,
             "graph_connections": graph_connections,
             "graph_partial": graph_partial,
-            "rag_metadata": {**rag_meta, "invalid_citations_rejected": invalid_indices, "invalid_source_refs": invalid_graph_refs + unsupported_typed_refs},
+            "rag_metadata": {
+                **rag_meta,
+                "citation_failure": citation_failure,
+                "invalid_citations_rejected": invalid_indices,
+                "invalid_source_refs": invalid_graph_refs + unsupported_typed_refs,
+            },
         }
     return {
         "answer": answer,
@@ -7263,8 +7817,12 @@ def _fetch_consistent_canonical_subgraph(
                 nodes.setdefault(subj_id, subj_summary)
                 nodes.setdefault(obj_id, obj_summary)
                 predicate = _clean_optional_str(ev.get("predicate")) or "RELATED_TO"
-                ev_text = _clean_optional_str(ev.get("evidence_text") or ev.get("evidence"))
+                ev_text = _clean_optional_str(ev.get("evidence_text"))
                 if not ev_text:
+                    continue
+                source_kind = _clean_optional_str(ev.get("source_kind"))
+                chunk_id = _clean_optional_str(ev.get("chunk_id"))
+                if source_kind not in {"chunk", "metadata"} or (source_kind == "chunk" and not chunk_id) or (source_kind == "metadata" and chunk_id):
                     continue
                 ev_id = _clean_optional_str(ev.get("evidence_id")) or hashlib.sha256(
                     f"{subj_id}|{predicate}|{obj_id}".encode("utf-8")
@@ -7278,6 +7836,7 @@ def _fetch_consistent_canonical_subgraph(
                         "relation": predicate,
                         "evidence": ev_text,
                         "chunkId": ev.get("chunk_id"),
+                        "sourceKind": source_kind,
                         "confidence": ev.get("confidence"),
                         "paperId": ev_paper,
                         "generationId": expected_gen,
@@ -7380,7 +7939,7 @@ def get_graph_search(
                 "WHERE p.owner_id=$owner_id AND ev.owner_id=$owner_id AND e.owner_id=$owner_id "
                 "AND coalesce(p.paper_uuid, p.paper_id) IN $paper_ids "
                 "AND ev.generation_id IN $generation_ids "
-                "AND ($entity_type IS NULL OR coalesce(e.entity_type, e.type) = $entity_type) "
+                "AND ($entity_type IS NULL OR e.entity_type = $entity_type) "
                 "AND ("
                 "toLower(coalesce(e.canonical_name, e.name, '')) CONTAINS toLower($query) "
                 "OR toLower(coalesce(e.normalized_name, '')) CONTAINS toLower($query) "
@@ -7388,7 +7947,7 @@ def get_graph_search(
                 ") "
                 "RETURN coalesce(e.entity_key, e.key) AS id,"
                 "coalesce(e.canonical_name, e.name) AS label,"
-                "coalesce(e.entity_type, e.type) AS type,"
+                "e.entity_type AS type,"
                 "coalesce(p.paper_uuid, p.paper_id) AS paperId,"
                 "p.source_url AS sourceUrl,"
                 "ev.generation_id AS generation_id,"
@@ -9813,6 +10372,12 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
         else:
             t0 = time.perf_counter()
             try:
+                raw_llm_timeout = os.getenv("RG_AI_SMOKE_LLM_TIMEOUT_SECONDS", "90").strip()
+                try:
+                    parsed_llm_timeout = float(raw_llm_timeout) if raw_llm_timeout else 90.0
+                    llm_timeout_seconds = max(1.0, parsed_llm_timeout) if math.isfinite(parsed_llm_timeout) else 90.0
+                except ValueError:
+                    llm_timeout_seconds = 90.0
                 reply = provider.complete(
                     [
                         {"role": "system", "content": "Respond with a single short word: ok."},
@@ -9820,8 +10385,8 @@ def run_ai_smoke_test(*, test_embeddings: bool = True, test_llm: bool = True) ->
                     ],
                     json_mode=False,
                     max_tokens=max_tokens,
-                    max_retries=0,
-                    timeout=(4.0, 12.0),
+                    max_retries=2,
+                    timeout=(10.0, llm_timeout_seconds),
                 )
                 llm_result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 llm_result["available"] = bool(str(reply or "").strip())

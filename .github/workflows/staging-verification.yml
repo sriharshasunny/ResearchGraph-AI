@@ -5,6 +5,12 @@ name: ResearchGraph AI - Live Staging Verification
 # feature branch and is hard-locked to the non-production staging project.
 on:
   workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Branch, tag, or commit SHA to verify against staging"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,16 +32,54 @@ jobs:
         shell: bash
 
     steps:
-      - name: Check out the release-candidate branch
+      - name: Check out the approved audit branch
         uses: actions/checkout@v4
         with:
-          ref: feature/pgvector-backend-migration
+          ref: feature/backend-complete-reliability-audit
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Record the exact source revision
+      - name: Validate and resolve target_ref safely
+        id: resolve_ref
+        env:
+          TARGET_REF: ${{ inputs.target_ref }}
+          APPROVED_BRANCH: feature/backend-complete-reliability-audit
         run: |
-          echo "Source branch: feature/pgvector-backend-migration"
-          echo "Source commit: $(git rev-parse HEAD)"
+          set -euo pipefail
+          approved_sha="$(git rev-parse --verify "HEAD^{commit}")"
+          raw_ref="${TARGET_REF:-$APPROVED_BRANCH}"
+          # Reject empty/whitespace/shell-unsafe refs, leading dashes, or path traversal
+          if [[ ! "$raw_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$raw_ref" == -* ]] || [[ "$raw_ref" == *..* ]]; then
+            echo "::error::Invalid target_ref format."
+            exit 1
+          fi
+          # Only accept the approved branch name or a commit SHA/ref reachable from it
+          if [[ "$raw_ref" == "$APPROVED_BRANCH" || "$raw_ref" == "refs/heads/$APPROVED_BRANCH" || "$raw_ref" == "origin/$APPROVED_BRANCH" ]]; then
+            resolved_sha="$approved_sha"
+          elif git rev-parse --verify --quiet "${raw_ref}^{commit}" > /dev/null; then
+            resolved_sha="$(git rev-parse --verify "${raw_ref}^{commit}")"
+          elif git rev-parse --verify --quiet "refs/remotes/origin/${raw_ref}^{commit}" > /dev/null; then
+            resolved_sha="$(git rev-parse --verify "refs/remotes/origin/${raw_ref}^{commit}")"
+          else
+            echo "::error::target_ref could not be resolved to an existing commit."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$resolved_sha" "$approved_sha"; then
+            echo "::error::target_ref must resolve to the approved audit branch or a commit reachable from it."
+            exit 1
+          fi
+          git checkout --detach "$resolved_sha"
+          echo "source_ref=${raw_ref}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=${resolved_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Record the exact source revision
+        env:
+          SOURCE_REF: ${{ steps.resolve_ref.outputs.source_ref }}
+          SOURCE_SHA: ${{ steps.resolve_ref.outputs.source_sha }}
+        run: |
+          echo "Source ref: ${SOURCE_REF}"
+          echo "Source commit: ${SOURCE_SHA}"
+          echo "Checked-out HEAD: $(git rev-parse HEAD)"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -143,6 +187,46 @@ jobs:
           RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
           SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.TEST_SUPABASE_SECRET_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_SECRET_KEY: ${{ secrets.TEST_SUPABASE_SECRET_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.1-flash-lite
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: |
+          if [[ -z "${TEST_SUPABASE_SECRET_KEY:-}" ]]; then
+            echo "::error::TEST_SUPABASE_SECRET_KEY must be configured for live staging activity-write verification."
+            exit 1
+          fi
+          python -m pytest \
+            backend/tests/integration/ \
+            backend/tests/test_paper_identity.py \
+            backend/tests/test_private_assets.py \
+            backend/tests/test_graph_phase9b.py \
+            backend/tests/test_production_hardening.py \
+            --strict-markers \
+            --junitxml=/tmp/live-staging-junit.xml \
+            -q -rs
+          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"
+
+      - name: Run real-paper staging evaluation (temp PDFs cleaned automatically)
+        env:
+          APP_ENV: staging
+          INGESTION_STATUS_BACKEND: postgres
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
@@ -154,15 +238,4 @@ jobs:
           GEMINI_LLM_MODEL: gemini-3.1-flash-lite
           GEMINI_EMBEDDING_MODEL: gemini-embedding-001
           GEMINI_EMBEDDING_DIMENSION: "768"
-          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
-        run: |
-          python -m pytest \
-            backend/tests/integration/ \
-            backend/tests/test_paper_identity.py \
-            backend/tests/test_private_assets.py \
-            backend/tests/test_graph_phase9b.py \
-            backend/tests/test_production_hardening.py \
-            --strict-markers \
-            --junitxml=/tmp/live-staging-junit.xml \
-            -q -rs
-          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"
+        run: python -m backend.evaluation.run_real_eval --download --full

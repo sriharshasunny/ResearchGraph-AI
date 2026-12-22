@@ -791,7 +791,7 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     ):
         if fail_graph_once["fail"]:
             fail_graph_once["fail"] = False
-            raise pipeline.PipelineError("Simulated Neo4j transient outage")
+            raise pipeline.PipelineError("Simulated Neo4j transient outage with private diagnostic canary")
         return {"entity_count": len(entities), "relationship_count": len(relations)}
 
     monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: _FakeDriver())
@@ -816,8 +816,10 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     assert st_failed.status_code == 200
     assert st_failed.json()["status"] == "failed"
     assert st_failed.json()["processing_status"] == "failed"
-    assert "Neo4j transient outage" in str(st_failed.json().get("error") or "")
+    assert st_failed.json()["error"] == "Knowledge graph storage failed."
+    assert "private diagnostic canary" not in st_failed.text
     assert backend.paper_assets[asset_id]["processing_status"] == "failed"
+    assert backend.paper_assets[asset_id]["error_message"] == "Knowledge graph storage failed."
 
     # 27. Inconsistent/unpublished graph status must not pass causal consistency
     assert pipeline._consistent_graph_generation_for_status(st_failed.json()) is None

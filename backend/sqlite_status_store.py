@@ -52,9 +52,9 @@ def write_transaction(db_path: Path) -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=20000")
     conn.execute("PRAGMA foreign_keys=ON")
-    ensure_schema(conn)
     conn.execute("BEGIN IMMEDIATE")
     try:
+        ensure_schema(conn)
         yield conn
         conn.commit()
     except Exception:
