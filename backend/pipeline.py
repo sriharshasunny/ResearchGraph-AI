@@ -2580,7 +2580,7 @@ class GeminiProvider:
                 retryable=False,
             ) from exc
 
-        retries = (ai_models.limit("RAG_AI_MAX_RETRIES", 2, maximum=8)
+        retries = (ai_models.limit("RAG_AI_MAX_RETRIES", 3, maximum=8)
                    if max_retries is None else max(0, min(8, max_retries)))
         timeout_ms = _resolve_gemini_timeout_ms(timeout)
         sleeper = sleep_fn or time.sleep
@@ -2596,15 +2596,20 @@ class GeminiProvider:
             "GEMINI_BUDGET_WAIT_SECONDS", 65 if deployed else 0, maximum=120,
         ))
 
+        last_error: AIProviderRequestError | None = None
         for attempt in range(retries + 1):
             while True:
                 now = time.monotonic()
                 if now >= deadline:
+                    if last_error is not None:
+                        raise last_error
                     raise AIProviderRequestError("Gemini request time budget exhausted.", category="connection_or_timeout")
                 wait = budget.reserve(rpm, tpm, embedding_tokens)
                 if not wait:
                     break
                 if now + wait >= budget_deadline:
+                    if last_error is not None:
+                        raise last_error
                     raise AIProviderRequestError("Gemini request budget reached. Try again shortly.",
                         category="local_rate_limit", status_code=429)
                 if on_retry:
@@ -2613,6 +2618,8 @@ class GeminiProvider:
                 time.sleep(wait)
             remaining_ms = int((deadline - now) * 1000)
             if remaining_ms <= 0:
+                if last_error is not None:
+                    raise last_error
                 raise AIProviderRequestError("Gemini request time budget exhausted.", category="connection_or_timeout")
             try:
                 attempt_timeout_ms = min(timeout_ms, remaining_ms)
@@ -2625,10 +2632,17 @@ class GeminiProvider:
                 mapped = _classify_gemini_api_error(exc, operation)
                 if mapped.retryable and attempt < retries:
                     hint = _gemini_retry_hint(mapped.rate_limit_metadata.get("retry_after"))
-                    delay = max(0.05, hint) if hint is not None else min(
-                        5.0, 0.25 * (2 ** attempt) + random.uniform(0.02, 0.15)
-                    )
+                    if mapped.category == "provider_unavailable":
+                        # Brief sub-second retries are unlikely to outlast a provider outage.
+                        backoff = min(20.0, 2.0 * (2 ** attempt) * random.uniform(1.0, 1.25))
+                        delay = max(backoff, hint or 0.0)
+                    else:
+                        delay = max(0.05, hint) if hint is not None else min(
+                            5.0, 0.25 * (2 ** attempt) + random.uniform(0.02, 0.15)
+                        )
                     if time.monotonic() + delay < deadline:
+                        last_error = mapped
+                        last_error.__cause__ = exc
                         if on_retry:
                             on_retry()
                         sleeper(delay)
@@ -6229,7 +6243,7 @@ def ingest_paper(
                 vector_ready=bool(current.get("vector_ready")),
                 graph_ready=bool(current.get("graph_ready")),
                 error=str(exc),
-                retryable=True,
+                retryable=exc.retryable if isinstance(exc, AIProviderRequestError) else True,
             )
         except LeaseLostError:
             return
@@ -7083,7 +7097,7 @@ def _build_rag_context(
             snippet = snippet[:avail].rstrip()
             block = f"{header}\n{snippet}\n...[truncated]\n</evidence_passage>"
             truncated_count += 1
-        selected.append(chunk)
+        selected.append({**chunk, "context_passage": snippet})
         blocks.append(block)
         used_chars += len(block) + 2
         if paper_uuid:
@@ -7121,6 +7135,15 @@ def _validate_graph_citations(answer: str, graph_evidence: list[dict[str, Any]])
     valid = [by_id[source_id] for source_id in source_ids if source_id in by_id]
     invalid = [source_id for source_id in source_ids if source_id not in by_id]
     return valid, invalid
+
+
+def _normalize_rag_citation_groups(answer: str) -> str:
+    """Allow grouped typed references without relaxing validation of any source ID."""
+    return re.sub(
+        r"\[((?:[SGAM][0-9]+\s*[,;]\s*)+[SGAM][0-9]+)\]",
+        lambda match: " ".join(f"[{source}]" for source in re.split(r"\s*[,;]\s*", match[1])),
+        answer,
+    )
 
 
 def _consistent_graph_generation_for_status(status_row: dict[str, Any] | None) -> str | None:
@@ -7278,6 +7301,7 @@ def query_research(
     *,
     answer_plan: dict[str, Any] | None = None,
     conversation_history: list[dict[str, Any]] | None = None,
+    require_full_text_citations: bool = False,
 ) -> dict[str, Any]:
     paper_ids = list(dict.fromkeys(paper_ids or []))
     if len(paper_ids) > 50:
@@ -7422,7 +7446,7 @@ def query_research(
                 "page": meta.get("page"),
                 "section": meta.get("section") or None,
                 "chunk_id": chunk["chunk_id"],
-                "supporting_passage": str(chunk.get("text") or "")[:1200],
+                "supporting_passage": chunk["context_passage"][:1200],
                 "access_type": access_val,
                 "score": score_val,
             }
@@ -7437,7 +7461,7 @@ def query_research(
                 "section": meta.get("section") or None,
                 "access_type": access_val,
                 "score": score_val,
-                "supporting_passage": str(chunk.get("text") or "")[:600],
+                "supporting_passage": chunk["context_passage"][:600],
             }
         )
 
@@ -7480,8 +7504,14 @@ def query_research(
         "Follow the user's requested style, depth, and format. Cover every requested component in a multi-part question. "
         "If a structured answer plan is supplied, use it as guidance while preserving the original question's intent. "
         "Cite full-text claims with supplied [S#] identifiers. Cite a Knowledge Graph relationship with its supplied [G#] identifier, "
-        "but never present a graph relationship as proof of an experimental result. Use only identifiers provided in the evidence."
+        "but never present a graph relationship as proof of an experimental result. Use only identifiers provided in the evidence. "
+        "Write each citation in its own brackets, for example [S1] [S2], using the exact ID of the cited passage."
     )
+    if require_full_text_citations:
+        system_prompt += (
+            " Ground the main method and contribution in the full-text passages. Graph evidence alone is insufficient. "
+            "If the passages cannot support the requested answer, return exactly INSUFFICIENT_EVIDENCE."
+        )
     paper_profiles_note = ""
     if multi_paper_profiles:
         compact_profiles = [
@@ -7523,12 +7553,33 @@ def query_research(
         f"Verified Knowledge Graph evidence (may be empty):\n{graph_context}"
     )
     try:
-        answer = GeminiProvider().complete(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-        )
+        provider = GeminiProvider()
+        for attempt in range(2 if require_full_text_citations else 1):
+            instruction = system_prompt
+            if attempt:
+                instruction += (
+                    " The previous response did not cite valid full-text passages. Answer afresh using the supplied passages. "
+                    "Cite only passages that directly support the claim, or return INSUFFICIENT_EVIDENCE."
+                )
+            answer = _normalize_rag_citation_groups(provider.complete(
+                [
+                    {"role": "system", "content": instruction},
+                    {"role": "user", "content": user_prompt},
+                ]
+            ))
+            valid_citations, invalid_indices = _validate_rag_citations(answer, citations)
+            valid_graph_refs, invalid_graph_refs = _validate_graph_citations(answer, graph_evidence)
+            unsupported_typed_refs = list(dict.fromkeys(re.findall(r"\[(?:A|M)\d+\]", answer)))
+            if answer.strip() == "INSUFFICIENT_EVIDENCE":
+                citation_failure = "model_abstained"
+                break
+            if invalid_indices or invalid_graph_refs or unsupported_typed_refs:
+                citation_failure = "invalid_source_reference"
+            elif not valid_citations and (require_full_text_citations or not valid_graph_refs):
+                citation_failure = "missing_full_text_citation" if valid_graph_refs else "missing_citation"
+            else:
+                citation_failure = None
+                break
     except PipelineError as exc:
         return {
             "answer": "Relevant passages were retrieved, but answer generation is temporarily unavailable. Review the supporting citations below or retry.",
@@ -7539,13 +7590,10 @@ def query_research(
             "shared_entities": shared_entities,
             "graph_connections": graph_connections,
             "graph_partial": graph_partial,
-            "rag_metadata": {**rag_meta, "llm_unavailable": True},
+            "rag_metadata": {**rag_meta, "llm_unavailable": True, "citation_failure": "generation_unavailable"},
         }
 
-    valid_citations, invalid_indices = _validate_rag_citations(answer, citations)
-    valid_graph_refs, invalid_graph_refs = _validate_graph_citations(answer, graph_evidence)
-    unsupported_typed_refs = list(dict.fromkeys(re.findall(r"\[(?:A|M)\d+\]", str(answer or ""))))
-    if invalid_indices or invalid_graph_refs or unsupported_typed_refs or (not valid_citations and not valid_graph_refs):
+    if citation_failure:
         return {
             "answer": "The retrieved passages did not support a verifiably grounded answer with valid citations to this question.",
             "answer_type": "insufficient_context",
@@ -7555,7 +7603,12 @@ def query_research(
             "shared_entities": shared_entities,
             "graph_connections": graph_connections,
             "graph_partial": graph_partial,
-            "rag_metadata": {**rag_meta, "invalid_citations_rejected": invalid_indices, "invalid_source_refs": invalid_graph_refs + unsupported_typed_refs},
+            "rag_metadata": {
+                **rag_meta,
+                "citation_failure": citation_failure,
+                "invalid_citations_rejected": invalid_indices,
+                "invalid_source_refs": invalid_graph_refs + unsupported_typed_refs,
+            },
         }
     return {
         "answer": answer,

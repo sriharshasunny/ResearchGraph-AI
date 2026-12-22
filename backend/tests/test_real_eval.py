@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import Mock
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,78 @@ import urllib.request
 
 import pytest
 
+from backend import pipeline
 from backend.evaluation import run_real_eval
+
+
+@pytest.mark.parametrize(
+    "completions,expected_calls,expected_type,expected_failure,expected_status",
+    [
+        (["GraphRAG builds an entity graph [S1, S2]."], 1, "grounded_generation", None, "PASSED"),
+        (["GraphRAG builds an entity graph [G1].", "It builds an entity graph [S1]."], 2, "grounded_generation", None, "PASSED"),
+        (["It uses a graph.", "It uses a graph."], 2, "insufficient_context", "missing_citation", "FAILED"),
+        (["Invalid source [S1, S99]."] * 2, 2, "insufficient_context", "invalid_source_reference", "FAILED"),
+        (["Unsupported source [S1, A1]."] * 2, 2, "insufficient_context", "invalid_source_reference", "FAILED"),
+        (["Graph-only answer [G1]."] * 2, 2, "insufficient_context", "missing_full_text_citation", "FAILED"),
+        (["INSUFFICIENT_EVIDENCE"], 1, "insufficient_context", "model_abstained", "FAILED"),
+        ([pipeline.PipelineError("provider unavailable")], 1, "retrieval_only", "generation_unavailable", "FAILED"),
+    ],
+)
+def test_real_rag_gate_requires_grounded_answer_and_authoritative_passages(
+    monkeypatch, completions, expected_calls, expected_type, expected_failure, expected_status,
+):
+    owner = "eval-owner"
+    paper = "a4754a36-a522-4d23-a85f-751d262b3dc3"
+    generation = "vgen-test"
+    title = "From Local to Global: A Graph RAG Approach to Query-Focused Summarization"
+    question = f"What is the main method and contribution of {title}?"
+    chunks = [
+        {
+            "chunk_id": f"chunk-{page}",
+            "text": passage,
+            "score": 0.03,
+            "metadata": {
+                "owner_id": owner, "paper_uuid": paper, "generation_id": generation,
+                "title": title, "page": page, "section": "Methods", "access_type": "open_access_pdf",
+            },
+        }
+        for page, passage in enumerate([
+            "GraphRAG builds an entity graph from source documents.",
+            "It partitions the graph into communities and summarizes the communities.",
+        ], start=1)
+    ]
+    retrieve = Mock(return_value=chunks)
+    complete = Mock(side_effect=completions)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(pipeline, "_query_chunks", retrieve)
+    monkeypatch.setattr(pipeline, "_query_graph", lambda *_args: [{"evidence": "GraphRAG builds a graph."}])
+    monkeypatch.setattr(pipeline.GeminiProvider, "complete", complete)
+    authoritative = run_real_eval._normalize_authoritative_chunk_map(
+        chunks, expected_owner_id=owner, expected_paper_id=paper, expected_vector_generation_id=generation,
+    )
+
+    response = pipeline.query_research(owner, question, [paper], require_full_text_citations=True)
+    result = run_real_eval._evaluate_rag_answer(
+        question, response, authoritative, owner_id=owner, paper_id=paper, vector_generation_id=generation,
+    )
+    assert retrieve.call_count == 1
+    assert retrieve.call_args.args[:3] == (owner, question, [paper])
+    assert complete.call_count == expected_calls
+    for call in complete.call_args_list:
+        prompt = call.args[0][1]["content"]
+        assert question in prompt and '<evidence_passage id="S1"' in prompt and chunks[0]["text"] in prompt
+    assert result["answer_type"] == expected_type
+    assert result["citation_failure"] == expected_failure
+    assert result["status"] == expected_status
+    assert chunks[0]["text"] not in json.dumps(result)
+    if expected_status == "PASSED":
+        assert result["provenance"]["matched_count"] == len(response["citations"]) > 0
+        response["citations"][0]["supporting_passage"] = "Fabricated quotation."
+        tampered = run_real_eval._evaluate_rag_answer(
+            question, response, authoritative, owner_id=owner, paper_id=paper, vector_generation_id=generation,
+        )
+        assert tampered["status"] == "FAILED"
+        assert "supporting passage does not match" in tampered["provenance"]["provenance_failures"][0]
 
 
 def _write_manifest(tmp_path: Path, papers: list[dict]) -> Path:

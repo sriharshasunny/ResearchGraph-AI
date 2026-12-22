@@ -20,6 +20,63 @@ def configured(monkeypatch):
         monkeypatch.setenv(var, "0")
 
 
+@pytest.mark.parametrize(
+    "failures,retry_after,budget,expected_sleeps,expected_timeout_ms",
+    [
+        (3, None, 120, [2.5, 5.0, 10.0], [20000, 20000, 20000, 20000]),
+        (4, None, 120, [2.5, 5.0, 10.0], [20000, 20000, 20000, 20000]),
+        (1, "30", 40, [30.0], [20000, 10000]),
+        (1, "30", 25, [], [20000]),
+    ],
+)
+def test_gemini_503_retry_policy(monkeypatch, configured, failures, retry_after, budget, expected_sleeps, expected_timeout_ms):
+    monkeypatch.delenv("RAG_AI_MAX_RETRIES")
+    monkeypatch.setenv("GEMINI_MAX_RETRY_SECONDS", str(budget))
+    sleeps = []
+    timeouts = []
+    clock = 100.0
+
+    def sleep(delay):
+        nonlocal clock
+        sleeps.append(delay)
+        clock += delay
+
+    class Client:
+        def __init__(self, *, api_key, http_options):
+            timeouts.append(http_options.timeout)
+            self.models = self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def generate_content(self, **kwargs):
+            if len(timeouts) <= failures:
+                headers = {"Retry-After": retry_after} if retry_after else {}
+                raise genai.errors.ServerError(
+                    503, {"error": {"code": 503, "status": "UNAVAILABLE"}}, SimpleNamespace(headers=headers)
+                )
+            return SimpleNamespace(text="recovered")
+
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(pipeline.random, "uniform", lambda _low, high: high)
+    monkeypatch.setattr(genai, "Client", Client)
+    provider = pipeline.GeminiProvider()
+    messages = [{"role": "user", "content": "test"}]
+    if failures >= len(expected_timeout_ms):
+        with pytest.raises(pipeline.AIProviderRequestError) as error:
+            provider.complete(messages, timeout=20, sleep_fn=sleep)
+        assert error.value.status_code == 503
+        assert error.value.error_type == "UNAVAILABLE"
+        assert error.value.category == "provider_unavailable"
+    else:
+        assert provider.complete(messages, timeout=20, sleep_fn=sleep) == "recovered"
+    assert sleeps == expected_sleeps
+    assert timeouts == expected_timeout_ms
+
+
 def test_settings_auth_validation_and_owner_isolation(monkeypatch, configured):
     client = TestClient(main.app)
     assert client.get("/api/ai/settings").status_code == 401

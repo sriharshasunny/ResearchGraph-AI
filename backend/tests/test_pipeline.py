@@ -3032,7 +3032,8 @@ def test_neo4j_edition_ddl_zero_evidence_cleanup_and_graph_reconciliation(monkey
     assert recon2["remaining_generations"] == [gen_b1]
 
 
-def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_graph_compare(monkeypatch, tmp_path):
+@pytest.mark.parametrize("provider_outage", [False, True], ids=["neo4j-failure", "gemini-503"])
+def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_graph_compare(monkeypatch, tmp_path, provider_outage):
     monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -3091,17 +3092,33 @@ def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_g
         "topics": ["Vision Transformers", "Masked Image Modeling"],
     }
 
-    # Fail Neo4j on first ingest of paper_1
     def failing_neo4j():
         raise pipeline.PipelineError("Simulated Neo4j transient outage")
 
-    monkeypatch.setattr(pipeline, "_neo4j_driver", failing_neo4j)
     c_fail, _ = pipeline.claim_ingestion_status(USER_A, paper_1, provider_metadata=meta_1)
-    pipeline.ingest_paper(USER_A, paper_1, provider_metadata=meta_1, job_id=c_fail["job_id"])
+    with monkeypatch.context() as first_attempt:
+        if provider_outage:
+            def failing_graph_extraction(*_args):
+                raise pipeline.AIProviderRequestError(
+                    "Gemini temporarily unavailable.", status_code=503,
+                    category="provider_unavailable", retryable=True,
+                )
+
+            first_attempt.setenv("GEMINI_API_KEY", "test-key")
+            first_attempt.setattr(pipeline, "_extract_graph", failing_graph_extraction)
+            with pytest.raises(pipeline.AIProviderRequestError):
+                pipeline.ingest_paper(
+                    USER_A, paper_1, provider_metadata=meta_1, job_id=c_fail["job_id"], raise_provider_failure=True,
+                )
+        else:
+            first_attempt.setattr(pipeline, "_neo4j_driver", failing_neo4j)
+            pipeline.ingest_paper(USER_A, paper_1, provider_metadata=meta_1, job_id=c_fail["job_id"])
     st_partial = pipeline.get_ingestion_status(USER_A, paper_1)
     assert st_partial is not None
     assert st_partial["status"] == "failed"
     assert st_partial["vector_ready"] is True and st_partial["graph_ready"] is False
+    assert st_partial["graph_generation_id"] is None
+    assert st_partial["retryable"] is True
     v1_saved = st_partial["vector_generation_id"]
     assert pipeline.get_graph_for_paper(USER_A, paper_1)["graph_consistent"] is False
 
@@ -3113,6 +3130,7 @@ def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_g
     assert embed_calls == []
     st_ok1 = pipeline.get_ingestion_status(USER_A, paper_1)
     assert st_ok1 is not None and st_ok1["vector_generation_id"] == v1_saved
+    assert st_ok1["vector_generation_seq"] == st_partial["vector_generation_seq"] == 1
     assert st_ok1["source_vector_generation_id"] == v1_saved
     assert pipeline.get_graph_for_paper(USER_A, paper_1)["graph_consistent"] is True
 

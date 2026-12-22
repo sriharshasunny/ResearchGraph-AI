@@ -286,7 +286,10 @@ def _normalize_authoritative_chunk_map(
             raise RuntimeError(
                 f"Chunk {cid} vector generation mismatch ({meta_vgen!r} != {expected_vector_generation_id!r})."
             )
-        meta_map[cid] = meta
+        text = ch.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError(f"Chunk {cid} is missing published passage text.")
+        meta_map[cid] = {**meta, "published_text": text}
     return meta_map
 
 
@@ -363,6 +366,11 @@ def _verify_citations_against_chunks(
             if cit_access != auth_access:
                 provenance_failures.append(f"{cid}: access_type mismatch ({cit_access!r} != {auth_access!r}).")
                 continue
+            if "published_text" in auth_meta:
+                passage = cit.get("supporting_passage")
+                if not isinstance(passage, str) or not passage.strip() or not auth_meta["published_text"].startswith(passage):
+                    provenance_failures.append(f"{cid}: supporting passage does not match the published chunk.")
+                    continue
         matched += 1
     return {
         "verified": len(unmatched) == 0 and len(provenance_failures) == 0 and matched > 0,
@@ -371,6 +379,48 @@ def _verify_citations_against_chunks(
         "rejected_count": len(citations) - matched,
         "unmatched_chunk_ids": unmatched,
         "provenance_failures": provenance_failures,
+    }
+
+
+def _evaluate_rag_answer(
+    question: str,
+    response: dict[str, Any],
+    published_chunks: dict[str, dict[str, Any]],
+    *,
+    owner_id: str,
+    paper_id: str,
+    vector_generation_id: str,
+) -> dict[str, Any]:
+    meta = response.get("rag_metadata") or {}
+    evidence = response.get("vector_evidence") or []
+    retrieved_count = int(meta.get("retrieved_count") or 0)
+    citations = response.get("citations") or []
+    provenance = _verify_citations_against_chunks(
+        citations,
+        published_chunks,
+        expected_owner_id=owner_id,
+        expected_paper_id=paper_id,
+        expected_vector_generation_id=vector_generation_id,
+        evidence_chunk_ids={row.get("chunk_id") for row in evidence if row.get("chunk_id")},
+    )
+    passed = (
+        response.get("answer_type") == "grounded_generation"
+        and retrieved_count > 0
+        and bool(str(response.get("answer") or "").strip())
+        and provenance["verified"]
+    )
+    return {
+        "status": "PASSED" if passed else "FAILED",
+        "question": question,
+        "answer_type": response.get("answer_type"),
+        "retrieval_mode": meta.get("retrieval_mode"),
+        "retrieved_count": retrieved_count,
+        "evidence_count": len(evidence),
+        "evidence": [
+            {key: row.get(key) for key in ("index", "chunk_id", "page", "section", "score")} for row in evidence
+        ],
+        "citation_failure": meta.get("citation_failure"),
+        "provenance": provenance,
     }
 
 
@@ -964,38 +1014,17 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
 
                     # Production RAG answer generation & full evidence/provenance verification.
                     q_text = f"What is the main method and contribution of {item.get('title') or pkey}?"
-                    rag_resp = pipeline.query_research(active_owner_id, q_text, paper_ids=[pid])
-                    answer_type = str(rag_resp.get("answer_type") or "")
-                    rag_meta = rag_resp.get("rag_metadata") or {}
-                    retrieved_count = int(rag_meta.get("retrieved_count") or 0)
-                    vector_evidence = list(rag_resp.get("vector_evidence") or [])
-                    evidence_chunk_ids = {
-                        str(ev.get("chunk_id") or "").strip()
-                        for ev in vector_evidence
-                        if str(ev.get("chunk_id") or "").strip()
-                    }
-                    citations = list(rag_resp.get("citations") or [])
-                    prov = _verify_citations_against_chunks(
-                        citations,
+                    rag_resp = pipeline.query_research(
+                        active_owner_id, q_text, paper_ids=[pid], require_full_text_citations=True,
+                    )
+                    paper_result["rag_qa"] = _evaluate_rag_answer(
+                        q_text,
+                        rag_resp,
                         published_chunk_meta_map,
-                        expected_owner_id=active_owner_id,
-                        expected_paper_id=pid,
-                        expected_vector_generation_id=pub_vec_gen,
-                        evidence_chunk_ids=evidence_chunk_ids,
+                        owner_id=active_owner_id,
+                        paper_id=pid,
+                        vector_generation_id=pub_vec_gen,
                     )
-                    rag_ok = (
-                        answer_type != "insufficient_context"
-                        and retrieved_count > 0
-                        and bool(str(rag_resp.get("answer") or "").strip())
-                        and prov["verified"]
-                    )
-                    paper_result["rag_qa"] = {
-                        "status": "PASSED" if rag_ok else "FAILED",
-                        "answer_type": answer_type,
-                        "retrieved_count": retrieved_count,
-                        "evidence_count": len(vector_evidence),
-                        "provenance": prov,
-                    }
 
                     all_ok = (
                         paper_result["embeddings"]["status"] == "PASSED"
