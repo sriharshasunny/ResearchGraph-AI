@@ -3153,6 +3153,87 @@ def test_strict_3_condition_graph_consistency_partial_failure_recovery_and_rag_g
     assert any(c["entity"] == "Vision Transformers" for c in rev["shared_connections"])
 
 
+@pytest.mark.parametrize(
+    "fault,code,error_type,lease_lost,graph_started,graph_published",
+    [
+        ("extract", "graph_extract_failed", "TypeError", False, False, False),
+        ("allocate", "graph_allocate_failed", "RuntimeError", False, False, False),
+        ("write", "graph_write_failed", "RuntimeError", False, False, False),
+        ("publish", "graph_publish_failed", "RuntimeError", False, True, False),
+        ("lease", "lease_lost", "LeaseLostError", True, True, False),
+        ("status", "status_write_failed", "RuntimeError", False, True, True),
+    ],
+)
+def test_ingestion_failure_reports_original_checkpoint_without_leaking(
+    monkeypatch, tmp_path, caplog, fault, code, error_type, lease_lost, graph_started, graph_published,
+):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GEMINI_EMBEDDING_DIMENSION", "4")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    paper = "f3f3f3f3-f3f3-4f3f-8f3f-f3f3f3f3f003"
+    metadata = {
+        "id": paper, "title": "Attention Is All You Need",
+        "abstract": "The Transformer architecture uses attention without recurrent layers. " * 4,
+    }
+    private = "credential-canary raw-provider-response PDF-text-canary"
+    diagnostics = []
+    collection = _MockChromaCollection()
+    graph = _InMemoryNeo4jGraphSimulator()
+    monkeypatch.setattr(pipeline, "_chroma_collection", lambda **_kw: collection)
+    monkeypatch.setattr(pipeline, "_neo4j_driver", lambda: graph)
+    monkeypatch.setattr(pipeline.GeminiProvider, "embed", lambda self, texts, **kwargs: [[0.5] * 4 for _ in texts])
+    claimed, _ = pipeline.claim_ingestion_status(USER_A, paper, provider_metadata=metadata)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(private)
+
+    if fault == "extract":
+        def fail_extraction(*args):
+            raise TypeError(private)
+
+        monkeypatch.setattr(pipeline, "extract_graph_with_diagnostics", fail_extraction)
+    elif fault == "allocate":
+        monkeypatch.setattr(pipeline, "_allocate_pending_graph_generation", fail)
+    elif fault == "write":
+        monkeypatch.setattr(pipeline, "_write_canonical_graph", fail)
+    elif fault == "publish":
+        monkeypatch.setattr(pipeline, "_publish_graph_generation", fail)
+    elif fault == "lease":
+        def lose_lease(*args, **kwargs):
+            raise pipeline.LeaseLostError(private)
+
+        monkeypatch.setattr(pipeline, "_publish_graph_generation", lose_lease)
+    else:
+        save_status = pipeline._save_status_for_job
+
+        def fail_final_status(*args, **kwargs):
+            if kwargs.get("stage") == "complete":
+                raise RuntimeError(private)
+            return save_status(*args, **kwargs)
+
+        monkeypatch.setattr(pipeline, "_save_status_for_job", fail_final_status)
+
+    pipeline.ingest_paper(
+        USER_A, paper, provider_metadata=metadata, job_id=claimed["job_id"], on_failure=diagnostics.append,
+    )
+    assert diagnostics == [{
+        "error_type": error_type,
+        "processing_stage": "complete" if fault == "status" else "knowledge_graph",
+        "operation": "status_write" if fault == "status" else "graph_publish" if fault == "lease" else code.removesuffix("_failed"),
+        "failure_code": code,
+        "lease_lost": lease_lost,
+        "vector_published": True,
+        "graph_publication_started": graph_started,
+        "graph_published": graph_published,
+    }]
+    status = pipeline.get_ingestion_status(USER_A, paper)
+    assert status["vector_generation_id"]
+    assert bool(status.get("graph_generation_id")) is graph_published
+    assert status["status"] == ("indexing" if lease_lost else "failed")
+    assert "credential-canary" not in str(status) + str(diagnostics) + caplog.text
+    assert "event=ingestion_failed" in caplog.text
+
+
 def test_literature_review_citations_scoping_gaps_duplicates_empty_and_inconsistent_graph(monkeypatch, tmp_path):
     import json
     from backend import pipeline

@@ -93,7 +93,8 @@ def _write_manifest(tmp_path: Path, papers: list[dict]) -> Path:
     return manifest_path
 
 
-def test_configured_evaluation_uses_ingestion_without_duplicate_provider_prepasses(monkeypatch, tmp_path):
+@pytest.mark.parametrize("publication_failed", [False, True])
+def test_configured_evaluation_uses_ingestion_without_duplicate_provider_prepasses(monkeypatch, tmp_path, publication_failed):
     from types import SimpleNamespace
     from backend import auth, paper_identity, pipeline, postgres_status_store, postgres_vector_store, staging_preflight
 
@@ -121,21 +122,40 @@ def test_configured_evaluation_uses_ingestion_without_duplicate_provider_prepass
                         lambda *args: pytest.fail("Duplicate graph extraction prepass"))
     monkeypatch.setattr(paper_identity, "resolve_or_create_paper", lambda **kw: SimpleNamespace(paper_id=paper))
     monkeypatch.setattr(pipeline, "claim_ingestion_status", lambda *args, **kw: ({"job_id": "evaluation-job"}, True))
-    monkeypatch.setattr(pipeline, "get_ingestion_status",
-                        lambda *args: {"stage": "embeddings", "status": "failed"})
+    status = {"stage": "knowledge_graph", "status": "failed", "vector_generation_id": "vgen-1"} if publication_failed else {
+        "stage": "embeddings", "status": "failed",
+    }
+    monkeypatch.setattr(pipeline, "get_ingestion_status", lambda *args: status)
     monkeypatch.setattr(pipeline, "_published_vector_generations_for_papers", lambda *args: [])
     monkeypatch.setattr("requests.get", lambda *args, **kw: SimpleNamespace(status_code=200, json=lambda: []))
     monkeypatch.setattr(run_real_eval, "_cleanup_eval_record", lambda *args, **kw: [])
     calls = []
-    monkeypatch.setattr(pipeline, "ingest_paper", lambda *args, **kw: calls.append((args, kw["job_id"])))
+    def ingest(*args, **kwargs):
+        calls.append((args, kwargs["job_id"]))
+        if publication_failed:
+            kwargs["on_failure"]({
+                "error_type": "RuntimeError", "processing_stage": "knowledge_graph", "operation": "graph_publish",
+                "failure_code": "graph_publish_failed", "lease_lost": False, "vector_published": True,
+                "graph_publication_started": True, "graph_published": False,
+            })
+
+    monkeypatch.setattr(pipeline, "ingest_paper", ingest)
     pdf = tmp_path / "sample.pdf"
     pdf.write_bytes(b"sample")
     report = run_real_eval.run_full_real_eval(
         [{"path": str(pdf), "paper_key": "sample", "checksum_verified": True}]
     )
     assert calls == [((owner, paper), "evaluation-job")]
-    assert report["per_paper"][0]["embeddings"]["status"] == "FAILED"
-    assert report["per_paper"][0]["graph_extraction"]["status"] == "BLOCKED"
+    result = report["per_paper"][0]
+    assert result["workflow"]["failure_code"] == "status_not_ready"
+    assert result["workflow"]["error_description"] == "Expected terminal status 'ready'."
+    assert result["graph_extraction"]["status"] == "BLOCKED"
+    if publication_failed:
+        assert result["neo4j_persistence"]["status"] == "FAILED"
+        assert result["workflow"]["published_vector_generation_id"] == "vgen-1"
+        assert result["workflow"]["ingestion_failure"]["failure_code"] == "graph_publish_failed"
+    else:
+        assert result["embeddings"]["status"] == "FAILED"
 
 
 @pytest.mark.parametrize("stage", ["embeddings", "graph_extraction"])

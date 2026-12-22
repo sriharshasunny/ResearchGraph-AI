@@ -219,43 +219,47 @@ def run_real_extraction_smoke(staged_papers: list[dict[str, Any]]) -> list[dict[
     return results
 
 
+class PublicationVerificationError(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
 def _verify_terminal_ingestion_status(
-    status_row: dict[str, Any],
+    status_row: dict[str, Any] | None,
     *,
     expected_owner_id: str,
     expected_paper_id: str,
     published_vector_map: dict[str, str],
 ) -> tuple[str, str]:
     """Validate terminal ingestion status and return ``(vector_generation_id, graph_generation_id)``."""
-    if not isinstance(status_row, dict):
-        raise RuntimeError(f"Ingestion status missing for {expected_paper_id}.")
+    if not isinstance(status_row, dict) or not status_row:
+        raise PublicationVerificationError("status_missing", "Ingestion status is missing.")
     row_owner = str(status_row.get("owner_id") or "").strip()
     if row_owner and row_owner != expected_owner_id:
-        raise RuntimeError(f"Ingestion status owner mismatch for {expected_paper_id}.")
+        raise PublicationVerificationError("owner_mismatch", "Ingestion status owner mismatch.")
     row_paper = str(status_row.get("paper_id") or status_row.get("paper_uuid") or "").strip()
     if row_paper and row_paper != expected_paper_id:
-        raise RuntimeError(f"Ingestion status paper mismatch for {expected_paper_id}.")
+        raise PublicationVerificationError("paper_mismatch", "Ingestion status paper mismatch.")
     if str(status_row.get("status") or "").strip().lower() != "ready":
-        raise RuntimeError(
-            f"Expected terminal status 'ready' for {expected_paper_id}, got {status_row.get('status')!r}."
-        )
+        raise PublicationVerificationError("status_not_ready", "Expected terminal status 'ready'.")
     if status_row.get("vector_ready") is not True:
-        raise RuntimeError(f"vector_ready is not True after ingest_paper for {expected_paper_id}.")
+        raise PublicationVerificationError("vector_not_ready", "vector_ready is not True after ingestion.")
     if status_row.get("graph_ready") is not True:
-        raise RuntimeError(f"graph_ready is not True after ingest_paper for {expected_paper_id}.")
+        raise PublicationVerificationError("graph_not_ready", "graph_ready is not True after ingestion.")
     pub_vec_gen = str(status_row.get("vector_generation_id") or "").strip()
     pub_graph_gen = str(status_row.get("graph_generation_id") or "").strip()
     src_vec_gen = str(status_row.get("source_vector_generation_id") or "").strip()
     if not pub_vec_gen:
-        raise RuntimeError(f"vector_generation_id was not published for {expected_paper_id}.")
+        raise PublicationVerificationError("vector_not_published", "vector_generation_id was not published.")
     if not pub_graph_gen:
-        raise RuntimeError(f"graph_generation_id was not published for {expected_paper_id}.")
+        raise PublicationVerificationError("graph_not_published", "graph_generation_id was not published.")
     if not src_vec_gen:
-        raise RuntimeError(f"source_vector_generation_id is empty for {expected_paper_id}.")
+        raise PublicationVerificationError("graph_source_vector_missing", "source_vector_generation_id is empty.")
     if src_vec_gen != pub_vec_gen:
-        raise RuntimeError(f"source_vector_generation_id mismatch for {expected_paper_id}.")
+        raise PublicationVerificationError("graph_source_vector_mismatch", "source_vector_generation_id mismatch.")
     if published_vector_map.get(expected_paper_id) != pub_vec_gen:
-        raise RuntimeError(f"_published_vector_generations_for_papers mismatch for {expected_paper_id}.")
+        raise PublicationVerificationError("serving_vector_mismatch", "_published_vector_generations_for_papers mismatch.")
     return pub_vec_gen, pub_graph_gen
 
 
@@ -709,6 +713,9 @@ def _safe_provider_failure(exc: Exception) -> dict[str, Any]:
         "error_type": type(exc).__name__,
         "error_description": "Evaluation stage failed.",
     }
+    if isinstance(exc, PublicationVerificationError):
+        result.update(failure_code=exc.code, error_description=str(exc))
+        return result
     if not isinstance(exc, pipeline.AIProviderRequestError):
         return result
     categories = {
@@ -913,6 +920,7 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                 eval_stage = "paper_identity"
                 pid = ""
                 job_id = ""
+                ingestion_failure: dict[str, Any] = {}
                 try:
                     doi = normalize_doi(f"10.99999/rg-real-eval-{pkey}-{run_tag}")
                     created = paper_identity.resolve_or_create_paper(
@@ -960,11 +968,12 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         job_id=job_id,
                         private_pdf_fetcher=lambda p=pdf_copy: p,
                         raise_provider_failure=True,
+                        on_failure=ingestion_failure.update,
                     )
 
                     # Explicitly verify strict terminal ingestion status & generation pointers.
                     eval_stage = "publication_verification"
-                    status_row = pipeline.get_ingestion_status(active_owner_id, pid) or {}
+                    status_row = pipeline.get_ingestion_status(active_owner_id, pid)
                     pub_pairs = pipeline._published_vector_generations_for_papers(active_owner_id, [pid])
                     pub_vec_gen, pub_graph_gen = _verify_terminal_ingestion_status(
                         status_row,
@@ -1034,12 +1043,20 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                     )
                     paper_result["workflow"] = {"status": "PASSED" if all_ok else "FAILED"}
                 except Exception as exc:
-                    state = pipeline.get_ingestion_status(active_owner_id, pid) if pid else None
-                    state = state or {}
-                    failed_stage = state.get("stage")
+                    try:
+                        state = (pipeline.get_ingestion_status(active_owner_id, pid) if pid else None) or {}
+                        status_read_error = None
+                    except Exception as status_exc:
+                        state = {}
+                        status_read_error = type(status_exc).__name__
+                    failed_stage = ingestion_failure.get("processing_stage") or state.get("stage")
                     failed_gate = {"embeddings": "embeddings", "knowledge_graph": "graph_extraction"}.get(failed_stage)
+                    if str(ingestion_failure.get("operation") or "") in {"graph_open", "graph_allocate", "graph_write", "graph_publish", "graph_published"}:
+                        failed_gate = "neo4j_persistence"
                     if failed_gate and paper_result[failed_gate]["status"] == "BLOCKED":
-                        paper_result[failed_gate].update(status="FAILED", **_safe_provider_failure(exc))
+                        paper_result[failed_gate].update(
+                            status="FAILED", **_safe_provider_failure(exc), ingestion_failure=ingestion_failure or None,
+                        )
                     visible_paper_row: bool | None = None
                     if pid:
                         try:
@@ -1060,6 +1077,9 @@ def run_full_real_eval(staged_papers: list[dict[str, Any]]) -> dict[str, Any]:
                         "paper_row_remains": visible_paper_row,
                         "manual_review_required": bool(pid and not job_id),
                         **_safe_provider_failure(exc),
+                        "ingestion_failure": ingestion_failure or None,
+                        "status_read_error_type": status_read_error,
+                        "processing_stage": failed_stage,
                         "status_claimed": bool(state.get("job_id")),
                         "pending_vector_generation_id": state.get("active_pending_vector_generation_id"),
                         "pending_graph_generation_id": state.get("active_pending_graph_generation_id"),
