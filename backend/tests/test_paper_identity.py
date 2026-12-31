@@ -497,17 +497,80 @@ def _require_live_supabase_env() -> tuple[str, str, str, str]:
     return env
 
 
+_STAGING_PROJECT_REF = "eeipjpnxbqjbgmqlxpxp"
+_PRODUCTION_PROJECT_REF = "uhwsbovuzmwvbgrynfiy"
+_LIBPQ_REDIRECT_ENV_VARS = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")
+_LIBPQ_REDIRECT_KEYS = frozenset({"hostaddr", "service", "servicefile"})
+
+
+def _validate_staging_harness_dsn(dsn: str) -> None:
+    """Validate that TEST_POSTGRES_HARNESS_DSN targets the staging project without libpq redirection."""
+    cleaned = (dsn or "").strip()
+    if not cleaned:
+        raise AssertionError(
+            "TEST_POSTGRES_HARNESS_DSN must be configured for direct PostgreSQL 23505 tests "
+            "(never falls back to TEST_POSTGRES_DSN)."
+        )
+    for var in _LIBPQ_REDIRECT_ENV_VARS:
+        if os.getenv(var, "").strip():
+            raise AssertionError(f"Refusing direct PostgreSQL test while libpq redirect env var {var} is set.")
+    psycopg = _import_psycopg_for_dsn_test()
+    try:
+        params = psycopg.conninfo.conninfo_to_dict(cleaned)
+    except Exception as exc:
+        raise AssertionError("TEST_POSTGRES_HARNESS_DSN could not be parsed as a valid PostgreSQL DSN.") from exc
+    if _LIBPQ_REDIRECT_KEYS & params.keys():
+        raise AssertionError("TEST_POSTGRES_HARNESS_DSN must not contain hostaddr, service, or servicefile.")
+    host = str(params.get("host") or "").lower()
+    user = str(params.get("user") or "").lower()
+    if _PRODUCTION_PROJECT_REF in host or _PRODUCTION_PROJECT_REF in user:
+        raise AssertionError("Refusing to run direct PostgreSQL test against the production project.")
+    is_direct_staging = host == f"db.{_STAGING_PROJECT_REF}.supabase.co"
+    is_pooler_staging = bool(
+        re.fullmatch(r"[a-z0-9-]+\.pooler\.supabase\.com", host)
+        and user.endswith(f".{_STAGING_PROJECT_REF}")
+    )
+    if not (is_direct_staging or is_pooler_staging):
+        raise AssertionError(
+            f"TEST_POSTGRES_HARNESS_DSN does not identify the approved staging project ({_STAGING_PROJECT_REF})."
+        )
+
+
+def _verify_harness_role_safety(conn) -> None:
+    """Ensure the harness login is non-superuser, NOBYPASSRLS, and can assume authenticated + read stats."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "select "
+            "  r.rolsuper, "
+            "  r.rolbypassrls, "
+            "  pg_has_role(current_user, 'authenticated', 'MEMBER'), "
+            "  pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') "
+            "from pg_roles r where r.rolname = current_user"
+        )
+        row = cur.fetchone()
+    if row is None:
+        raise AssertionError("Could not inspect current PostgreSQL harness role in pg_roles.")
+    is_super, bypass_rls, is_auth_member, is_stats_member = row
+    if is_super:
+        raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must NOT be a superuser.")
+    if bypass_rls:
+        raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must have NOBYPASSRLS.")
+    if not is_auth_member:
+        raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must be a member of 'authenticated'.")
+    if not is_stats_member:
+        raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must be a member of 'pg_read_all_stats'.")
+
+
 def _require_live_postgres_env() -> tuple[str, str, str, str, str]:
     url, key, jwt_a, jwt_b = _require_live_supabase_env()
-    dsn = os.getenv("TEST_POSTGRES_DSN", "").strip()
-    if not dsn:
-        raise AssertionError("TEST_POSTGRES_DSN must be configured for direct PostgreSQL 23505 tests.")
-    return url, key, jwt_a, jwt_b, dsn
+    harness_dsn = os.getenv("TEST_POSTGRES_HARNESS_DSN", "").strip()
+    _validate_staging_harness_dsn(harness_dsn)
+    return url, key, jwt_a, jwt_b, harness_dsn
 
 
 _LIVE_ENV_MISSING = _live_supabase_env() is None and not _strict_live_mode_enabled()
 _DIRECT_PG_ENV_MISSING = (
-    (_live_supabase_env() is None or not os.getenv("TEST_POSTGRES_DSN", "").strip())
+    (_live_supabase_env() is None or not os.getenv("TEST_POSTGRES_HARNESS_DSN", "").strip())
     and not _strict_live_mode_enabled()
 )
 _LIVE_SKIP_REASON = (
@@ -515,7 +578,7 @@ _LIVE_SKIP_REASON = (
     "TEST_SUPABASE_USER_A_JWT, and TEST_SUPABASE_USER_B_JWT (set REQUIRE_LIVE_IDENTITY_TESTS=1 to fail instead of skip)."
 )
 _DIRECT_PG_SKIP_REASON = (
-    "[SKIPPED - NOT LIVE VERIFIED] Requires TEST_POSTGRES_DSN and TEST_SUPABASE_* test user env vars "
+    "[SKIPPED - NOT LIVE VERIFIED] Requires TEST_POSTGRES_HARNESS_DSN and TEST_SUPABASE_* test user env vars "
     "(set REQUIRE_LIVE_IDENTITY_TESTS=1 to fail instead of skip)."
 )
 
@@ -581,7 +644,7 @@ def _import_psycopg_for_dsn_test():
         return importlib.import_module("psycopg")
     except ImportError as exc:
         raise RuntimeError(
-            "TEST_POSTGRES_DSN is configured, so psycopg must be installed (see requirements-dev.txt)."
+            "TEST_POSTGRES_HARNESS_DSN is configured, so psycopg must be installed (see requirements-dev.txt)."
         ) from exc
 
 
@@ -802,20 +865,21 @@ def test_live_supabase_rls_user_isolation_and_unauthenticated_rejection(monkeypa
 
 @pytest.mark.skipif(_DIRECT_PG_ENV_MISSING, reason=_DIRECT_PG_SKIP_REASON)
 def test_live_postgres_direct_23505_unique_violation_recovery():  # pragma: no cover
-    url, key, jwt_a, _jwt_b, dsn = _require_live_postgres_env()
+    url, key, jwt_a, _jwt_b, harness_dsn = _require_live_postgres_env()
     psycopg = _import_psycopg_for_dsn_test()
     user_a_id = _verify_test_user_identity(url, key, jwt_a, "TEST_SUPABASE_USER_A_JWT")
     test_doi = f"10.99999/rg-23505-{uuid.uuid4().hex[:12]}"
+    winner_paper_id = str(uuid.uuid4())
 
-    with psycopg.connect(dsn, autocommit=False) as conn_winner:
+    with psycopg.connect(harness_dsn, autocommit=False) as conn_winner:
+        _verify_harness_role_safety(conn_winner)
         with conn_winner.cursor() as cur_w:
-            cur_w.execute("select exists(select 1 from auth.users where id = %s)", (user_a_id,))
-            assert cur_w.fetchone()[0] is True, "Verified test user must exist in auth.users."
-
             cur_w.execute("select pg_backend_pid()")
             winner_pid = cur_w.fetchone()[0]
 
-            winner_paper_id = str(uuid.uuid4())
+            # Explicitly assume authenticated role with verified owner identity under RLS.
+            cur_w.execute("set local role authenticated")
+            cur_w.execute("select set_config('request.jwt.claim.sub', %s, true)", (user_a_id,))
             cur_w.execute(
                 "insert into public.papers (id, owner_id, title) values (%s, %s, 'Winner')",
                 (winner_paper_id, user_a_id),
@@ -830,7 +894,7 @@ def test_live_postgres_direct_23505_unique_violation_recovery():  # pragma: no c
         racer_pid_holder: dict[str, int | None] = {"pid": None}
 
         def run_racer():
-            with psycopg.connect(dsn, autocommit=False) as conn_racer:
+            with psycopg.connect(harness_dsn, autocommit=False) as conn_racer:
                 with conn_racer.cursor() as cur_r:
                     cur_r.execute("select pg_backend_pid()")
                     racer_pid = cur_r.fetchone()[0]
@@ -854,7 +918,7 @@ def test_live_postgres_direct_23505_unique_violation_recovery():  # pragma: no c
                 racer_pid = racer_pid_holder["pid"]
             if racer_pid is None:
                 return False
-            with psycopg.connect(dsn, autocommit=True) as conn_obs:
+            with psycopg.connect(harness_dsn, autocommit=True) as conn_obs:
                 with conn_obs.cursor() as cur_obs:
                     cur_obs.execute(
                         "select state = 'active' and wait_event_type = 'Lock' "
@@ -876,16 +940,104 @@ def test_live_postgres_direct_23505_unique_violation_recovery():  # pragma: no c
             assert rpc_result["created"] is False
 
             with conn_winner.cursor() as cur_chk:
+                cur_chk.execute("set local role authenticated")
+                cur_chk.execute("select set_config('request.jwt.claim.sub', %s, true)", (user_a_id,))
                 cur_chk.execute(
                     "select count(*) from public.papers where owner_id = %s and title in ('Winner', 'Racer')",
                     (user_a_id,),
                 )
                 assert cur_chk.fetchone()[0] == 1
+            conn_winner.commit()
         finally:
+            try:
+                conn_winner.rollback()
+            except Exception:
+                pass
             with conn_winner.cursor() as cur_del:
-                cur_del.execute("delete from public.papers where id = %s", (winner_paper_id,))
+                cur_del.execute("set local role authenticated")
+                cur_del.execute("select set_config('request.jwt.claim.sub', %s, true)", (user_a_id,))
+                cur_del.execute(
+                    "delete from public.papers where id = %s and owner_id = %s",
+                    (winner_paper_id, user_a_id),
+                )
                 assert cur_del.rowcount == 1
             conn_winner.commit()
+
+
+def test_harness_dsn_validation_and_role_safety_checks(monkeypatch):
+    monkeypatch.setenv("TEST_SUPABASE_URL", "https://eeipjpnxbqjbgmqlxpxp.supabase.co")
+    monkeypatch.setenv("TEST_SUPABASE_PUBLISHABLE_KEY", "sb_pub")
+    monkeypatch.setenv("TEST_SUPABASE_USER_A_JWT", "jwt-a")
+    monkeypatch.setenv("TEST_SUPABASE_USER_B_JWT", "jwt-b")
+    for var in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Never falls back to TEST_POSTGRES_DSN
+    monkeypatch.delenv("TEST_POSTGRES_HARNESS_DSN", raising=False)
+    monkeypatch.setenv("TEST_POSTGRES_DSN", "postgresql://runtime.eeipjpnxbqjbgmqlxpxp:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres")
+    with pytest.raises(AssertionError, match="TEST_POSTGRES_HARNESS_DSN must be configured"):
+        _require_live_postgres_env()
+
+    # Valid staging pooler DSN and direct DSN pass
+    valid_pooler = "postgresql://rg_staging_harness.eeipjpnxbqjbgmqlxpxp:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+    monkeypatch.setenv("TEST_POSTGRES_HARNESS_DSN", valid_pooler)
+    assert _require_live_postgres_env()[-1] == valid_pooler
+
+    # Rejects production project
+    with pytest.raises(AssertionError, match="production project"):
+        _validate_staging_harness_dsn(
+            "postgresql://u.uhwsbovuzmwvbgrynfiy:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+        )
+
+    # Rejects wrong non-staging project
+    with pytest.raises(AssertionError, match="approved staging project"):
+        _validate_staging_harness_dsn(
+            "postgresql://u.otherprojref00000:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+        )
+
+    # Rejects libpq redirection in DSN params
+    with pytest.raises(AssertionError, match="hostaddr"):
+        _validate_staging_harness_dsn(valid_pooler + "?hostaddr=127.0.0.1")
+
+    # Rejects libpq redirection env vars
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    with pytest.raises(AssertionError, match="PGHOSTADDR"):
+        _validate_staging_harness_dsn(valid_pooler)
+    monkeypatch.delenv("PGHOSTADDR", raising=False)
+
+    # Role safety verifier rejects superuser, BYPASSRLS, and missing memberships
+    class _FakeCur:
+        def __init__(self, row):
+            self._row = row
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, *_a, **_k):
+            return None
+
+        def fetchone(self):
+            return self._row
+
+    class _FakeConn:
+        def __init__(self, row):
+            self._row = row
+
+        def cursor(self):
+            return _FakeCur(self._row)
+
+    _verify_harness_role_safety(_FakeConn((False, False, True, True)))
+    with pytest.raises(AssertionError, match="superuser"):
+        _verify_harness_role_safety(_FakeConn((True, False, True, True)))
+    with pytest.raises(AssertionError, match="NOBYPASSRLS"):
+        _verify_harness_role_safety(_FakeConn((False, True, True, True)))
+    with pytest.raises(AssertionError, match="authenticated"):
+        _verify_harness_role_safety(_FakeConn((False, False, False, True)))
+    with pytest.raises(AssertionError, match="pg_read_all_stats"):
+        _verify_harness_role_safety(_FakeConn((False, False, True, False)))
 
 
 def test_integration_helpers_validate_cleanup_identity_sync_and_strict_mode(monkeypatch):
