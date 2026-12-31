@@ -171,6 +171,36 @@ jobs:
         run: |
           python -m pytest             backend/tests/integration/test_postgres_status_store.py::test_concurrent_missing_row_claim_and_stale_worker_fencing             backend/tests/integration/test_postgres_status_store.py::test_alias_claim_rejects_different_canonical_paper             backend/tests/integration/test_postgres_status_store.py::test_postgres_alias_foreign_key_cascade_removes_only_owned_mapping             backend/tests/integration/test_staging_validation.py::test_live_staging_supabase_two_user_workspace_and_deliverable_isolation             backend/tests/integration/test_staging_validation.py::test_live_staging_neo4j_connectivity_and_constraints             backend/tests/integration/test_staging_validation.py::test_live_staging_pgvector_roundtrip             backend/tests/integration/test_staging_validation.py::test_live_staging_pgvector_adapter_acceptance             backend/tests/integration/test_staging_validation.py::test_live_staging_external_ai_provider_smoke             backend/tests/test_paper_identity.py::test_live_supabase_paper_creation_aliases_and_idempotency             backend/tests/test_paper_identity.py::test_live_supabase_alias_conflict_and_transaction_rollback             backend/tests/test_paper_identity.py::test_live_supabase_concurrent_resolution_advisory_locks_and_conflicts             backend/tests/test_paper_identity.py::test_live_supabase_rls_user_isolation_and_unauthenticated_rejection             backend/tests/test_paper_identity.py::test_live_postgres_direct_23505_unique_violation_recovery             backend/tests/test_private_assets.py::test_live_supabase_private_storage_and_rls_isolation             backend/tests/test_graph_phase9b.py::test_local_neo4j_schema_and_roundtrip_isolation             --strict-markers --junitxml=/tmp/live-staging-junit.xml -q -rs
           python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/live-staging-junit.xml'))"
+      - name: Phase C — Run authenticated FastAPI OA PDF recovery E2E (staging)
+        env:
+          APP_ENV: staging
+          INGESTION_STATUS_BACKEND: postgres
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          RG_STRICT_LIVE_TESTS: "1"
+          RG_RUN_OA_PDF_E2E_STAGING: "1"
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
+          TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          NEO4J_USERNAME: ${{ secrets.TEST_NEO4J_USER }}
+          NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_LLM_MODEL: gemini-3.1-flash-lite
+          GEMINI_EMBEDDING_MODEL: gemini-embedding-001
+          GEMINI_EMBEDDING_DIMENSION: "768"
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: |
+          python -m pytest backend/tests/integration/test_staging_oa_pdf_e2e.py --strict-markers --junitxml=/tmp/oa-pdf-e2e-junit.xml -v -s -rs
+          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/oa-pdf-e2e-junit.xml'))"
 
   ai-provider-diagnostics:
     name: Opt-In External AI Provider Diagnostics
