@@ -71,6 +71,7 @@ _ACCEPTED_PDF_CONTENT_TYPES = frozenset({"application/pdf", "application/x-pdf"}
 _AMBIGUOUS_BINARY_TYPES = frozenset({"application/octet-stream", "binary/octet-stream", "unknown"})
 _REJECTED_PAGE_TYPES = frozenset({"text/html", "application/xhtml+xml", "application/json", "text/xml", "application/xml"})
 _LANDING_PAGE_HOSTS = frozenset({"doi.org", "dx.doi.org", "openalex.org", "api.openalex.org"})
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _ARXIV_ID_PATTERN = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z-]+)?/\d{7})(?:v\d+)?$", re.IGNORECASE)
 _ARXIV_DOI_PATTERN = re.compile(r"^10\.48550/arxiv\.(.+)$", re.IGNORECASE)
 
@@ -294,6 +295,34 @@ class _PinnedPublicHTTPSAdapter(HTTPAdapter):
         return self._make_pool(url)
 
 
+def _is_public_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_nat64_public_v4: bool = False,
+) -> bool:
+    """Return True only for strictly public, globally routable IP addresses.
+
+    On NAT64/DNS64 networks (RFC 6052, 64:ff9b::/96), DNS synthesizes AAAA records
+    embedding the target IPv4 address in the low 32 bits, which Python marks
+    is_reserved=True. When ``allow_nat64_public_v4`` is enabled for DNS results,
+    extract and strictly validate the embedded IPv4 address so non-public targets
+    (loopback, private, link-local, metadata, reserved, multicast) stay rejected.
+    """
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_public_ip(ip_obj.ipv4_mapped, allow_nat64_public_v4=False)
+    if allow_nat64_public_v4 and isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _NAT64_WELL_KNOWN_PREFIX:
+        embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+        return _is_public_ip(embedded_v4, allow_nat64_public_v4=False)
+    return (
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_reserved
+        and not ip_obj.is_multicast
+    )
+
+
 def validate_scholarly_download_url(
     url: str,
     *,
@@ -332,7 +361,7 @@ def validate_scholarly_download_url(
     except ValueError:
         literal_ip = None
     if literal_ip is not None:
-        if not literal_ip.is_global or literal_ip.is_private or literal_ip.is_loopback or literal_ip.is_link_local or literal_ip.is_reserved or literal_ip.is_multicast:
+        if not _is_public_ip(literal_ip, allow_nat64_public_v4=False):
             raise PdfRetrievalError("The PDF host resolves to a non-public network address.", code="SECURITY_REJECTED")
         return [str(literal_ip)]
 
@@ -344,7 +373,7 @@ def validate_scholarly_download_url(
             raise PdfRetrievalError("The PDF host could not be resolved.", code="NETWORK_ERROR", retryable=True)
         for address in addresses:
             ip_obj = ipaddress.ip_address(address)
-            if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+            if not _is_public_ip(ip_obj, allow_nat64_public_v4=True):
                 raise PdfRetrievalError("The PDF host resolves to a non-public network address.", code="SECURITY_REJECTED")
         return addresses
     except PdfRetrievalError:

@@ -584,3 +584,40 @@ def test_19_dns_rebinding_mixed_dns_preferred_url_and_log_redaction(monkeypatch,
     assert "10.0.0.12" not in caplog.text
     assert "token=" not in caplog.text
 
+
+def test_20_nat64_dns64_public_v4_allowed_and_non_public_v4_rejected():
+    def _mk(ip: str):
+        fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        addr = (ip, 443, 0, 0) if fam == socket.AF_INET6 else (ip, 443)
+        return [(fam, socket.SOCK_STREAM, 6, "", addr)]
+
+    # DNS64 synthesized AAAA for public IPv4 (151.101.3.42) is permitted alongside IPv4.
+    ips = pdf_retrieval.validate_scholarly_download_url(
+        "https://arxiv.org/pdf/2512.09492",
+        resolver=lambda _h, _p, **_k: _mk("151.101.3.42") + _mk("64:ff9b::9765:32a"),
+    )
+    assert ips[0] == "151.101.3.42"
+    assert "64:ff9b::9765:32a" in ips
+
+    # DNS64 embedding loopback, private, metadata, or local-use NAT64 prefix MUST be rejected.
+    for bad_ip in (
+        "64:ff9b::7f00:1",       # 127.0.0.1
+        "64:ff9b::a00:1",        # 10.0.0.1
+        "64:ff9b::a9fe:a9fe",    # 169.254.169.254
+        "64:ff9b::c0a8:101",     # 192.168.1.1
+        "64:ff9b:1::9765:32a",   # RFC 8215 local-use NAT64
+        "::ffff:127.0.0.1",      # IPv4-mapped loopback
+        "::ffff:169.254.169.254",
+    ):
+        with pytest.raises(pdf_retrieval.PdfRetrievalError) as exc_info:
+            pdf_retrieval.validate_scholarly_download_url(
+                "https://evil-dns64.example.org/paper.pdf",
+                resolver=lambda _h, _p, _b=bad_ip, **_k: _mk(_b),
+            )
+        assert exc_info.value.code == "SECURITY_REJECTED", bad_ip
+
+    # Raw literal NAT64 URL stays rejected.
+    with pytest.raises(pdf_retrieval.PdfRetrievalError) as exc_lit:
+        pdf_retrieval.validate_scholarly_download_url("https://[64:ff9b::9765:32a]/paper.pdf")
+    assert exc_lit.value.code == "SECURITY_REJECTED"
+
