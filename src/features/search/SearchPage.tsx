@@ -54,20 +54,38 @@ export const SearchPage: React.FC = () => {
   const searchIntentKey = useRef(`search-${crypto.randomUUID()}`);
   const recordedSearchIntent = useRef(false);
 
-  const startIngestion = async (paper: Paper) => {
+  const startIngestion = async (paper: Paper, preferredSourceUrl?: string) => {
     setIngestingId(paper.id);
     setIngestionError(null);
     try {
-      const status = await ingestPaper(paper.id);
+      const status = await ingestPaper(paper.id, preferredSourceUrl ? { preferredSourceUrl } : undefined);
       setIngestion(previous => ({ ...previous, [paper.id]: status }));
       if (status.status === 'ready') {
-        notify({ type: 'success', title: 'Paper indexing complete', description: `“${paper.title}” is ready for research.` });
+        notify({
+          type: 'success',
+          title: status.recovered_from_alternate ? 'PDF recovered & indexed' : 'Paper indexing complete',
+          description: status.recovered_from_alternate && status.winning_provider
+            ? `Recovered from ${status.winning_provider}. “${paper.title}” is ready for research.`
+            : `“${paper.title}” is ready for research.`,
+        });
       } else if (status.status === 'abstract_only') {
-        notify({ type: 'warning', title: 'Paper partially indexed', description: 'Full text was unavailable; abstract metadata remains searchable.' });
+        notify({
+          type: 'warning',
+          title: 'Direct PDF unavailable',
+          description: status.retrieval_message || 'Full text was unavailable; abstract metadata remains searchable.',
+        });
       } else if (status.status === 'failed') {
-        notify({ type: 'error', title: 'Paper indexing failed', description: status.error || 'The paper could not be indexed.' });
+        notify({
+          type: 'error',
+          title: 'PDF retrieval failed',
+          description: status.retrieval_message || status.error || 'The paper could not be indexed.',
+        });
       } else {
-        notify({ type: 'info', title: 'Paper indexing started', description: 'ResearchGraph is preparing this paper for search.' });
+        notify({
+          type: 'info',
+          title: status.retrieval_status === 'trying_alternatives' ? 'Trying alternate PDF sources' : 'Paper indexing started',
+          description: status.retrieval_message || 'ResearchGraph is preparing this paper for search.',
+        });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Paper indexing could not be started.';
@@ -354,7 +372,7 @@ export const SearchPage: React.FC = () => {
                 </div>
                 <div className="flex flex-wrap items-center gap-2 sm:max-w-[230px] sm:justify-end">
                   <button type="button" onClick={() => openPaper(paper)} className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"><BookOpen className="h-3.5 w-3.5" /> Open paper</button>
-                  <button type="button" onClick={() => void startIngestion(paper)} title="Indexes this publicly available scholarly paper for AI research." disabled={ingestingId === paper.id || paperIsProcessing || ['ready', 'abstract_only'].includes(paperStatus || '')} className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/50 px-3 text-xs font-semibold text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:cursor-not-allowed disabled:opacity-65"><Database className="h-3.5 w-3.5" />{ingestingId === paper.id ? 'Starting…' : paperIsProcessing ? 'Processing…' : ['ready', 'abstract_only'].includes(paperStatus || '') ? 'Indexed' : 'Index paper'}</button>
+                  <button type="button" onClick={() => void startIngestion(paper)} title="Indexes this publicly available scholarly paper for AI research." disabled={ingestingId === paper.id || paperIsProcessing || paperStatus === 'ready'} className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/50 px-3 text-xs font-semibold text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:cursor-not-allowed disabled:opacity-65"><Database className="h-3.5 w-3.5" />{ingestingId === paper.id ? 'Starting…' : paperIsProcessing ? 'Processing…' : paperStatus === 'ready' ? 'Indexed' : paperStatus === 'abstract_only' ? 'Retry full text' : 'Index paper'}</button>
                   <button type="button" onClick={() => toggleSavedPaper(paper.id)} aria-label={saved ? 'Remove from saved papers' : 'Save paper'} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${saved ? 'border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}>{saved ? <Check className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}{saved ? 'Saved' : 'Save'}</button>
                   <button type="button" onClick={() => void addPaperToWorkspaceState(paper).catch(() => undefined)} disabled={inWorkspace} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium ${inWorkspace ? 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}>{inWorkspace ? 'In Workspace' : '+ Workspace'}</button>
                   <button type="button" onClick={() => toggleComparisonPaper(paper.id)} disabled={!compared && comparisonPaperIds.length >= 10} aria-pressed={compared} title={!compared && comparisonPaperIds.length >= 10 ? 'Remove a paper from the current comparison first (maximum 10)' : undefined} className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45 ${compared ? 'border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300' : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'}`}><GitCompare className="h-3.5 w-3.5" />{compared ? 'Selected' : 'Compare'}</button>
@@ -362,12 +380,70 @@ export const SearchPage: React.FC = () => {
                   {paper.url && <a href={paper.url} target="_blank" rel="noreferrer" className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400" aria-label="Open original source"><ExternalLink className="h-3.5 w-3.5" /> Source</a>}
                 </div>
               </div>
-              {ingestion[paper.id] && <div role="status" className={`mt-3 rounded-lg px-3 py-2 text-xs ${ingestion[paper.id].status === 'failed' ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300' : ingestion[paper.id].status === 'ready' ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300' : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300'}`}>
-                <span className="font-semibold">{({ metadata_available: 'Metadata available', downloading: 'Downloading full text', extracting: 'Extracting text', indexing: 'Creating embeddings and graph', ready: 'Ready for AI research', abstract_only: 'Abstract only', failed: 'Processing failed', discovered: 'Not indexed' } as Record<string, string>)[ingestion[paper.id].status] || 'Queued for processing'}</span>
-                {ingestion[paper.id].error && <span>: {ingestion[paper.id].error}</span>}
-                {ingestion[paper.id].status === 'abstract_only' && <span>: no accessible open-access PDF was found, so full text was not indexed.</span>}
-                {ingestion[paper.id].status === 'failed' && <button type="button" onClick={() => void startIngestion(paper)} className="ml-2 font-semibold underline">Retry</button>}
-              </div>}
+              {ingestion[paper.id] && (() => {
+                const st = ingestion[paper.id];
+                const retrievalLabel: Record<string, string> = {
+                  finding_sources: 'Finding available PDF sources',
+                  downloading_primary: 'Downloading from primary source',
+                  trying_alternatives: 'Primary source unavailable; trying alternatives',
+                  recovered_alternate: 'PDF recovered from an alternate source',
+                  downloaded: 'PDF available for ingestion',
+                  direct_pdf_unavailable: 'Direct PDF unavailable; source page available',
+                  no_source: 'Direct PDF unavailable',
+                  failed: 'Download failed; retry available',
+                };
+                const baseLabel: Record<string, string> = {
+                  metadata_available: 'Metadata available',
+                  downloading: 'Downloading full text',
+                  extracting: 'Extracting text',
+                  indexing: 'Creating embeddings and graph',
+                  ready: 'Ready for AI research',
+                  abstract_only: 'Direct PDF unavailable; abstract indexed',
+                  failed: 'Download failed; retry available',
+                  discovered: 'Not indexed',
+                };
+                const headline = (st.retrieval_status && retrievalLabel[st.retrieval_status])
+                  || baseLabel[st.status]
+                  || 'Queued for processing';
+                const detail = st.retrieval_message || st.message || st.error;
+                const articleUrl = st.source_article_url || paper.url;
+                const repoUrl = st.repository_urls?.[0];
+                const altCandidates = (st.pdf_candidates || []).filter(c => c.source_kind === 'direct_pdf');
+                const showFallbackActions = st.status === 'failed' || st.status === 'abstract_only' || st.retrieval_status === 'direct_pdf_unavailable';
+                return (
+                  <div role="status" className={`mt-3 rounded-lg px-3 py-2 text-xs ${st.status === 'failed' ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300' : st.status === 'ready' ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300' : st.status === 'abstract_only' ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300' : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300'}`}>
+                    <span className="font-semibold">{headline}</span>
+                    {detail && <span> — {detail}</span>}
+                    {showFallbackActions && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        {articleUrl && (
+                          <a href={articleUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 rounded-md border border-current/25 px-2 py-1 font-semibold hover:bg-black/5 dark:hover:bg-white/10">
+                            <ExternalLink className="h-3 w-3" /> Open source article
+                          </a>
+                        )}
+                        {repoUrl && repoUrl !== articleUrl && (
+                          <a href={repoUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 rounded-md border border-current/25 px-2 py-1 font-semibold hover:bg-black/5 dark:hover:bg-white/10">
+                            <ExternalLink className="h-3 w-3" /> Open repository page
+                          </a>
+                        )}
+                        <button type="button" onClick={() => void startIngestion(paper)} className="inline-flex items-center gap-1 rounded-md border border-current/25 px-2 py-1 font-semibold hover:bg-black/5 dark:hover:bg-white/10">
+                          Retry PDF retrieval
+                        </button>
+                        {altCandidates.length > 1 && altCandidates.map(cand => (
+                          <button
+                            key={cand.url}
+                            type="button"
+                            onClick={() => void startIngestion(paper, cand.url)}
+                            className="inline-flex items-center gap-1 rounded-md border border-current/25 px-2 py-1 font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                          >
+                            Try {cand.provider}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </article>;
           })}
           {loading && papers.length > 0 && <p role="status" className="py-3 text-center text-sm text-slate-500 dark:text-slate-400"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />Loading more papers…</p>}
