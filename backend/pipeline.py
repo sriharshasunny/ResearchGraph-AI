@@ -2803,8 +2803,9 @@ def _neo4j_query_timeout_seconds() -> float:
 def _neo4j_run(runner: Any, cypher: str, **params: Any):
     if type(runner).__module__.startswith("neo4j"):
         try:
-            from neo4j import Query
-            return runner.run(Query(cypher, timeout=_neo4j_query_timeout_seconds()), **params)
+            from neo4j import Query, Session
+            if isinstance(runner, Session):
+                return runner.run(Query(cypher, timeout=_neo4j_query_timeout_seconds()), **params)
         except ImportError:
             pass
     return runner.run(cypher, **params)
