@@ -1540,10 +1540,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         tf.pv.rotation.y = tf.basePsi + tf.norm * pose.tailSpread * 0.44;
       }
 
-      // Apply shoulder, hand/wrist, and individual primary feather fan articulation!
+      // Apply asymmetric left/right shoulder, hand/wrist, and individual primary feather fan articulation!
       const foldSweepY = pose.wingFold * 1.24;
-      wl.sh.rotation.z = pose.shoulderZ;
-      wr.sh.rotation.z = -pose.shoulderZ;
+      wl.sh.rotation.z = pose.leftShoulderZ;
+      wr.sh.rotation.z = -pose.rightShoulderZ;
       wl.sh.rotation.y = foldSweepY;
       wr.sh.rotation.y = -foldSweepY;
       wl.hand.rotation.z = pose.handZ;

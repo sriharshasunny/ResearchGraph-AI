@@ -32,9 +32,11 @@ export const BIRD_CONFIG = {
   /** Maximum frame delta (seconds) so tab switches never cause teleporting. */
   maxDt: 0.045,
 
-  // Sky flight durations (seconds) — relaxed 10–15s flight before getting tired and landing
+  // Sky flight durations (seconds) — relaxed flying before getting tired and landing
   takeoffDuration: [1.9, 2.35] as const,
-  flyingDuration: [10.0, 15.0] as const,
+  flyingDuration: [10.0, 14.0] as const,
+  /** Guaranteed free roaming across the sky AFTER throwing the collected paper into the globe. */
+  postThrowFreeRoamDuration: [7.0, 10.0] as const,
   approachingDuration: [2.2, 2.9] as const,
   landingDuration: [1.55, 1.95] as const,
 
@@ -116,8 +118,9 @@ export interface BirdPoseOutput {
   tailPitch: number;
   /** 0 = fully spread flying wings, 1 = neatly folded perched wings. */
   wingFold: number;
-  /** Left/right shoulder Z angle (rad). */
-  shoulderZ: number;
+  /** Left & right shoulder Z angles (rad) — allows subtle asymmetric balance swing while walking! */
+  leftShoulderZ: number;
+  rightShoulderZ: number;
   /** Left/right hand/wrist Z angle (rad). */
   handZ: number;
   /** Left/right hand sweep-back Y offset (rad) for asymmetric upstroke & sleek feather tuck. */
@@ -211,6 +214,8 @@ export class BirdBehaviorController {
   private flapPhase = 0;
   private shrugProg = 0;
   private shrugTimer = randRange(4.0, 8.5);
+  private shakeProg = 0;
+  private shakeTimer = randRange(3.2, 6.8);
   private blinkTimer = randRange(BIRD_CONFIG.blinkInterval[0], BIRD_CONFIG.blinkInterval[1]);
   private blinkProg = 0;
 
@@ -220,14 +225,18 @@ export class BirdBehaviorController {
   private c2 = new THREE.Vector3();
   private c3 = new THREE.Vector3();
 
-  // Flight sub-behavior (varied sweeping loops, energy-driven soaring, random-spot paper errands)
-  private flySeed = randRange(0, Math.PI * 2);
-  private flyStyle: 'figure8' | 'glide_arc' | 'globe_circle' = 'figure8';
+  // Flight sub-behavior (free roaming waypoints, energy-driven soaring, random-spot paper errands)
   private flyBurstTimer = randRange(1.4, 2.6);
   private isFlappingBurst = true;
-  private energy = 1.0; // Drains over 10–15s flight; recharges while resting on search bar!
+  private energy = 1.0; // Drains over flight & post-throw free roam; recharges while resting!
   private wantsPaperErrand = false;
   private errandTriggerTime = 2.6;
+  private postThrowRemaining = 0;
+  private roamWaypoint = new THREE.Vector3(-0.2, 0.42, 1.48);
+  private roamWaypointTimer = 0;
+  private roamSpeed = 0.72;
+  private flyVel = new THREE.Vector3(0.4, 0.08, 0);
+  private lastRoamZone = -1;
   private pickupSpotIndex = -1;
   private pickupDuration = 2.3;
   private carryDuration = 2.4;
@@ -308,6 +317,45 @@ export class BirdBehaviorController {
     chosen.x = THREE.MathUtils.clamp(chosen.x + randRange(-0.10, 0.10), -vw * 0.42, rightLimit);
     chosen.y = THREE.MathUtils.clamp(chosen.y + randRange(-0.06, 0.06), -vh * 0.26, vh * 0.40);
     return chosen;
+  }
+
+  /**
+   * Pick a varied open-sky destination so the bird roams freely here and there
+   * across mountains, upper galaxy sky, lower valley, and near the globe.
+   */
+  private pickFreeRoamWaypoint(anchors: BirdAnchors): THREE.Vector3 {
+    const gX = anchors.globePos.x || 0.85;
+    const vw = anchors.viewW;
+    const vh = anchors.viewH;
+    const rightLimit = gX - anchors.globeRadius * 0.92;
+    const perchY = anchors.buttonPerch.y;
+
+    const zones: Array<[number, number, number]> = [
+      // Upper-left mountain mist
+      [-vw * 0.30, Math.min(vh * 0.38, perchY + 0.62), 1.56],
+      // Center-high peaks
+      [THREE.MathUtils.lerp(anchors.buttonPerch.x, rightLimit, 0.45), Math.min(vh * 0.40, perchY + 0.68), 1.44],
+      // Mid-right near globe rim
+      [rightLimit - 0.14, perchY + 0.34, 1.52],
+      // Lower-center valley clouds (above search bar)
+      [THREE.MathUtils.lerp(anchors.buttonPerch.x + 0.25, rightLimit, 0.56), Math.max(perchY + 0.18, 0.08), 1.58],
+      // Far-right upper sky arc in front of globe
+      [gX - anchors.globeRadius * 0.55, Math.min(vh * 0.36, perchY + 0.58), 1.66],
+      // Open left-mid sky overlooking search bar
+      [anchors.buttonPerch.x - 0.28, perchY + 0.42, 1.50],
+    ];
+
+    let idx = Math.floor(Math.random() * zones.length);
+    if (idx === this.lastRoamZone) {
+      idx = (idx + 1 + Math.floor(Math.random() * (zones.length - 1))) % zones.length;
+    }
+    this.lastRoamZone = idx;
+    const [zx, zy, zz] = zones[idx];
+    return new THREE.Vector3(
+      THREE.MathUtils.clamp(zx + randRange(-0.14, 0.14), -vw * 0.46, gX - anchors.globeRadius * 0.48),
+      THREE.MathUtils.clamp(zy + randRange(-0.08, 0.08), Math.max(0.08, perchY + 0.18), vh * 0.42),
+      THREE.MathUtils.clamp(zz + randRange(-0.06, 0.06), 1.28, 1.76)
+    );
   }
 
   private pickNextPerchState(anchors: BirdAnchors): BirdState {
@@ -418,11 +466,16 @@ export class BirdBehaviorController {
       this.c3.set(destX, destY, 1.48);
     } else if (next === 'flying') {
       this.stateDuration = randRange(BIRD_CONFIG.flyingDuration[0], BIRD_CONFIG.flyingDuration[1]);
-      this.flySeed = randRange(0, Math.PI * 2);
-      const r = Math.random();
-      this.flyStyle = r < 0.38 ? 'figure8' : r < 0.72 ? 'glide_arc' : 'globe_circle';
-      this.flyBurstTimer = randRange(1.2, 2.4);
-      this.isFlappingBurst = Math.random() < 0.5;
+      this.postThrowRemaining = 0;
+      this.roamWaypoint.copy(this.pickFreeRoamWaypoint(anchors));
+      this.roamWaypointTimer = randRange(2.0, 3.4);
+      this.flyBurstTimer = randRange(1.2, 2.2);
+      this.isFlappingBurst = Math.random() < 0.55;
+      this.flyVel.set(
+        Math.sin(this.yaw) * 0.55,
+        Math.max(-0.1, Math.min(0.15, -Math.sin(this.pitch) * 0.4)),
+        Math.cos(this.yaw) * 0.25
+      );
     } else if (next === 'approaching') {
       // Smooth wide descending approach — ALWAYS stays strictly above the z-10 search bar!
       this.stateDuration = randRange(BIRD_CONFIG.approachingDuration[0], BIRD_CONFIG.approachingDuration[1]);
@@ -499,6 +552,9 @@ export class BirdBehaviorController {
     let leftLegScale = 1;
     let rightLegScale = 1;
     let wingBobY = 0;
+    let walkWingSwing = 0;
+    let walkWingLoosen = 0;
+    let shakeRoll = 0;
     let bodyPitchOverride: number | null = null;
     let bodyYawOverride: number | null = null;
     let bodyBankOverride: number | null = null;
@@ -543,16 +599,33 @@ export class BirdBehaviorController {
       }
       const shrug = this.shrugProg > 0 ? Math.sin(this.shrugProg * Math.PI) : 0;
 
+      // Occasional quick realistic feather-shake ruffle (body + folded wings + tail shiver!)
+      this.shakeTimer -= dt;
+      if (this.shakeTimer <= 0 && this.shakeProg <= 0 && !this.reducedMotion) {
+        this.shakeProg = 0.001;
+        this.shakeTimer = randRange(4.8, 9.5);
+      }
+      let shakeEnv = 0;
+      if (this.shakeProg > 0) {
+        this.shakeProg += dt * 2.3;
+        if (this.shakeProg >= 1) this.shakeProg = 0;
+        else {
+          shakeEnv = Math.sin(this.shakeProg * Math.PI);
+          shakeRoll = Math.sin(this.shakeProg * Math.PI * 10) * 0.16 * shakeEnv;
+        }
+      }
+
       // Natural stillness — almost zero drift!
       this.pos.set(this.perchX, anchors.buttonPerch.y + breathe, anchors.buttonPerch.z);
       bodyYawOverride = this.onButton ? 0.56 : 0.42;
       bodyPitchOverride = isRest ? -0.04 + Math.sin(elapsed * breatheFreq) * 0.015 : -0.02;
       bodyBankOverride = 0;
 
-      wantFold = 1 - shrug * 0.16;
+      wantFold = 1 - shrug * 0.18 - shakeEnv * 0.22;
       wantLegs = 1;
       wantTailPitch = flick;
-      wantTailSpread = shrug * 0.14;
+      wantTailSpread = shrug * 0.14 + shakeEnv * 0.28;
+      walkWingLoosen = shakeEnv * 0.16;
       trailOpacityTarget = 0;
       shadowOpacity = 0.85;
 
@@ -602,7 +675,9 @@ export class BirdBehaviorController {
         this.enterState(this.pickNextPerchState(anchors), anchors);
       }
     } else if (this.state === 'walking') {
-      // Real discrete alternating-foot stepping along the search bar top rim (NO sideways sliding!)
+      // Realistic alternating-foot walking along the white search bar:
+      // distinct swing vs stance leg phases, lateral weight transfer, head bob,
+      // tail counterbalance wag, AND subtle asymmetric wing balance swings!
       const u = Math.min(1, this.stateTime / this.stateDuration);
       const stepFloat = u * this.walkTotalSteps;
       const stepIndex = Math.min(this.walkTotalSteps - 1, Math.floor(stepFloat));
@@ -614,27 +689,35 @@ export class BirdBehaviorController {
       this.perchX = THREE.MathUtils.lerp(this.walkStartX, this.walkTargetX, progress);
 
       const isLeftStep = stepIndex % 2 === 0;
+      const sideSign = isLeftStep ? 1 : -1;
       const swing = Math.sin(sub * Math.PI);
-      const stride = (isLeftStep ? 1 : -1) * swing * 0.46;
+      const stride = sideSign * swing * 0.52;
+
+      // Swinging foot lifts high & reaches forward; planted stance foot pushes steadily backward
       leftLegStride = stride;
       rightLegStride = -stride;
-      leftLegScale = isLeftStep ? 1 - swing * 0.16 : 1;
-      rightLegScale = isLeftStep ? 1 : 1 - swing * 0.16;
+      leftLegScale = isLeftStep ? 1 - swing * 0.24 : 1.0 - (1 - swing) * 0.05;
+      rightLegScale = isLeftStep ? 1.0 - (1 - swing) * 0.05 : 1 - swing * 0.24;
 
-      // Subtle authentic vertical weight shift & pigeon-like head bob synced to steps
-      const stepBounce = swing * 0.0095;
+      // Weight transfer body sway, forward-back rock, and subtle pigeon-style head bob!
+      const stepBounce = swing * 0.012;
       this.pos.set(this.perchX, anchors.buttonPerch.y + stepBounce, anchors.buttonPerch.z);
-      bodyYawOverride = this.walkDir < 0 ? -1.32 : 1.32;
-      bodyPitchOverride = 0.05 + swing * 0.045;
-      bodyBankOverride = (isLeftStep ? 1 : -1) * swing * 0.05;
-      this.targetHeadYaw = 0;
-      this.targetHeadPitch = 0.12 - swing * 0.14;
-      this.targetHeadRoll = 0;
-      wantFold = 1;
+      bodyYawOverride = (this.walkDir < 0 ? -1.28 : 1.28) + sideSign * swing * 0.14;
+      bodyPitchOverride = 0.06 + Math.sin(sub * Math.PI * 2) * 0.065;
+      bodyBankOverride = sideSign * swing * 0.095;
+      this.targetHeadYaw = sideSign * swing * 0.10;
+      this.targetHeadPitch = 0.16 - swing * 0.20;
+      this.targetHeadRoll = -sideSign * swing * 0.08;
+
+      // Subtle wing looseness & asymmetric balance swing on every step!
+      walkWingLoosen = 0.06 + swing * 0.11;
+      walkWingSwing = sideSign * swing * 0.13;
+      wantFold = 1 - walkWingLoosen;
       wantLegs = 1;
-      wantTailPitch = -0.06 + swing * 0.08;
+      wantTailPitch = -0.05 + swing * 0.12;
+      wantTailSpread = 0.10 + swing * 0.16;
       trailOpacityTarget = 0;
-      shadowOpacity = Math.max(0.55, 0.85 - stepBounce * 18);
+      shadowOpacity = Math.max(0.50, 0.85 - stepBounce * 18);
 
       if (u >= 1) {
         this.perchX = this.walkTargetX;
@@ -796,62 +879,62 @@ export class BirdBehaviorController {
           this.paperSubPhase = 'done';
           this.carryingPaper = false;
           paperEvent = { type: 'release_to_globe' };
-          this.flyBurstTimer = 2.0;
-          this.isFlappingBurst = false;
+          // GUARANTEED 7–10 seconds of free roaming here & there across the sky AFTER throwing the paper!
+          this.postThrowRemaining = randRange(
+            BIRD_CONFIG.postThrowFreeRoamDuration[0],
+            BIRD_CONFIG.postThrowFreeRoamDuration[1]
+          );
+          this.stateDuration = this.stateTime + this.postThrowRemaining;
+          this.roamWaypoint.copy(this.pickFreeRoamWaypoint(anchors));
+          this.roamWaypointTimer = randRange(2.0, 3.0);
+          this.flyBurstTimer = 1.6;
+          this.isFlappingBurst = true;
+          this.flyVel.set(-0.28, 0.22, 0.12);
         }
       } else {
-        // Varied, relaxed soaring loops — glides more often as the bird gets tired (energy < 0.32)!
-        const tiredFactor = this.energy < 0.32 ? 1.55 : 1.0;
+        // Free wandering here & there across the open sky (steering between varied waypoints!)
+        if (this.paperSubPhase === 'done') {
+          this.postThrowRemaining = Math.max(0, this.postThrowRemaining - dt);
+          this.energy = Math.max(0, this.postThrowRemaining / BIRD_CONFIG.postThrowFreeRoamDuration[1]);
+        }
+        const tiredFactor = this.energy < 0.30 ? 1.55 : 1.0;
         this.flyBurstTimer -= dt;
         if (this.flyBurstTimer <= 0) {
           this.isFlappingBurst = !this.isFlappingBurst;
           this.flyBurstTimer = this.isFlappingBurst
-            ? randRange(1.0, 1.8) / tiredFactor
-            : randRange(1.8, 3.2) * tiredFactor;
+            ? randRange(1.1, 2.0) / tiredFactor
+            : randRange(1.7, 3.0) * tiredFactor;
         }
         isGliding = !this.isFlappingBurst;
-        flapRate = isGliding ? 0.55 : BIRD_CONFIG.cruiseFlapRate * (this.energy < 0.25 ? 0.88 : 1.0);
-        flapAmp = isGliding ? 0.04 : 0.50;
-        wantTailSpread = isGliding ? 0.32 : 0.08;
+        flapRate = isGliding ? 0.65 : BIRD_CONFIG.cruiseFlapRate * (this.energy < 0.25 ? 0.88 : 1.0);
+        flapAmp = isGliding ? 0.05 : 0.60;
+        wantTailSpread = isGliding ? 0.34 : 0.10;
 
-        const gX = anchors.globePos.x || 0.85;
-        const centerX = THREE.MathUtils.lerp(anchors.buttonPerch.x + 0.10, gX - anchors.globeRadius * 0.95, 0.48);
-        const ampX = Math.max(0.45, Math.min(0.88, (gX - anchors.globeRadius * 0.85 - anchors.buttonPerch.x) * 0.74));
-        const baseY = Math.max(0.28, anchors.buttonPerch.y + 0.48);
-        const w = this.stateTime * 0.42 + this.flySeed;
-
-        let tx = centerX;
-        let ty = baseY;
-        let tz = 1.48;
-        if (this.flyStyle === 'figure8') {
-          tx = centerX + Math.sin(w) * ampX;
-          ty = baseY + Math.sin(w * 2) * 0.20;
-          tz = 1.44 + Math.cos(w) * 0.22;
-        } else if (this.flyStyle === 'glide_arc') {
-          tx = centerX + Math.sin(w * 0.85) * ampX * 1.06;
-          ty = baseY + Math.cos(w * 1.15) * 0.22;
-          tz = 1.48 + Math.sin(w * 0.7) * 0.18;
-        } else {
-          tx = centerX + ampX * 0.35 + Math.cos(w * 1.05) * ampX * 0.65;
-          ty = baseY + Math.sin(w * 1.05) * 0.22;
-          tz = 1.50 + Math.sin(w * 1.05) * 0.22;
+        this.roamWaypointTimer -= dt;
+        const distToWp = this.pos.distanceTo(this.roamWaypoint);
+        if (distToWp < 0.28 || this.roamWaypointTimer <= 0) {
+          this.roamWaypoint.copy(this.pickFreeRoamWaypoint(anchors));
+          this.roamWaypointTimer = randRange(2.1, 3.6);
         }
 
-        // Smooth steering toward the sky trajectory (never snaps!)
-        const steerAlpha = Math.min(1, dt * 1.85);
-        this.pos.x = THREE.MathUtils.lerp(
-          this.pos.x,
-          THREE.MathUtils.clamp(tx, -anchors.viewW * 0.46, gX - anchors.globeRadius * 0.95),
-          steerAlpha
-        );
-        this.pos.y = THREE.MathUtils.lerp(
-          this.pos.y,
-          THREE.MathUtils.clamp(ty, Math.max(0.16, anchors.buttonPerch.y + 0.24), anchors.viewH * 0.44),
-          steerAlpha
-        );
-        this.pos.z = THREE.MathUtils.lerp(this.pos.z, THREE.MathUtils.clamp(tz, 1.24, 1.78), steerAlpha);
+        // Smooth organic velocity-damped steering toward the next random sky waypoint
+        this.tmpVec.subVectors(this.roamWaypoint, this.pos);
+        const targetDist = this.tmpVec.length() || 1;
+        this.roamSpeed = THREE.MathUtils.lerp(this.roamSpeed, isGliding ? 0.68 : 0.86, Math.min(1, dt * 1.8));
+        this.tmpVec.multiplyScalar(this.roamSpeed / targetDist);
+        this.flyVel.lerp(this.tmpVec, Math.min(1, dt * 2.15));
+        this.pos.addScaledVector(this.flyVel, dt);
 
-        if (this.stateTime >= this.stateDuration) {
+        const gX = anchors.globePos.x || 0.85;
+        this.pos.x = THREE.MathUtils.clamp(this.pos.x, -anchors.viewW * 0.48, gX - anchors.globeRadius * 0.45);
+        this.pos.y = THREE.MathUtils.clamp(this.pos.y, Math.max(0.08, anchors.buttonPerch.y + 0.16), anchors.viewH * 0.44);
+        this.pos.z = THREE.MathUtils.clamp(this.pos.z, 1.26, 1.78);
+
+        const readyToLand =
+          this.paperSubPhase === 'done'
+            ? this.postThrowRemaining <= 0
+            : this.stateTime >= this.stateDuration;
+        if (readyToLand) {
           this.enterState('approaching', anchors);
         }
       }
@@ -921,6 +1004,8 @@ export class BirdBehaviorController {
         this.onButton = true;
         this.pos.copy(anchors.buttonPerch);
         this.perchTotalTime = 0;
+        // Trigger a satisfying brief feather-shake soon after landing!
+        this.shakeTimer = randRange(1.0, 2.2);
         this.enterState('idle', anchors);
       }
     }
@@ -959,12 +1044,14 @@ export class BirdBehaviorController {
     this.headPitch = THREE.MathUtils.lerp(this.headPitch, this.targetHeadPitch, Math.min(1, dt * 7.5));
     this.headRoll = THREE.MathUtils.lerp(this.headRoll, this.targetHeadRoll, Math.min(1, dt * 7.5));
 
-    // Sleek folded perched wing posture (tucks snugly along flanks + fans outer primaries inward!)
+    // Sleek folded perched wing posture (tucks snugly along flanks + subtle asymmetric balance swing while walking!)
     const f = this.wingFold;
-    const shoulderZ = THREE.MathUtils.lerp(flyShZ, -0.40, f);
+    const baseShoulderZ = THREE.MathUtils.lerp(flyShZ, -0.40, f);
+    const leftShoulderZ = baseShoulderZ + walkWingSwing + walkWingLoosen * 0.35;
+    const rightShoulderZ = baseShoulderZ - walkWingSwing + walkWingLoosen * 0.35;
     const handZ = THREE.MathUtils.lerp(flyHandZ, -0.24, f);
     const handY = THREE.MathUtils.lerp(flyHandY, 0.34, f);
-    const primarySpread = THREE.MathUtils.lerp(flyPrimSpread, 0.0, f);
+    const primarySpread = THREE.MathUtils.lerp(flyPrimSpread, walkWingLoosen * 0.4, f);
 
     // Smooth velocity-derived orientation when flying
     this.vel.subVectors(this.pos, this.prevPos);
@@ -989,6 +1076,7 @@ export class BirdBehaviorController {
         this.bank = THREE.MathUtils.lerp(this.bank, bodyBankOverride, Math.min(1, dt * 5.8));
       }
     }
+    const finalBank = this.bank + shakeRoll;
 
     // Natural blinking (even when resting calmly!)
     this.blinkTimer -= dt;
@@ -1012,14 +1100,15 @@ export class BirdBehaviorController {
       position: this.outPos,
       yaw: this.yaw,
       pitch: this.pitch,
-      bank: this.bank,
+      bank: finalBank,
       headYaw: this.headYaw,
       headPitch: this.headPitch,
       headRoll: this.headRoll,
       tailSpread: this.tailSpread,
       tailPitch: this.tailPitch,
       wingFold: this.wingFold,
-      shoulderZ,
+      leftShoulderZ,
+      rightShoulderZ,
       handZ,
       handY,
       primarySpread,
