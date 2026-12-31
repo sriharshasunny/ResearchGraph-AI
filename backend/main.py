@@ -1645,6 +1645,7 @@ def ingest(
             paper_uuid,
             provider_metadata=worker_metadata,
             legacy_keys=legacy_keys,
+            preferred_source_url=request.preferred_source_url,
         )
     except PipelineError as exc:
         if isinstance(exc, IngestionAliasConflictError):

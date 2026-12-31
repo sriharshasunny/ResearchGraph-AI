@@ -738,10 +738,10 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "secrets.CHROMA_DATABASE" not in ci_yml
     assert "if: github.event_name == 'workflow_dispatch' && inputs.run_live_staging_tests == true" in ci_yml
     assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
-    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 2
-    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 2
-    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 3
-    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 3
+    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 3
+    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 3
+    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 4
+    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 4
     assert "secrets.TEST_SUPABASE_USER_A_JWT" not in ci_yml
     assert "secrets.TEST_SUPABASE_USER_B_JWT" not in ci_yml
     for secret_name in (
@@ -1526,7 +1526,7 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
 
     ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     workflow_models = re.findall(r"GEMINI_LLM_MODEL:\s*([^\s#]+)", ci_text)
-    assert len(workflow_models) == 3
+    assert len(workflow_models) == 4
     assert all(m == expected_llm for m in workflow_models), f"Unexpected CI workflow models: {workflow_models}"
 
     render_text = (root / "render.yaml").read_text(encoding="utf-8")
@@ -1536,3 +1536,35 @@ def test_gemini_generation_model_consistency_across_code_deployment_and_ci(monke
     assert "GEMINI_LLM_MODEL=gemini-3.1-flash-lite" in env_example
     assert "GEMINI_EMBEDDING_MODEL=gemini-embedding-001" in env_example
     assert "GEMINI_EMBEDDING_DIMENSION=768" in env_example
+
+
+def test_neo4j_run_wraps_query_only_for_session_not_transaction():
+    neo4j = pytest.importorskip("neo4j")
+
+    seen: list[object] = []
+
+    class _FakeSession(neo4j.Session):
+        def __init__(self):
+            pass
+
+        def run(self, query, **kwargs):
+            seen.append(query)
+            return kwargs
+
+    class _FakeTx(neo4j.ManagedTransaction):
+        def __init__(self):
+            pass
+
+        def run(self, query, **kwargs):
+            seen.append(query)
+            return kwargs
+
+    _FakeSession.__module__ = "neo4j._sync.work.session"
+    _FakeTx.__module__ = "neo4j._sync.work.transaction"
+
+    pipeline._neo4j_run(_FakeSession(), "RETURN 1 AS ok")
+    pipeline._neo4j_run(_FakeTx(), "MATCH (p:Paper) RETURN p")
+
+    assert isinstance(seen[0], neo4j.Query)
+    assert isinstance(seen[1], str)
+    assert seen[1] == "MATCH (p:Paper) RETURN p"
