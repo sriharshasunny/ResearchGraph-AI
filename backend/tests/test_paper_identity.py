@@ -537,21 +537,20 @@ def _validate_staging_harness_dsn(dsn: str) -> None:
 
 
 def _verify_harness_role_safety(conn) -> None:
-    """Ensure the harness login is NOSUPERUSER, NOBYPASSRLS, NOINHERIT, and can assume authenticated + read stats."""
+    """Ensure the harness login is NOSUPERUSER, NOBYPASSRLS, NOINHERIT, and a member of authenticated only."""
     with conn.cursor() as cur:
         cur.execute(
             "select "
             "  r.rolsuper, "
             "  r.rolbypassrls, "
             "  r.rolinherit, "
-            "  pg_has_role(current_user, 'authenticated', 'MEMBER'), "
-            "  pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') "
+            "  pg_has_role(current_user, 'authenticated', 'MEMBER') "
             "from pg_roles r where r.rolname = current_user"
         )
         row = cur.fetchone()
     if row is None:
         raise AssertionError("Could not inspect current PostgreSQL harness role in pg_roles.")
-    is_super, bypass_rls, is_inherit, is_auth_member, is_stats_member = row
+    is_super, bypass_rls, is_inherit, is_auth_member = row
     if is_super:
         raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must NOT be a superuser.")
     if bypass_rls:
@@ -560,8 +559,6 @@ def _verify_harness_role_safety(conn) -> None:
         raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must have NOINHERIT.")
     if not is_auth_member:
         raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must be a member of 'authenticated'.")
-    if not is_stats_member:
-        raise AssertionError("TEST_POSTGRES_HARNESS_DSN role must be a member of 'pg_read_all_stats'.")
 
 
 def _require_live_postgres_env() -> tuple[str, str, str, str, str]:
@@ -923,11 +920,10 @@ def test_live_postgres_direct_23505_unique_violation_recovery():  # pragma: no c
                 return False
             with psycopg.connect(harness_dsn, autocommit=False) as conn_obs:
                 with conn_obs.cursor() as cur_obs:
-                    cur_obs.execute("set local role pg_read_all_stats")
+                    cur_obs.execute("set local role authenticated")
+                    cur_obs.execute("select set_config('request.jwt.claim.sub', %s, true)", (user_a_id,))
                     cur_obs.execute(
-                        "select state = 'active' and wait_event_type = 'Lock' "
-                        "and %s = any(pg_blocking_pids(pid)) "
-                        "from pg_stat_activity where pid = %s",
+                        "SELECT %s = ANY(pg_catalog.pg_blocking_pids(%s))",
                         (winner_pid, racer_pid),
                     )
                     row = cur_obs.fetchone()
@@ -938,6 +934,7 @@ def test_live_postgres_direct_23505_unique_violation_recovery():  # pragma: no c
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(run_racer)
                 _wait_until_racer_blocked(racer_is_blocked_on_winner, timeout_seconds=5.0)
+                assert racer_is_blocked_on_winner() is True
                 conn_winner.commit()
                 rpc_result = future.result(timeout=10)
 
@@ -1034,17 +1031,15 @@ def test_harness_dsn_validation_and_role_safety_checks(monkeypatch):
         def cursor(self):
             return _FakeCur(self._row)
 
-    _verify_harness_role_safety(_FakeConn((False, False, False, True, True)))
+    _verify_harness_role_safety(_FakeConn((False, False, False, True)))
     with pytest.raises(AssertionError, match="superuser"):
-        _verify_harness_role_safety(_FakeConn((True, False, False, True, True)))
+        _verify_harness_role_safety(_FakeConn((True, False, False, True)))
     with pytest.raises(AssertionError, match="NOBYPASSRLS"):
-        _verify_harness_role_safety(_FakeConn((False, True, False, True, True)))
+        _verify_harness_role_safety(_FakeConn((False, True, False, True)))
     with pytest.raises(AssertionError, match="NOINHERIT"):
-        _verify_harness_role_safety(_FakeConn((False, False, True, True, True)))
+        _verify_harness_role_safety(_FakeConn((False, False, True, True)))
     with pytest.raises(AssertionError, match="authenticated"):
-        _verify_harness_role_safety(_FakeConn((False, False, False, False, True)))
-    with pytest.raises(AssertionError, match="pg_read_all_stats"):
-        _verify_harness_role_safety(_FakeConn((False, False, False, True, False)))
+        _verify_harness_role_safety(_FakeConn((False, False, False, False)))
 
 
 def test_integration_helpers_validate_cleanup_identity_sync_and_strict_mode(monkeypatch):
