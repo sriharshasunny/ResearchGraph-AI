@@ -319,6 +319,8 @@ export const WorkspacesPage: React.FC = () => {
   const [modalSearchLoading, setModalSearchLoading] = useState(false);
   const [modalSearchError, setModalSearchError] = useState<string | null>(null);
   const [addingPaperId, setAddingPaperId] = useState<string | null>(null);
+  const [addingPaperMode, setAddingPaperMode] = useState<'add' | 'index' | 'library' | null>(null);
+  const [modalActionFeedback, setModalActionFeedback] = useState<{ type: 'info' | 'success' | 'error'; message: string } | null>(null);
 
   // Workspace paper list, view, matrix sort & selection
   const preferredView = (activeWorkspace.preferences?.viewMode as PaperViewMode) || 'cards';
@@ -1440,8 +1442,16 @@ export const WorkspacesPage: React.FC = () => {
   };
 
   const handleAddSearchResultPaper = async (paper: Paper, shouldIndex: boolean) => {
+    if (addingPaperId) return;
     setAddingPaperId(paper.id);
+    setAddingPaperMode(shouldIndex ? 'index' : 'add');
     setWorkspaceActionError(null);
+    setModalActionFeedback({
+      type: 'info',
+      message: shouldIndex
+        ? `Adding “${paper.title}” and locating open-access PDF sources for indexing…`
+        : `Adding “${paper.title}” to “${activeWorkspace.name}”…`,
+    });
     try {
       if (shouldIndex) {
         const status = await ingestPaper(paper.id);
@@ -1455,13 +1465,49 @@ export const WorkspacesPage: React.FC = () => {
         };
         setIngestionByPaper(prev => ({ ...prev, [canonicalId]: status }));
         await attachPaperAndFolder(syncedPaper);
+        setModalActionFeedback({
+          type: 'success',
+          message: `Added “${paper.title}”. Background PDF retrieval & indexing started.`,
+        });
       } else {
         await attachPaperAndFolder(paper);
+        setModalActionFeedback({
+          type: 'success',
+          message: `Added “${paper.title}” to “${activeWorkspace.name}”.`,
+        });
       }
     } catch (error) {
-      setWorkspaceActionError(error instanceof Error ? error.message : 'Could not add paper to project.');
+      const msg = error instanceof Error ? error.message : 'Could not add paper to project.';
+      setWorkspaceActionError(msg);
+      setModalActionFeedback({ type: 'error', message: msg });
     } finally {
       setAddingPaperId(null);
+      setAddingPaperMode(null);
+    }
+  };
+
+  const handleAddLibraryPaper = async (paper: Paper) => {
+    if (addingPaperId) return;
+    setAddingPaperId(paper.id);
+    setAddingPaperMode('library');
+    setWorkspaceActionError(null);
+    setModalActionFeedback({
+      type: 'info',
+      message: `Adding “${paper.title}” from Saved Library…`,
+    });
+    try {
+      await attachPaperAndFolder(paper);
+      setModalActionFeedback({
+        type: 'success',
+        message: `Added “${paper.title}” to “${activeWorkspace.name}”.`,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Could not add paper from Saved Library.';
+      setWorkspaceActionError(msg);
+      setModalActionFeedback({ type: 'error', message: msg });
+    } finally {
+      setAddingPaperId(null);
+      setAddingPaperMode(null);
     }
   };
 
@@ -3143,13 +3189,17 @@ export const WorkspacesPage: React.FC = () => {
                                     ? handleRetryPrivateIngestion(paper)
                                     : handleStartIngestionForPaper(paper))
                                 }
-                                className="inline-flex h-6 items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/40 px-2 text-[10.5px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 disabled:opacity-60"
+                                className="inline-flex h-6 items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/40 px-2 text-[10.5px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 disabled:opacity-70"
                               >
-                                <Database className="h-3 w-3" />
+                                {ingestingPaperId === paper.id || isProcessing ? (
+                                  <LoaderCircle className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Database className="h-3 w-3" />
+                                )}
                                 {ingestingPaperId === paper.id
-                                  ? 'Starting...'
+                                  ? 'Starting…'
                                   : isProcessing
-                                    ? 'Processing...'
+                                    ? 'Processing…'
                                     : liveStatus?.status === 'failed' || paper.processingStatus === 'failed' || paper.ingestionStatus === 'failed'
                                       ? 'Retry Indexing'
                                       : 'Index'}
@@ -3639,15 +3689,15 @@ export const WorkspacesPage: React.FC = () => {
                   )}
                 </div>
 
-                {/* Scope Selector */}
-                <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+                {/* Segmented Scope Selector */}
+                <div className="inline-flex w-full rounded-xl bg-slate-100/90 p-0.5 text-[10.5px] dark:bg-slate-800/70">
                   <button
                     type="button"
                     onClick={() => setChatScopeMode('workspace')}
-                    className={`rounded-md px-2 py-0.5 font-semibold ${
+                    className={`flex-1 rounded-lg px-2 py-1 font-semibold transition ${
                       chatScopeMode === 'workspace'
-                        ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800'
+                        ? 'bg-white text-blue-700 shadow-2xs dark:bg-slate-900 dark:text-blue-300'
+                        : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                   >
                     Workspace ({activeWorkspacePapers.length})
@@ -3655,10 +3705,10 @@ export const WorkspacesPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setChatScopeMode('folder')}
-                    className={`rounded-md px-2 py-0.5 font-semibold ${
+                    className={`flex-1 rounded-lg px-2 py-1 font-semibold transition ${
                       chatScopeMode === 'folder'
-                        ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800'
+                        ? 'bg-white text-amber-700 shadow-2xs dark:bg-slate-900 dark:text-amber-300'
+                        : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                   >
                     Folder ({folderFilteredPapers.length})
@@ -3667,10 +3717,10 @@ export const WorkspacesPage: React.FC = () => {
                     type="button"
                     disabled={selectedIds.length === 0}
                     onClick={() => setChatScopeMode('selected')}
-                    className={`rounded-md px-2 py-0.5 font-semibold disabled:opacity-45 ${
+                    className={`flex-1 rounded-lg px-2 py-1 font-semibold transition disabled:opacity-40 ${
                       chatScopeMode === 'selected'
-                        ? 'bg-violet-100 dark:bg-violet-900/60 text-violet-800 dark:text-violet-200'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800'
+                        ? 'bg-white text-violet-700 shadow-2xs dark:bg-slate-900 dark:text-violet-300'
+                        : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                   >
                     Selected ({selectedIds.length})
@@ -3721,39 +3771,40 @@ export const WorkspacesPage: React.FC = () => {
                     const isUser = msg.sender === 'user';
                     const isExpanded = expandedCitationsMsgId === msg.id;
                     return (
-                      <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                      <div key={msg.id} className={`group/msg flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                         <div
-                          className={`max-w-[96%] min-w-0 break-words rounded-2xl px-3 py-2.5 text-xs leading-6 ${
+                          className={`max-w-[92%] min-w-0 break-words px-3.5 py-2.5 text-[12.5px] leading-relaxed ${
                             isUser
-                              ? 'bg-blue-600 text-white'
-                              : 'border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/70 text-slate-800 dark:text-slate-100'
+                              ? 'rounded-2xl rounded-br-md bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs'
+                              : 'w-full rounded-2xl rounded-bl-md border border-slate-200/80 bg-white text-slate-800 shadow-2xs dark:border-slate-700/70 dark:bg-slate-900/80 dark:text-slate-100'
                           }`}
                         >
                           {!isUser && (
-                            <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-                              <span
-                                className={`rounded-full border px-1.5 py-0.5 text-[9.5px] font-bold tracking-wide ${
-                                  msg.answerType === 'retrieval_only'
-                                    ? 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300'
-                                    : msg.answerType === 'insufficient_context'
-                                      ? 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                      : msg.answerType === 'error'
-                                        ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300'
-                                        : 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-300'
-                                }`}
-                              >
+                            <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
+                              <span className="inline-flex items-center gap-1.5">
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${
+                                    msg.answerType === 'retrieval_only'
+                                      ? 'bg-amber-500'
+                                      : msg.answerType === 'insufficient_context'
+                                        ? 'bg-slate-400'
+                                        : msg.answerType === 'error'
+                                          ? 'bg-rose-500'
+                                          : 'bg-blue-500'
+                                  }`}
+                                />
                                 {msg.answerType === 'retrieval_only'
                                   ? 'Retrieval Only'
                                   : msg.answerType === 'workspace_metadata'
                                     ? 'Workspace Metadata'
-                                  : msg.answerType === 'insufficient_context'
-                                    ? 'Insufficient Evidence'
-                                    : msg.answerType === 'error'
-                                      ? 'Service Error'
-                                      : 'Grounded Answer'}
+                                    : msg.answerType === 'insufficient_context'
+                                      ? 'Insufficient Evidence'
+                                      : msg.answerType === 'error'
+                                        ? 'Service Error'
+                                        : 'Grounded Answer'}
                               </span>
                               {msg.graphPartial && (
-                                <span className="rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300">
+                                <span className="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
                                   Partial Graph
                                 </span>
                               )}
@@ -3908,9 +3959,17 @@ export const WorkspacesPage: React.FC = () => {
                   })
                 )}
                 {chatLoading && (
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <LoaderCircle className="h-3.5 w-3.5 animate-spin text-blue-600" />
-                    Searching workspace passages &amp; graph evidence...
+                  <div className="flex w-full items-center gap-2.5 rounded-2xl rounded-bl-md border border-blue-100 bg-blue-50/60 px-3.5 py-3 text-xs text-slate-600 dark:border-blue-900/50 dark:bg-blue-950/30 dark:text-slate-300">
+                    <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-slate-700 dark:text-slate-200">Thinking…</p>
+                      <p className="text-[10.5px] text-slate-500 dark:text-slate-400">Searching workspace passages &amp; graph evidence</p>
+                    </div>
+                    <span className="flex gap-1" aria-hidden="true">
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-blue-500/70 [animation-delay:-0.3s]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-blue-500/70 [animation-delay:-0.15s]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-blue-500/70" />
+                    </span>
                   </div>
                 )}
                 <div ref={chatEndRef} />
@@ -3922,9 +3981,9 @@ export const WorkspacesPage: React.FC = () => {
                   e.preventDefault();
                   void handleSendChat();
                 }}
-                className="shrink-0 border-t border-slate-100 p-4 dark:border-slate-800 sm:p-5"
+                className="shrink-0 border-t border-slate-100 bg-white/80 p-3 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60 sm:p-4"
               >
-                <div className="flex min-h-12 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2 focus-within:border-blue-500 dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex min-h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50/90 px-3 py-1.5 shadow-2xs transition focus-within:border-blue-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/15 dark:border-slate-700 dark:bg-slate-900 dark:focus-within:bg-slate-900">
                   <input
                     type="text"
                     value={chatPrompt}
@@ -4019,7 +4078,7 @@ export const WorkspacesPage: React.FC = () => {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setAddTab(tab.id)}
+                    onClick={() => { setAddTab(tab.id); setModalActionFeedback(null); }}
                     className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
                       addTab === tab.id
                         ? 'bg-blue-600 text-white'
@@ -4227,38 +4286,107 @@ export const WorkspacesPage: React.FC = () => {
                   </button>
                 </form>
                 {modalSearchError && <p className="text-xs text-rose-600 dark:text-rose-400">{modalSearchError}</p>}
+                {modalActionFeedback && (
+                  <div
+                    role="status"
+                    className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${
+                      modalActionFeedback.type === 'error'
+                        ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300'
+                        : modalActionFeedback.type === 'success'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                          : 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-300'
+                    }`}
+                  >
+                    {modalActionFeedback.type === 'info' && <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+                    {modalActionFeedback.type === 'success' && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    <span className="min-w-0 flex-1">{modalActionFeedback.message}</span>
+                    {modalActionFeedback.type !== 'info' && (
+                      <button type="button" onClick={() => setModalActionFeedback(null)} className="shrink-0 opacity-70 hover:opacity-100" aria-label="Dismiss status">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                  {modalSearchResults.map(paper => {
+                  {modalSearchLoading && (
+                    <div className="space-y-2" aria-label="Searching OpenAlex">
+                      {[0, 1, 2].map(i => (
+                        <div key={i} className="animate-pulse rounded-xl border border-slate-200/80 p-3 dark:border-slate-700/80">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex-1 space-y-2">
+                              <div className="h-3.5 w-3/4 rounded bg-slate-200 dark:bg-slate-700" />
+                              <div className="h-2.5 w-1/2 rounded bg-slate-100 dark:bg-slate-800" />
+                            </div>
+                            <div className="flex gap-1.5">
+                              <div className="h-8 w-14 rounded-lg bg-slate-100 dark:bg-slate-800" />
+                              <div className="h-8 w-24 rounded-lg bg-blue-100 dark:bg-blue-950/60" />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {!modalSearchLoading && modalSearchResults.map(paper => {
                     const alreadyIn = activeWorkspacePapers.some(p => p.id === paper.id);
+                    const isThisBusy = addingPaperId === paper.id;
+                    const isThisAdding = isThisBusy && addingPaperMode === 'add';
+                    const isThisIndexing = isThisBusy && addingPaperMode === 'index';
+                    const anyRowBusy = addingPaperId !== null;
                     return (
                       <div
                         key={paper.id}
-                        className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs"
+                        className={`rounded-xl border p-3 text-xs transition ${
+                          isThisBusy
+                            ? 'border-blue-300 bg-blue-50/40 dark:border-blue-700 dark:bg-blue-950/20'
+                            : 'border-slate-200 dark:border-slate-700'
+                        }`}
                       >
-                        <div className="min-w-0 flex-1">
-                          <p className="font-bold text-slate-900 dark:text-white">{paper.title}</p>
-                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                            {paper.authors.slice(0, 3).join(', ')} {paper.year ? `· ${paper.year}` : ''}
-                          </p>
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-slate-900 dark:text-white">{paper.title}</p>
+                            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              {paper.authors.slice(0, 3).join(', ')} {paper.year ? `· ${paper.year}` : ''}
+                              {paper.openAccess === true && (
+                                <span className="ml-1.5 inline-flex items-center rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  Open Access
+                                </span>
+                              )}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={alreadyIn || anyRowBusy}
+                              onClick={() => void handleAddSearchResultPaper(paper, false)}
+                              className="inline-flex h-8 min-w-[60px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-55 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                              {isThisAdding && <LoaderCircle className="h-3.5 w-3.5 animate-spin text-blue-600" />}
+                              {alreadyIn && <Check className="h-3.5 w-3.5 text-emerald-600" />}
+                              {alreadyIn ? 'Added' : isThisAdding ? 'Adding…' : 'Add'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={alreadyIn || anyRowBusy}
+                              onClick={() => void handleAddSearchResultPaper(paper, true)}
+                              className="inline-flex h-8 min-w-[96px] items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 text-[11px] font-semibold text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-65"
+                            >
+                              {isThisIndexing && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                              {alreadyIn ? 'In Workspace' : isThisIndexing ? 'Indexing…' : 'Add & Index'}
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={alreadyIn || addingPaperId === paper.id}
-                            onClick={() => void handleAddSearchResultPaper(paper, false)}
-                            className="h-8 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
-                          >
-                            {alreadyIn ? 'Added' : 'Add'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={alreadyIn || addingPaperId === paper.id}
-                            onClick={() => void handleAddSearchResultPaper(paper, true)}
-                            className="h-8 rounded-lg bg-blue-600 px-2.5 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                          >
-                            Add &amp; Index
-                          </button>
-                        </div>
+                        {isThisBusy && (
+                          <div className="mt-2 space-y-1">
+                            <div className="h-1 w-full overflow-hidden rounded-full bg-blue-100 dark:bg-blue-950">
+                              <div className="h-full w-1/2 animate-pulse rounded-full bg-gradient-to-r from-blue-500 via-indigo-500 to-cyan-400" />
+                            </div>
+                            <p className="text-[10.5px] font-medium text-blue-700 dark:text-blue-300">
+                              {isThisIndexing
+                                ? 'Fetching metadata, locating open-access PDF & starting index…'
+                                : 'Saving paper to workspace…'}
+                            </p>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -4267,34 +4395,61 @@ export const WorkspacesPage: React.FC = () => {
             )}
 
             {addTab === 'library' && (
-              <div className="mt-4 max-h-80 space-y-2 overflow-y-auto pr-1">
-                {libraryCandidates.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                    All papers in your library are already attached to this workspace, or your library is empty.
-                  </p>
-                ) : (
-                  libraryCandidates.map(paper => (
-                    <div
-                      key={paper.id}
-                      className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <p className="font-bold text-slate-900 dark:text-white">{paper.title}</p>
-                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                          {paper.authors.slice(0, 3).join(', ')} {paper.year ? `· ${paper.year}` : ''}
-                          {savedPaperIds.includes(paper.id) ? ' · Saved' : ''}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void attachPaperAndFolder(paper)}
-                        className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 text-[11px] font-semibold text-white hover:bg-blue-700"
-                      >
-                        <Plus className="h-3 w-3" /> Add
-                      </button>
-                    </div>
-                  ))
+              <div className="mt-4 space-y-2.5">
+                {modalActionFeedback && (
+                  <div
+                    role="status"
+                    className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${
+                      modalActionFeedback.type === 'error'
+                        ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-300'
+                        : modalActionFeedback.type === 'success'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                          : 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-300'
+                    }`}
+                  >
+                    {modalActionFeedback.type === 'info' && <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+                    {modalActionFeedback.type === 'success' && <Check className="h-3.5 w-3.5 shrink-0" />}
+                    <span className="min-w-0 flex-1">{modalActionFeedback.message}</span>
+                  </div>
                 )}
+                <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                  {libraryCandidates.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                      All papers in your library are already attached to this workspace, or your library is empty.
+                    </p>
+                  ) : (
+                    libraryCandidates.map(paper => {
+                      const isThisAdding = addingPaperId === paper.id && addingPaperMode === 'library';
+                      return (
+                        <div
+                          key={paper.id}
+                          className={`flex items-start justify-between gap-3 rounded-xl border p-3 text-xs transition ${
+                            isThisAdding
+                              ? 'border-blue-300 bg-blue-50/40 dark:border-blue-700 dark:bg-blue-950/20'
+                              : 'border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-slate-900 dark:text-white">{paper.title}</p>
+                            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              {paper.authors.slice(0, 3).join(', ')} {paper.year ? `· ${paper.year}` : ''}
+                              {savedPaperIds.includes(paper.id) ? ' · Saved' : ''}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={addingPaperId !== null}
+                            onClick={() => void handleAddLibraryPaper(paper)}
+                            className="inline-flex h-8 min-w-[74px] shrink-0 items-center justify-center gap-1 rounded-lg bg-blue-600 px-3 text-[11px] font-semibold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {isThisAdding ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3 w-3" />}
+                            {isThisAdding ? 'Adding…' : 'Add'}
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             )}
           </div>
