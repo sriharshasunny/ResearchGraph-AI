@@ -392,19 +392,23 @@ class PostgresVectorCollection:
         with database.readonly_connection() as connection:
             row = connection.execute(
                 "SELECT "
-                "(SELECT extversion FROM pg_extension WHERE extname = 'vector') AS vector_version, "
-                "to_regclass('app_private.paper_chunks')::text AS chunks_table, "
-                "(SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
-                "WHERE attrelid = 'app_private.paper_chunks'::regclass AND attname = 'embedding' "
-                "AND NOT attisdropped) AS embedding_type"
+                "ext.extversion AS vector_version, target.chunks_table::text AS chunks_table, "
+                "format_type(attr.atttypid, attr.atttypmod) AS embedding_type, "
+                "attr.atttypid = to_regtype('extensions.vector') AS is_pgvector_type "
+                "FROM (SELECT to_regclass('app_private.paper_chunks') AS chunks_table) AS target "
+                "LEFT JOIN pg_extension AS ext ON ext.extname = 'vector' "
+                "LEFT JOIN pg_attribute AS attr ON attr.attrelid = target.chunks_table "
+                "AND attr.attname = 'embedding' AND NOT attr.attisdropped"
             ).fetchone()
         if not row or not row["vector_version"] or not row["chunks_table"]:
             raise PgVectorStoreError(
                 "Supabase pgvector is not ready. Apply the pgvector extension and paper_chunks schema migration."
             )
-        if row["embedding_type"] != "vector(768)":
+        if row["is_pgvector_type"] is not True or row["embedding_type"] not in {
+            "vector(768)", "extensions.vector(768)",
+        }:
             raise PgVectorStoreError(
-                f"Supabase paper_chunks embedding type is {row['embedding_type']!r}; expected vector(768)."
+                f"Supabase paper_chunks embedding type is {row['embedding_type']!r}; expected extensions.vector(768)."
             )
 
         with database.readonly_connection() as connection:
@@ -413,11 +417,11 @@ class PostgresVectorCollection:
                 "AS can_select, has_schema_privilege(current_user, 'app_private', 'USAGE') "
                 "AS can_use_schema"
             ).fetchone()
+            if not privilege or not privilege["can_select"] or not privilege["can_use_schema"]:
+                raise PgVectorStoreError(
+                    "The configured database login lacks the required app_private.paper_chunks permissions."
+                )
             # A bounded read exercises the real runtime connection without scanning the full vector table.
             connection.execute(
                 "SELECT 1 FROM app_private.paper_chunks LIMIT 1"
             ).fetchone()
-        if not privilege or not privilege["can_select"] or not privilege["can_use_schema"]:
-            raise PgVectorStoreError(
-                "The configured database login lacks the required app_private.paper_chunks permissions."
-            )

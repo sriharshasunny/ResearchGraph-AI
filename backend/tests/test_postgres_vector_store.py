@@ -108,6 +108,83 @@ def test_collection_enforces_fixed_schema_dimension():
         )
 
 
+@pytest.fixture
+def heartbeat_database(monkeypatch):
+    catalog = {
+        "vector_version": "0.8.2",
+        "chunks_table": "app_private.paper_chunks",
+        "embedding_type": "extensions.vector(768)",
+        "is_pgvector_type": True,
+    }
+    privileges = {"can_select": True, "can_use_schema": True}
+    reads = []
+
+    class Connection:
+        def execute(self, sql):
+            if "format_type" in sql:
+                assert "attr.atttypid = to_regtype('extensions.vector')" in sql
+                assert "to_regclass('app_private.paper_chunks')" in sql
+                assert "LEFT JOIN pg_attribute" in sql
+                assert "ext.extname = 'vector'" in sql
+                return SimpleNamespace(fetchone=lambda: catalog)
+            if "has_table_privilege" in sql:
+                assert "has_schema_privilege" in sql
+                return SimpleNamespace(fetchone=lambda: privileges)
+            assert sql == "SELECT 1 FROM app_private.paper_chunks LIMIT 1"
+            reads.append(sql)
+            return SimpleNamespace(fetchone=lambda: None)
+
+    @contextmanager
+    def connection():
+        yield Connection()
+
+    monkeypatch.setattr(store.database, "readonly_connection", connection)
+    return catalog, privileges, reads
+
+
+@pytest.mark.parametrize("display_type", ["extensions.vector(768)", "vector(768)"])
+def test_heartbeat_accepts_canonical_vector_type_with_or_without_schema(heartbeat_database, display_type):
+    catalog, _, reads = heartbeat_database
+    catalog["embedding_type"] = display_type
+    _collection().heartbeat()
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize(
+    ("display_type", "canonical_type"),
+    [
+        ("extensions.vector(1536)", True),
+        ("other_schema.vector(768)", False),
+        ("vector(768)", False),
+        (None, None),
+    ],
+)
+def test_heartbeat_rejects_wrong_dimension_or_type_identity(heartbeat_database, display_type, canonical_type):
+    catalog, _, reads = heartbeat_database
+    catalog.update(embedding_type=display_type, is_pgvector_type=canonical_type)
+    with pytest.raises(store.PgVectorStoreError, match=r"expected extensions\.vector\(768\)"):
+        _collection().heartbeat()
+    assert not reads
+
+
+@pytest.mark.parametrize("catalog_key", ["vector_version", "chunks_table"])
+def test_heartbeat_requires_extension_and_chunks_table(heartbeat_database, catalog_key):
+    catalog, _, reads = heartbeat_database
+    catalog[catalog_key] = None
+    with pytest.raises(store.PgVectorStoreError, match="pgvector is not ready"):
+        _collection().heartbeat()
+    assert not reads
+
+
+@pytest.mark.parametrize("privilege", ["can_select", "can_use_schema"])
+def test_heartbeat_requires_runtime_select_and_schema_privilege(heartbeat_database, privilege):
+    _, privileges, reads = heartbeat_database
+    privileges[privilege] = False
+    with pytest.raises(store.PgVectorStoreError, match="lacks the required .* permissions"):
+        _collection().heartbeat()
+    assert not reads
+
+
 def test_query_is_parameterized_and_scoped_to_owner(monkeypatch):
     calls = []
     rows = [{
