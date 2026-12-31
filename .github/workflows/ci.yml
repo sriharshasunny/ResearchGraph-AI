@@ -201,6 +201,28 @@ jobs:
         run: |
           python -m pytest backend/tests/integration/test_staging_oa_pdf_e2e.py --strict-markers --junitxml=/tmp/oa-pdf-e2e-junit.xml -v -s -rs
           python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/oa-pdf-e2e-junit.xml'))"
+      - name: Phase D — Run live staging activity history E2E (staging)
+        env:
+          APP_ENV: staging
+          INGESTION_STATUS_BACKEND: postgres
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          RG_STRICT_LIVE_TESTS: "1"
+          RG_RUN_ACTIVITY_E2E_STAGING: "1"
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_SECRET_KEY: ${{ secrets.TEST_SUPABASE_SECRET_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_SECRET_KEY: ${{ secrets.TEST_SUPABASE_SECRET_KEY }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
+        run: |
+          python -m pytest backend/tests/integration/test_staging_activity_e2e.py --strict-markers --junitxml=/tmp/activity-e2e-junit.xml -v -s -rs
+          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/activity-e2e-junit.xml'))"
 
   ai-provider-diagnostics:
     name: Opt-In External AI Provider Diagnostics
