@@ -744,6 +744,20 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 5
     assert ci_yml.count("          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}") == 3
     assert '          TEST_POSTGRES_HARNESS_DSN: ""' in ci_yml
+    assert ci_yml.count("          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}") == 2
+    phase_a_block = ci_yml.split("Phase A — Run isolated local unit and mocked tests (SQLite)", 1)[1].split(
+        "Verify dedicated staging harness role safety", 1
+    )[0]
+    preflight_block = ci_yml.split("Enforce mandatory non-production staging target and preflight", 1)[1].split(
+        "Phase A — Run isolated local unit and mocked tests (SQLite)", 1
+    )[0]
+    phase_b_block = ci_yml.split("Phase B — Run strict live staging integration suite", 1)[1].split(
+        "ai-provider-diagnostics:", 1
+    )[0]
+    assert "TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}" in preflight_block
+    assert "TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}" in phase_b_block
+    assert "TEST_NEO4J_EXPECTED_HOST" not in phase_a_block
+    assert "0caf03ef.databases.neo4j.io" not in ci_yml
     assert "SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}" not in ci_yml
     assert ci_yml.count("          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}") == 4
     assert "verify_dedicated_staging_harness_postgres_target" in ci_yml

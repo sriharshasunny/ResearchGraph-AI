@@ -120,6 +120,7 @@ jobs:
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -195,6 +196,7 @@ jobs:
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
