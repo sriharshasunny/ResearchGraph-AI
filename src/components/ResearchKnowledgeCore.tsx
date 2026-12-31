@@ -16,6 +16,7 @@ import {
 
 interface ResearchKnowledgeCoreProps {
   onNavigate?: (target: string) => void;
+  searchBarRef?: React.RefObject<HTMLElement | null>;
 }
 
 interface EarthCanvasBundle {
@@ -131,7 +132,7 @@ function detectCorePerfProfile(): CorePerfProfile {
   };
 }
 
-export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ onNavigate }) => {
+export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ onNavigate, searchBarRef }) => {
   const { setActivePage, setSearchQuery } = useApp();
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -844,6 +845,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     };
 
     const birdRoot = new THREE.Group();
+    birdRoot.rotation.order = 'YXZ';
     const birdBodyGroup = new THREE.Group();
     birdRoot.add(birdBodyGroup);
 
@@ -899,6 +901,46 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     wl.sh.position.set(0.13, 0.075, 0.12);
     wr.sh.position.set(-0.13, 0.075, 0.12);
     birdBodyGroup.add(wl.sh, wr.sh);
+
+    // Articulated golden-amber legs & feet (tuck cleanly in flight, extend when landing/perching)
+    const mLeg = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.05 });
+    const legGeo = new THREE.CylinderGeometry(0.015, 0.012, 0.17, 6);
+    const footGeo = new THREE.BoxGeometry(0.055, 0.016, 0.095);
+    const birdLegs: THREE.Group[] = [];
+    [-1, 1].forEach(side => {
+      const legPivot = new THREE.Group();
+      legPivot.position.set(side * 0.058, -0.105, -0.02);
+      const legMesh = new THREE.Mesh(legGeo, mLeg);
+      legMesh.position.set(0, -0.08, 0);
+      const footMesh = new THREE.Mesh(footGeo, mLeg);
+      footMesh.position.set(0, -0.165, 0.03);
+      legPivot.add(legMesh, footMesh);
+      legPivot.rotation.x = 1.25;
+      birdBodyGroup.add(legPivot);
+      birdLegs.push(legPivot);
+    });
+
+    // Subtle soft contact shadow under perched feet on the search bar top rim
+    const perchShadowTex = (() => {
+      const c = mkc(64, 64), ctx = c.getContext('2d')!;
+      const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+      g.addColorStop(0, 'rgba(15, 23, 42, 0.42)');
+      g.addColorStop(0.55, 'rgba(15, 23, 42, 0.16)');
+      g.addColorStop(1, 'rgba(15, 23, 42, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 64, 64);
+      return tex(c);
+    })();
+    const perchShadowMat = new THREE.MeshBasicMaterial({
+      map: perchShadowTex,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const perchShadow = new THREE.Mesh(new THREE.PlaneGeometry(0.11, 0.04), perchShadowMat);
+    perchShadow.rotation.x = -Math.PI / 2;
+    scene.add(perchShadow);
 
     // High-visibility scholar bird scale so it roams with presence across the hero banner
     birdRoot.scale.setScalar(0.138);
@@ -976,10 +1018,22 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       transparent: true,
       opacity: 0
     });
-    // Sleek micro folio dimensions (0.065 x 0.088)
-    const activePaper = new THREE.Mesh(new THREE.PlaneGeometry(0.065, 0.088), paperMat);
+    // Sleek micro folio dimensions (0.072 x 0.096) with subtle glowing pickup halo
+    const activePaper = new THREE.Mesh(new THREE.PlaneGeometry(0.072, 0.096), paperMat);
     activePaper.visible = false;
     scene.add(activePaper);
+
+    const paperHaloMat = new THREE.SpriteMaterial({
+      map: glowT,
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const paperHalo = new THREE.Sprite(paperHaloMat);
+    paperHalo.scale.set(0.24, 0.24, 1);
+    activePaper.add(paperHalo);
 
     // Stardust Sparkle Particle Trail for Long-Distance Paper Flight
     const PAPER_TRAIL_LEN = 18;
@@ -1077,97 +1131,65 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const impactBeacon = spr(glowT, 0x38bdf8, 0.08, 0, spinGroup);
 
     // ─────────────────────────────────────────────────────────────
-    // 4. BIRD AUTONOMOUS 3D ROAMING (CONTINUOUSLY VISIBLE, -30% SPEED)
+    // 4. BIRD CHOREOGRAPHY STATE & ANCHORS
     // ─────────────────────────────────────────────────────────────
-    // Collision avoidance buffer with Earth globe in world space
-    // CRITICAL: Bird ALWAYS stays in front of the Earth plane (z >= 0.95), never disappears behind globe
-    const keepOut = (p: THREE.Vector3, minDist: number) => {
-      if (p.z < 0.95) {
-        p.z = 0.95;
-      }
-      const rel = p.clone().sub(masterGlobe.position);
-      const len = rel.length();
-      if (len < minDist) {
-        rel.multiplyScalar(minDist / (len || 0.001));
-        if (rel.z < 0.25) rel.z = 0.25;
-        p.copy(masterGlobe.position).add(rel);
-      }
-    };
 
-    // Cross-Banner Waypoint Generator: Ensures bird stays continuously visible across hero section
-    const getNextWaypoint = () => {
-      const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
-      const vw = vh * (W / H);
+    // Bird Flight State Machine:
+    //   approach_land (1.2s) -> landed on search bar (3.0s) -> takeoff to paper (1.3s)
+    //   -> collect paper (0.5s) -> carry_to_throw (1.0s) -> throw paper into globe
+    //   & fly_after_throw (2.0s) -> approach_land (seamless loop!)
+    type BirdPhase = 'approach_land' | 'landed' | 'takeoff' | 'collect' | 'carry_to_throw' | 'fly_after_throw';
+    const LANDED_DURATION = 3.0;
+    const APPROACH_DURATION = 1.2;
+    const TAKEOFF_DURATION = 1.3;
+    const COLLECT_DURATION = 0.5;
+    const CARRY_DURATION = 1.0;
+    const FLY_AFTER_THROW_DURATION = 2.0;
 
-      const curX = birdState.pos.x;
-      let zone: 'left' | 'center' | 'right';
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
-      if (curX > 0.25 * vw) {
-        // Near globe -> glide across mountains toward center or left
-        zone = Math.random() < 0.6 ? 'left' : 'center';
-      } else if (curX < -0.15 * vw) {
-        // Over search/mountains -> cruise toward center or globe
-        zone = Math.random() < 0.6 ? 'right' : 'center';
-      } else {
-        zone = Math.random() < 0.5 ? 'left' : 'right';
-      }
-
-      let targetX = 0;
-      let targetY = 0;
-      let targetZ = 0;
-
-      if (W >= 900) {
-        const gX = masterGlobe.position.x || (0.35 * vw);
-        if (zone === 'left') {
-          targetX = rnd(-vw * 0.46, -vw * 0.16);
-          targetY = rnd(-vh * 0.10, vh * 0.42);
-          targetZ = rnd(1.15, 1.65);
-        } else if (zone === 'center') {
-          targetX = rnd(-vw * 0.16, vw * 0.16);
-          targetY = rnd(-vh * 0.12, vh * 0.38);
-          targetZ = rnd(1.10, 1.55);
-        } else {
-          // Around and in front of the Earth
-          targetX = gX + rnd(-0.55, 0.25);
-          targetY = rnd(-vh * 0.18, vh * 0.35);
-          targetZ = rnd(1.15, 1.65);
-        }
-      } else {
-        targetX = rnd(-vw * 0.55, vw * 0.55);
-        targetY = rnd(-vh * 0.32, vh * 0.35);
-        targetZ = rnd(1.15, 1.65);
-      }
-
-      // Constrain waypoints strictly inside the visible hero camera frustum
-      targetX = THREE.MathUtils.clamp(targetX, -vw * 0.50, vw * 0.84);
-      targetY = THREE.MathUtils.clamp(targetY, -vh * 0.32, vh * 0.46);
-      targetZ = THREE.MathUtils.clamp(targetZ, 1.05, 1.78);
-
-      return new THREE.Vector3(targetX, targetY, targetZ);
-    };
-
-    // Bird Flight State: Tuned 30% slower with active waypoint cycle for continuous visibility
     const birdState = {
-      pos: new THREE.Vector3(-1.8, 0.45, 1.35),
-      target: new THREE.Vector3(-0.6, 0.25, 1.25),
-      yaw: 0,
+      pos: new THREE.Vector3(-1.35, 0.55, 1.55),
+      target: new THREE.Vector3(-1.0, 0.0, 1.55),
+      yaw: 0.72,
       pitch: 0,
       bank: 0,
       yawRate: 0,
-      speed: 1.45,
+      speed: 1.35,
       isGliding: false,
       glideTimer: 0,
       flapPhase: 0,
-      waypointTimer: 0
+      waypointTimer: 0,
+      phase: (prefersReducedMotion ? 'landed' : 'approach_land') as BirdPhase,
+      phaseTime: 0,
+      foldBlend: prefersReducedMotion ? 1 : 0,
+      legBlend: prefersReducedMotion ? 1 : 0,
+      tailSpread: 0,
+      headPitch: 0,
     };
 
-    // Courier State for Long-Distance Paper Delivery & Dynamic Connection Building
-    let courierTimer = 0;
-    let courierPhase = 0; // 0=roaming, 1=flying to launch vantage point, 2=long-distance parabolic toss, 3=connection building, 4=integration fade
+    const birdCurveStart = new THREE.Vector3(-1.55, 0.62, 1.52);
+    const birdCurveCtrl = new THREE.Vector3(-1.15, 0.35, 1.58);
+    const birdCurveEnd = new THREE.Vector3(-0.95, 0.0, 1.55);
+    const searchPerchPos = new THREE.Vector3(-0.95, 0.0, 1.55);
+    const paperPickupPos = new THREE.Vector3(-0.22, 0.28, 1.48);
+    const throwLaunchPos = new THREE.Vector3(-0.08, 0.52, 1.50);
+    const tmpRay = new THREE.Vector3();
+    const tmpPerchOut = new THREE.Vector3();
+    const tmpPrevBirdPos = new THREE.Vector3();
+    const tmpBirdVel = new THREE.Vector3();
+    const tmpQuad = new THREE.Vector3();
+
+    // Paper delivery state (runs concurrently once thrown so globe arcs build while bird flies 2s)
+    // 0=hidden, 1=floating at pickup, 2=carried by bird, 3=parabolic toss to globe, 4=building connections, 5=fade out
+    let courierPhase = 0;
     let courierProgress = 0;
     const throwStartPos = new THREE.Vector3();
     const throwDestPos = new THREE.Vector3();
     let rippleProg = 1.0;
+    let lastAnchorUpdate = 0;
 
     // ─────────────────────────────────────────────────────────────
     // 5. DRAG TO ROTATE (DIRECTLY OVER EARTH GLOBE)
@@ -1215,7 +1237,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const pillBaseAnchorY: Record<string, number> = {};
     const tmpProj = new THREE.Vector3();
     const tmpBaseGlobePos = new THREE.Vector3();
-    const tmpFw = new THREE.Vector3();
     const tmpTailOffset = new THREE.Vector3(0, -0.01, -0.06);
     const tmpTailPos = new THREE.Vector3();
     const tmpCarryOffset = new THREE.Vector3(0, -0.045, 0.02);
@@ -1288,6 +1309,83 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         y: (1 - p.y) * 0.5 * H
       };
     };
+
+    // Exact ray-plane intersection mapping a CSS pixel inside the hero container to world space at worldZ
+    const screenToWorld = (localX: number, localY: number, worldZ: number, out: THREE.Vector3) => {
+      const ndcX = (localX / (W || 1)) * 2 - 1;
+      const ndcY = 1 - (localY / (H || 1)) * 2;
+      tmpRay.set(ndcX, ndcY, 0.5).unproject(camera).sub(camera.position).normalize();
+      const t = (worldZ - camera.position.z) / (tmpRay.z || -1);
+      return out.copy(camera.position).addScaledVector(tmpRay, t);
+    };
+
+    // Update exact search bar perch, floating paper pickup, and throw launch anchors
+    const updateChoreographyAnchors = () => {
+      const cRect = container.getBoundingClientRect();
+      const sEl = searchBarRef?.current;
+      const PERCH_Z = 1.55;
+      // Foot pad sits at y = -0.27 in birdBodyGroup local space * scale 0.138 ≈ 0.037 world units
+      const FOOT_OFFSET_WORLD = 0.0375;
+
+      if (sEl && cRect.width > 0 && cRect.height > 0) {
+        const sRect = sEl.getBoundingClientRect();
+        if (sRect.width > 0 && sRect.height > 0) {
+          // Perch on clean top rim of search bar (~64% across — clear of placeholder text and Search button)
+          const localX = sRect.left - cRect.left + sRect.width * 0.64;
+          const localTopY = sRect.top - cRect.top;
+          screenToWorld(localX, localTopY - 1, PERCH_Z, tmpPerchOut);
+          searchPerchPos.set(tmpPerchOut.x, tmpPerchOut.y + FOOT_OFFSET_WORLD, PERCH_Z);
+        }
+      } else {
+        const vhFallback = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
+        const vwFallback = vhFallback * (W / (H || 1));
+        searchPerchPos.set(-vwFallback * 0.24, -vhFallback * 0.03, PERCH_Z);
+      }
+
+      const gX = masterGlobe.position.x || 0.85;
+      // Paper hovers cleanly in the open misty sky between the hero text column and the 3D globe
+      const midX = THREE.MathUtils.lerp(searchPerchPos.x, gX - GLOBE_R * 0.95, 0.56);
+      paperPickupPos.set(
+        THREE.MathUtils.clamp(midX, searchPerchPos.x + 0.38, gX - GLOBE_R * 1.18),
+        Math.max(0.22, searchPerchPos.y + 0.36),
+        1.48
+      );
+      // Throw vantage point: slightly higher and forward facing the globe cleanly
+      throwLaunchPos.set(
+        THREE.MathUtils.clamp(paperPickupPos.x - 0.16, searchPerchPos.x + 0.25, gX - GLOBE_R * 1.28),
+        Math.min(0.68, paperPickupPos.y + 0.26),
+        1.52
+      );
+    };
+
+    const evalQuadBezier = (p0: THREE.Vector3, p1: THREE.Vector3, p2: THREE.Vector3, t: number, out: THREE.Vector3) => {
+      const u = 1 - t;
+      return out.set(
+        u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+        u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+        u * u * p0.z + 2 * u * t * p1.z + t * t * p2.z
+      );
+    };
+
+    const smoothEase = (t: number) => t * t * (3 - 2 * t);
+    const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+    const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+    // Initialize exact perch anchors immediately before first frame
+    updateChoreographyAnchors();
+    if (prefersReducedMotion) {
+      birdState.pos.copy(searchPerchPos);
+      birdState.yaw = 0.65;
+    } else {
+      birdCurveStart.set(paperPickupPos.x + 0.18, paperPickupPos.y + 0.36, 1.55);
+      birdCurveCtrl.set(
+        THREE.MathUtils.lerp(birdCurveStart.x, searchPerchPos.x, 0.52),
+        Math.max(birdCurveStart.y, searchPerchPos.y + 0.52),
+        1.64
+      );
+      birdCurveEnd.copy(searchPerchPos);
+      birdState.pos.copy(birdCurveStart);
+    }
 
     let animId = 0;
     let isInView = true;
@@ -1405,85 +1503,301 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       });
 
       // ─────────────────────────────────────────────────────────
-      // 4. BIRD AERODYNAMICS (CONTINUOUSLY VISIBLE, -30% SPEED)
+      // 4. CHOREOGRAPHED BIRD CYCLE:
+      //    Land on search bar (3s) -> Takeoff -> Collect paper -> Carry -> Throw into globe -> Fly (2s) -> Land again
       // ─────────────────────────────────────────────────────────
-      birdState.waypointTimer += dt;
-      const bDist = birdState.pos.distanceTo(birdState.target);
-      if (bDist < 0.45 || birdState.waypointTimer > 3.8) {
-        birdState.target = getNextWaypoint();
-        birdState.waypointTimer = 0;
+      if (elapsed - lastAnchorUpdate > 0.25 || birdState.phase === 'landed' || birdState.phase === 'approach_land') {
+        updateChoreographyAnchors();
+        lastAnchorUpdate = elapsed;
       }
 
-      // Aerodynamic steering
-      const bDx = birdState.target.x - birdState.pos.x;
-      const bDy = birdState.target.y - birdState.pos.y;
-      const bDz = birdState.target.z - birdState.pos.z;
-      const bTotalDist = Math.hypot(bDx, bDy, bDz) || 1;
+      const prevX = birdState.pos.x;
+      const prevY = birdState.pos.y;
+      const prevZ = birdState.pos.z;
+      tmpPrevBirdPos.set(prevX, prevY, prevZ);
 
-      // Desired yaw and pitch
-      const desiredYaw = Math.atan2(bDx, bDz);
-      let diffYaw = desiredYaw - birdState.yaw;
-      diffYaw = Math.atan2(Math.sin(diffYaw), Math.cos(diffYaw));
+      let wantFold = 0;
+      let wantLegs = 0;
+      let flapSpeed = 10.5;
+      let flapAmp = 0.62;
+      let isSoaring = false;
+      let showTrail = true;
+      let perchShadowOpacity = 0;
+      let crouchY = 0;
+      let bodyPitchOverride: number | null = null;
+      let bodyYawOverride: number | null = null;
+      let bodyBankOverride: number | null = null;
 
-      const maxTurn = bDist < 1.0 ? 2.4 : 1.6;
-      birdState.yawRate += (THREE.MathUtils.clamp(diffYaw * 1.8, -maxTurn, maxTurn) - birdState.yawRate) * Math.min(1, dt * 3.8);
-      birdState.yaw += birdState.yawRate * dt;
-
-      const desiredPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(bDy / bTotalDist, -0.4, 0.4)), -0.32, 0.32);
-      birdState.pitch += (desiredPitch - birdState.pitch) * Math.min(1, dt * 2.5);
-
-      // Roll realistically into turns
-      birdState.bank += (THREE.MathUtils.clamp(-birdState.yawRate * 0.55, -0.65, 0.65) - birdState.bank) * Math.min(1, dt * 3.2);
-
-      // Speed modulation: 30% slower (cruises ~1.45)
-      const targetSpeed = 1.45 - birdState.pitch * 0.7;
-      birdState.speed = THREE.MathUtils.clamp(birdState.speed + (targetSpeed - birdState.speed) * dt * 1.8, 1.1, 2.2);
-
-      // Forward flight translation
-      tmpFw.set(
-        Math.cos(birdState.pitch) * Math.sin(birdState.yaw),
-        Math.sin(birdState.pitch),
-        Math.cos(birdState.pitch) * Math.cos(birdState.yaw)
-      );
-      birdState.pos.addScaledVector(tmpFw, birdState.speed * dt);
-
-      // CRITICAL: Ensure bird NEVER drops behind the Earth or outside camera frustum
-      birdState.pos.z = THREE.MathUtils.clamp(birdState.pos.z, 0.95, 1.95);
-      birdState.pos.x = THREE.MathUtils.clamp(birdState.pos.x, -vw * 0.54, vw * 0.86);
-      birdState.pos.y = THREE.MathUtils.clamp(birdState.pos.y, -vh * 0.35, vh * 0.50);
-      keepOut(birdState.pos, GLOBE_R * 1.30);
-
-      // Gliding vs Flapping state transitions
-      birdState.glideTimer -= dt;
-      if (birdState.glideTimer <= 0) {
-        birdState.isGliding = !birdState.isGliding && Math.abs(diffYaw) < 0.35 && birdState.pitch < 0.15;
-        birdState.glideTimer = birdState.isGliding ? rnd(1.8, 3.2) : rnd(1.6, 2.8);
+      if (!prefersReducedMotion) {
+        birdState.phaseTime += dt;
       }
 
-      birdState.flapPhase += dt * (birdState.isGliding ? 0.6 : 8.5);
+      if (birdState.phase === 'approach_land') {
+        const u = Math.min(1, birdState.phaseTime / APPROACH_DURATION);
+        const e = easeInOutCubic(u);
+        birdCurveEnd.copy(searchPerchPos);
+        evalQuadBezier(birdCurveStart, birdCurveCtrl, birdCurveEnd, e, birdState.pos);
 
-      // Wing kinematics
-      if (birdState.isGliding) {
-        const soarSh = 0.16 + 0.03 * Math.sin(elapsed * 1.2);
-        const soarHand = -0.05;
-        wl.sh.rotation.z = soarSh;
-        wr.sh.rotation.z = -soarSh;
-        wl.hand.rotation.z = soarHand;
-        wr.hand.rotation.z = -soarHand;
+        // Soft cushioned landing settle near touchdown
+        const settle = u > 0.78 ? Math.sin(((u - 0.78) / 0.22) * Math.PI) * -0.012 : 0;
+        birdState.pos.y += settle;
+
+        // Flare wings open to brake, extend legs down at u > 0.48, fold wings smoothly on touchdown
+        wantLegs = smoothEase(THREE.MathUtils.clamp((u - 0.42) / 0.34, 0, 1));
+        wantFold = smoothEase(THREE.MathUtils.clamp((u - 0.76) / 0.24, 0, 1));
+        flapSpeed = THREE.MathUtils.lerp(11.5, 5.5, u);
+        flapAmp = THREE.MathUtils.lerp(0.62, 0.22, smoothEase(THREE.MathUtils.clamp((u - 0.55) / 0.45, 0, 1)));
+        perchShadowOpacity = smoothEase(THREE.MathUtils.clamp((u - 0.72) / 0.28, 0, 1)) * 0.78;
+        showTrail = u < 0.78;
+
+        // Nose-up flare pitch right before feet touch the search bar rim
+        if (u > 0.52) {
+          const flare = Math.sin(((u - 0.52) / 0.48) * Math.PI);
+          bodyPitchOverride = -0.26 * flare;
+          bodyYawOverride = THREE.MathUtils.lerp(birdState.yaw, 0.68, Math.min(1, dt * 5.0));
+          bodyBankOverride = 0;
+        }
+
+        if (u >= 1) {
+          birdState.phase = 'landed';
+          birdState.phaseTime = 0;
+          birdState.pos.copy(searchPerchPos);
+        }
+      } else if (birdState.phase === 'landed') {
+        const t = birdState.phaseTime;
+        // Exact perch locked to top rim of search bar
+        birdState.pos.copy(searchPerchPos);
+
+        // Gentle breathing + curious little hop at t = 1.45s + crouch anticipation in final 0.32s
+        const breathe = Math.sin(t * 2.8) * 0.0045;
+        let hopY = 0;
+        if (t > 1.38 && t < 1.66) {
+          hopY = Math.sin(((t - 1.38) / 0.28) * Math.PI) * 0.036;
+        }
+        if (t > LANDED_DURATION - 0.32) {
+          const cProg = (t - (LANDED_DURATION - 0.32)) / 0.32;
+          crouchY = -Math.sin(Math.min(1, cProg) * Math.PI * 0.5) * 0.015;
+          bodyPitchOverride = 0.22 * cProg;
+        } else {
+          bodyPitchOverride = -0.04 + Math.sin(t * 2.1) * 0.04;
+        }
+        birdState.pos.y += breathe + hopY + crouchY;
+
+        // Curious natural look-arounds toward globe (right) and viewer/sky
+        const lookPhase = Math.sin(t * 1.45) * 0.22 + (t > 1.0 && t < 2.2 ? 0.34 : 0);
+        bodyYawOverride = 0.62 + lookPhase;
+        bodyBankOverride = Math.sin(t * 1.7) * 0.03;
+
+        wantFold = 1;
+        wantLegs = 1;
+        showTrail = false;
+        perchShadowOpacity = THREE.MathUtils.clamp(0.82 - hopY * 14, 0.25, 0.82);
+
+        if (!prefersReducedMotion && t >= LANDED_DURATION) {
+          birdState.phase = 'takeoff';
+          birdState.phaseTime = 0;
+          birdCurveStart.copy(searchPerchPos);
+          birdCurveEnd.copy(paperPickupPos);
+          birdCurveCtrl.set(
+            THREE.MathUtils.lerp(searchPerchPos.x, paperPickupPos.x, 0.38),
+            Math.max(searchPerchPos.y, paperPickupPos.y) + 0.38,
+            1.62
+          );
+          // Reveal the glowing miniature research paper waiting to be collected
+          courierPhase = 1;
+          courierProgress = 0;
+          activePaper.visible = true;
+          paperMat.opacity = 0;
+          paperHaloMat.opacity = 0;
+        }
+      } else if (birdState.phase === 'takeoff') {
+        const u = Math.min(1, birdState.phaseTime / TAKEOFF_DURATION);
+        const e = easeInOutCubic(u);
+        birdCurveEnd.copy(paperPickupPos);
+        evalQuadBezier(birdCurveStart, birdCurveCtrl, birdCurveEnd, e, birdState.pos);
+
+        wantFold = 0;
+        wantLegs = 1 - smoothEase(THREE.MathUtils.clamp(u / 0.28, 0, 1));
+        flapSpeed = u < 0.45 ? 16.0 : 12.2;
+        flapAmp = u < 0.45 ? 0.78 : 0.64;
+        perchShadowOpacity = Math.max(0, (1 - u * 4.5) * 0.7);
+        showTrail = u > 0.1;
+
+        if (u >= 1) {
+          birdState.phase = 'collect';
+          birdState.phaseTime = 0;
+        }
+      } else if (birdState.phase === 'collect') {
+        const u = Math.min(1, birdState.phaseTime / COLLECT_DURATION);
+        // Subtle crisp swoop hovering right past the glowing paper to snag it cleanly
+        birdState.pos.set(
+          paperPickupPos.x + Math.sin(u * Math.PI) * 0.04,
+          paperPickupPos.y + Math.sin(u * Math.PI) * 0.055 - (1 - Math.abs(u - 0.5) * 2) * 0.03,
+          paperPickupPos.z
+        );
+        bodyYawOverride = THREE.MathUtils.lerp(birdState.yaw, 0.92, Math.min(1, dt * 6.0));
+        bodyPitchOverride = Math.sin(u * Math.PI) * -0.18;
+        bodyBankOverride = Math.sin(u * Math.PI) * -0.16;
+        flapSpeed = 12.5;
+        flapAmp = 0.56;
+
+        // Grab paper midway through collect swoop
+        if (u >= 0.42 && courierPhase === 1) {
+          courierPhase = 2;
+          courierProgress = 0;
+        }
+
+        if (u >= 1) {
+          birdState.phase = 'carry_to_throw';
+          birdState.phaseTime = 0;
+          birdCurveStart.copy(birdState.pos);
+          birdCurveEnd.copy(throwLaunchPos);
+          birdCurveCtrl.set(
+            THREE.MathUtils.lerp(birdCurveStart.x, throwLaunchPos.x, 0.5),
+            Math.max(birdCurveStart.y, throwLaunchPos.y) + 0.24,
+            1.56
+          );
+        }
+      } else if (birdState.phase === 'carry_to_throw') {
+        const u = Math.min(1, birdState.phaseTime / CARRY_DURATION);
+        const e = easeInOutCubic(u);
+        birdCurveEnd.copy(throwLaunchPos);
+        evalQuadBezier(birdCurveStart, birdCurveCtrl, birdCurveEnd, e, birdState.pos);
+
+        // Aim toward the Earth globe cleanly for the throw wind-up
+        const toGlobeYaw = Math.atan2(
+          (masterGlobe.position.x || 0.85) - birdState.pos.x,
+          0.95 - birdState.pos.z + 0.8
+        );
+        if (u > 0.55) {
+          bodyYawOverride = THREE.MathUtils.lerp(birdState.yaw, toGlobeYaw, Math.min(1, dt * 5.0));
+          bodyPitchOverride = THREE.MathUtils.lerp(-0.12, -0.24, (u - 0.55) / 0.45);
+        }
+        flapSpeed = 13.0;
+        flapAmp = 0.68;
+
+        if (u >= 1) {
+          // RELEASE & THROW THE PAPER INTO THE GLOBE!
+          courierPhase = 3;
+          courierProgress = 0;
+          throwStartPos.copy(activePaper.position);
+          const randLon = rnd(-0.42, 0.35);
+          const randLat = rnd(-0.28, 0.28);
+          throwDestPos.set(
+            masterGlobe.position.x + Math.sin(randLon) * GLOBE_R * 0.78,
+            masterGlobe.position.y + Math.sin(randLat) * GLOBE_R * 0.78,
+            GLOBE_R * 0.98
+          );
+          paperTrailPoints.visible = true;
+          paperTrailHistory.length = 0;
+
+          // Immediately transition bird into its 2.0-second post-throw soaring flight!
+          birdState.phase = 'fly_after_throw';
+          birdState.phaseTime = 0;
+        }
+      } else if (birdState.phase === 'fly_after_throw') {
+        // Exact 2.0-second graceful soaring arc across the misty mountain sky
+        const u = Math.min(1, birdState.phaseTime / FLY_AFTER_THROW_DURATION);
+        const loopX = throwLaunchPos.x + Math.sin(u * Math.PI * 1.15) * 0.56 - u * 0.16;
+        const loopY = throwLaunchPos.y + Math.sin(u * Math.PI) * 0.32 - Math.sin(u * Math.PI * 2) * 0.06;
+        const loopZ = 1.48 + Math.sin(u * Math.PI) * 0.20;
+        birdState.pos.set(
+          THREE.MathUtils.clamp(loopX, -vw * 0.46, (masterGlobe.position.x || 0.85) - GLOBE_R * 0.95),
+          THREE.MathUtils.clamp(loopY, -vh * 0.05, vh * 0.44),
+          THREE.MathUtils.clamp(loopZ, 1.20, 1.80)
+        );
+        // Brief effortless glide in the middle of the 2-second soar
+        isSoaring = u > 0.22 && u < 0.74;
+        flapSpeed = isSoaring ? 1.0 : 11.0;
+        flapAmp = isSoaring ? 0.12 : 0.60;
+
+        if (birdState.phaseTime >= FLY_AFTER_THROW_DURATION) {
+          birdState.phase = 'approach_land';
+          birdState.phaseTime = 0;
+          birdCurveStart.copy(birdState.pos);
+          birdCurveEnd.copy(searchPerchPos);
+          birdCurveCtrl.set(
+            THREE.MathUtils.lerp(birdCurveStart.x, searchPerchPos.x, 0.45),
+            Math.max(birdCurveStart.y, searchPerchPos.y + 0.55),
+            1.65
+          );
+        }
+      }
+
+      // Hard safety guard: bird stays visible in front of globe & inside hero frustum
+      birdState.pos.z = THREE.MathUtils.clamp(birdState.pos.z, 1.12, 1.95);
+      birdState.pos.x = THREE.MathUtils.clamp(birdState.pos.x, -vw * 0.52, vw * 0.82);
+      birdState.pos.y = THREE.MathUtils.clamp(birdState.pos.y, -vh * 0.36, vh * 0.48);
+
+      // Compute smooth aerodynamic orientation from velocity (unless overridden by landing/perch pose)
+      tmpBirdVel.subVectors(birdState.pos, tmpPrevBirdPos);
+      const moveLen = tmpBirdVel.length();
+      if (moveLen > 0.0005 && bodyYawOverride === null) {
+        const desiredYaw = Math.atan2(tmpBirdVel.x, tmpBirdVel.z);
+        const dy = Math.atan2(Math.sin(desiredYaw - birdState.yaw), Math.cos(desiredYaw - birdState.yaw));
+        birdState.yawRate = THREE.MathUtils.lerp(birdState.yawRate, THREE.MathUtils.clamp(dy * 5.0, -3.5, 3.5), Math.min(1, dt * 6.0));
+        birdState.yaw += dy * Math.min(1, dt * 8.0);
+        const targetPitch = THREE.MathUtils.clamp(-Math.asin(THREE.MathUtils.clamp(tmpBirdVel.y / moveLen, -0.55, 0.55)), -0.45, 0.45);
+        birdState.pitch = THREE.MathUtils.lerp(birdState.pitch, targetPitch, Math.min(1, dt * 6.5));
+        const targetBank = THREE.MathUtils.clamp(-birdState.yawRate * 0.24, -0.48, 0.48);
+        birdState.bank = THREE.MathUtils.lerp(birdState.bank, targetBank, Math.min(1, dt * 5.5));
       } else {
-        const flap = Math.sin(birdState.flapPhase);
-        const shAngle = 0.10 + 0.65 * flap;
-        const handAngle = 0.42 * Math.sin(birdState.flapPhase - 1.15);
-        wl.sh.rotation.z = shAngle;
-        wr.sh.rotation.z = -shAngle;
-        wl.hand.rotation.z = handAngle;
-        wr.hand.rotation.z = -handAngle;
+        if (bodyYawOverride !== null) {
+          const dy = Math.atan2(Math.sin(bodyYawOverride - birdState.yaw), Math.cos(bodyYawOverride - birdState.yaw));
+          birdState.yaw += dy * Math.min(1, dt * 7.5);
+        }
+        if (bodyPitchOverride !== null) {
+          birdState.pitch = THREE.MathUtils.lerp(birdState.pitch, bodyPitchOverride, Math.min(1, dt * 7.5));
+        }
+        if (bodyBankOverride !== null) {
+          birdState.bank = THREE.MathUtils.lerp(birdState.bank, bodyBankOverride, Math.min(1, dt * 7.5));
+        }
+      }
+
+      // Smoothly blend wing fold & leg extension
+      birdState.foldBlend = THREE.MathUtils.lerp(birdState.foldBlend, wantFold, Math.min(1, dt * 10.5));
+      birdState.legBlend = THREE.MathUtils.lerp(birdState.legBlend, wantLegs, Math.min(1, dt * 10.5));
+      birdState.flapPhase += dt * flapSpeed;
+
+      // Wing kinematics: seamlessly interpolate between active flap/glide and neatly folded perched posture
+      const f = birdState.foldBlend;
+      const flyShZ = isSoaring
+        ? 0.16 + 0.03 * Math.sin(elapsed * 2.2)
+        : 0.12 + flapAmp * Math.sin(birdState.flapPhase);
+      const flyHandZ = isSoaring
+        ? -0.05
+        : 0.40 * Math.sin(birdState.flapPhase - 1.15);
+
+      const foldShZ = -0.34;
+      const foldShY = 1.12;
+      const foldHandZ = -0.18;
+      const foldHandY = 0.28;
+
+      wl.sh.rotation.z = THREE.MathUtils.lerp(flyShZ, foldShZ, f);
+      wr.sh.rotation.z = THREE.MathUtils.lerp(-flyShZ, -foldShZ, f);
+      wl.sh.rotation.y = THREE.MathUtils.lerp(0, foldShY, f);
+      wr.sh.rotation.y = THREE.MathUtils.lerp(0, -foldShY, f);
+      wl.hand.rotation.z = THREE.MathUtils.lerp(flyHandZ, foldHandZ, f);
+      wr.hand.rotation.z = THREE.MathUtils.lerp(-flyHandZ, -foldHandZ, f);
+      wl.hand.rotation.y = THREE.MathUtils.lerp(0, foldHandY, f);
+      wr.hand.rotation.y = THREE.MathUtils.lerp(0, -foldHandY, f);
+
+      // Legs extend downward on landing/perch and tuck cleanly back in flight
+      const legRotX = THREE.MathUtils.lerp(1.25, 0.04, birdState.legBlend);
+      const legScaleY = THREE.MathUtils.lerp(0.45, 1.0, birdState.legBlend);
+      for (let li = 0; li < birdLegs.length; li++) {
+        birdLegs[li].rotation.x = legRotX;
+        birdLegs[li].scale.y = legScaleY;
       }
 
       birdRoot.position.copy(birdState.pos);
-      birdRoot.rotation.set(-birdState.pitch, birdState.yaw, birdState.bank);
+      birdRoot.rotation.set(birdState.pitch, birdState.yaw, birdState.bank);
 
-      // ── Update Aerodynamic Trail History ──
+      // Keep soft perch contact shadow anchored cleanly to search bar top rim
+      perchShadow.position.set(searchPerchPos.x, searchPerchPos.y - 0.036, searchPerchPos.z - 0.01);
+      perchShadowMat.opacity = perchShadowOpacity;
+
+      // ── Update Aerodynamic Trail History (cleanly fades out while perched!) ──
       const tailPos = tmpTailPos.copy(tmpTailOffset).applyEuler(birdRoot.rotation).add(birdRoot.position).clone();
       trailHistory.unshift(tailPos);
       if (trailHistory.length > TRAIL_LEN) trailHistory.pop();
@@ -1493,58 +1807,48 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         trailPositions[i * 3 + 2] = trailHistory[i].z;
       }
       trailGeo.attributes.position.needsUpdate = true;
+      birdTrailPoints.visible = showTrail || trailMat.opacity > 0.01;
+      trailMat.opacity = THREE.MathUtils.lerp(trailMat.opacity, showTrail ? 1.0 : 0.0, Math.min(1, dt * 6.0));
 
       // ─────────────────────────────────────────────────────────
-      // 5. DRAMATIC LONG-DISTANCE PAPER TOSS & CONNECTION BUILDING
+      // 5. PAPER PICKUP, PARABOLIC THROW & GLOBE CONNECTION BUILDING
       // ─────────────────────────────────────────────────────────
-      courierTimer += dt;
-      if (courierPhase === 0 && courierTimer > 8.5) {
-        courierTimer = 0;
-        courierPhase = 1;
-        courierProgress = 0;
-        activePaper.visible = true;
-        paperMat.opacity = 0;
-        // Direct bird toward high long-distance launch zone over far-left mountains
-        birdState.target.set(-vw * 0.38, vh * 0.35, 1.45);
-      }
-
       if (courierPhase === 1) {
-        // Phase 1: Bird carrying paper toward distant mountain launch vantage point
-        courierProgress += dt * 0.65;
-        paperMat.opacity = Math.min(1.0, courierProgress * 2.2);
-        activePaper.position.copy(tmpTailPos.copy(tmpCarryOffset).applyEuler(birdRoot.rotation).add(birdRoot.position));
-        activePaper.rotation.copy(birdRoot.rotation);
-
-        if (courierProgress >= 1.0) {
-          // LONG-DISTANCE RELEASE & LAUNCH!
-          courierPhase = 2;
-          courierProgress = 0;
-          throwStartPos.copy(activePaper.position);
-          // Target landing spot on front surface of the Earth
-          const randLon = rnd(-0.55, 0.55);
-          const randLat = rnd(-0.35, 0.35);
-          throwDestPos.set(
-            masterGlobe.position.x + Math.sin(randLon) * GLOBE_R * 0.82,
-            masterGlobe.position.y + Math.sin(randLat) * GLOBE_R * 0.82,
-            GLOBE_R * 0.98
-          );
-          paperTrailPoints.visible = true;
-          paperTrailHistory.length = 0;
-        }
+        // Floating glowing research paper waiting to be collected by the bird
+        courierProgress = Math.min(1, courierProgress + dt * 2.4);
+        paperMat.opacity = easeOutCubic(courierProgress);
+        paperHaloMat.opacity = easeOutCubic(courierProgress) * (0.48 + 0.14 * Math.sin(elapsed * 5.0));
+        paperHalo.scale.setScalar(0.23 + 0.04 * Math.sin(elapsed * 5.0));
+        activePaper.position.set(
+          paperPickupPos.x,
+          paperPickupPos.y + Math.sin(elapsed * 3.2) * 0.025,
+          paperPickupPos.z
+        );
+        activePaper.rotation.set(0.08 * Math.sin(elapsed * 2.1), elapsed * 0.7, 0.12 * Math.cos(elapsed * 1.8));
       } else if (courierPhase === 2) {
-        // Phase 2: Dramatic Parabolic Toss Across the Sky (long-distance trajectory)
-        courierProgress += dt * 0.38; // ~2.6 seconds dramatic flight time
+        // Bird carrying the collected paper securely underneath while flying to throw launch spot
+        courierProgress = Math.min(1, courierProgress + dt * 3.2);
+        paperMat.opacity = 1.0;
+        paperHaloMat.opacity = 0.35 + 0.10 * Math.sin(elapsed * 8.0);
+        paperHalo.scale.setScalar(0.20 + 0.03 * Math.sin(elapsed * 8.0));
+        activePaper.position.copy(tmpQuad.copy(tmpCarryOffset).applyEuler(birdRoot.rotation).add(birdRoot.position));
+        activePaper.rotation.copy(birdRoot.rotation);
+        activePaper.rotation.x += 0.25;
+      } else if (courierPhase === 3) {
+        // Parabolic toss across the mountain sky straight into the 3D globe!
+        courierProgress += dt * 0.76; // ~1.3s crisp energetic throw arc
         const t = Math.min(1.0, courierProgress);
-        const arcY = Math.sin(t * Math.PI) * 0.40; // High majestic arch
+        const arcY = Math.sin(t * Math.PI) * 0.36;
         activePaper.position.lerpVectors(throwStartPos, throwDestPos, t);
         activePaper.position.y += arcY;
+        paperHaloMat.opacity = 0.42 * (1 - t * 0.4);
+        paperHalo.scale.setScalar(0.20);
 
         // Aerodynamic paper tumble
-        activePaper.rotation.x += dt * 4.8;
-        activePaper.rotation.y += dt * 3.0;
-        activePaper.rotation.z += dt * 1.5;
+        activePaper.rotation.x += dt * 5.2;
+        activePaper.rotation.y += dt * 3.4;
+        activePaper.rotation.z += dt * 1.8;
 
-        // Update sparkling stardust trail following the paper
         paperTrailHistory.unshift(activePaper.position.clone());
         if (paperTrailHistory.length > PAPER_TRAIL_LEN) paperTrailHistory.pop();
         for (let i = 0; i < paperTrailHistory.length; i++) {
@@ -1555,27 +1859,25 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         paperTrailGeo.attributes.position.needsUpdate = true;
 
         if (courierProgress >= 1.0) {
-          // Paper impacts Earth! INITIATE REAL-TIME CONNECTION BUILDING ANIMATION!
-          courierPhase = 3;
+          // Paper impacts Earth! Trigger dual shockwave ripples + sprout 3 citation connections
+          courierPhase = 4;
           courierProgress = 0;
           activePaper.visible = false;
           paperTrailPoints.visible = false;
           paperMat.opacity = 0;
+          paperHaloMat.opacity = 0;
 
-          // Trigger dual shockwave ripples
           rippleProg = 0;
           rippleMesh.position.copy(throwDestPos);
           rippleMesh2.position.copy(throwDestPos);
           rippleMesh.quaternion.copy(camera.quaternion);
           rippleMesh2.quaternion.copy(camera.quaternion);
 
-          // Position impact beacon in local globe space
           const localImpact = spinGroup.worldToLocal(tmpLocalImpact.copy(throwDestPos)).normalize().multiplyScalar(GLOBE_R).clone();
           impactBeacon.position.copy(localImpact).multiplyScalar(1.015);
           (impactBeacon.material as THREE.SpriteMaterial).opacity = 1.0;
           impactBeacon.scale.setScalar(0.09);
 
-          // Find the 3 nearest global research nodes to forge new citation connections
           const sortedHubs = researchNodes
             .map((nodePos, idx) => ({ pos: nodePos, idx, dist: nodePos.distanceTo(localImpact) }))
             .sort((a, b) => a.dist - b.dist)
@@ -1593,9 +1895,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
             dynamicBeads[k].visible = true;
           });
         }
-      } else if (courierPhase === 3) {
-        // Phase 3: Connection Building Animation (Arcs actively sprout and draw in real-time)
-        courierProgress += dt * 0.55; // ~1.8s connection building duration
+      } else if (courierPhase === 4) {
+        // Connection Building Animation (Arcs draw in real-time on the globe)
+        courierProgress += dt * 0.72;
         const connT = Math.min(1.0, courierProgress);
 
         dynamicCurves.forEach((curve, k) => {
@@ -1610,26 +1912,22 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           }
           pos.needsUpdate = true;
 
-          // Leading edge photon bead rides the tip of the growing line
           const bead = dynamicBeads[k];
           const headPt = curve.getPoint(connT);
           bead.position.copy(headPt).multiplyScalar(1.01);
           bead.scale.setScalar(0.85 + 0.35 * Math.sin(elapsed * 12));
         });
 
-        // Pulse the impact beacon
         (impactBeacon.material as THREE.SpriteMaterial).opacity = 1.0 - connT * 0.35;
         impactBeacon.scale.setScalar(0.09 + 0.03 * Math.sin(elapsed * 8));
 
         if (courierProgress >= 1.0) {
-          // Connection forged! Transition to gentle integration fade
-          courierPhase = 4;
+          courierPhase = 5;
           courierProgress = 0;
         }
-      } else if (courierPhase === 4) {
-        // Phase 4: Gentle fade & integration into active network
-        courierProgress += dt * 0.30;
-        const fade = 1.0 - courierProgress;
+      } else if (courierPhase === 5) {
+        courierProgress += dt * 0.48;
+        const fade = Math.max(0, 1.0 - courierProgress);
         dynamicLines.forEach(l => {
           (l.material as THREE.LineBasicMaterial).opacity = fade * 0.8;
         });
@@ -1640,7 +1938,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
         if (courierProgress >= 1.0) {
           courierPhase = 0;
-          courierTimer = 0;
           dynamicLines.forEach(l => { (l.material as THREE.LineBasicMaterial).opacity = 0; });
           dynamicBeads.forEach(b => { b.visible = false; });
         }
@@ -1695,9 +1992,16 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerUp);
+      legGeo.dispose();
+      footGeo.dispose();
+      mLeg.dispose();
+      perchShadowTex.dispose();
+      perchShadowMat.dispose();
+      perchShadow.geometry.dispose();
+      paperHaloMat.dispose();
       renderer.dispose();
     };
-  }, [perf]);
+  }, [perf, searchBarRef]);
 
   return (
     <div

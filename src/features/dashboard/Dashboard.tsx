@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   ArrowRight,
@@ -63,6 +63,7 @@ export const Dashboard: React.FC = () => {
     toggleComparisonPaper,
   } = useApp();
   const [query, setQuery] = useState('');
+  const searchBarRef = useRef<HTMLFormElement>(null);
 
   const recentPapers = recentlyViewed
     .map(id => allPapers.find(paper => paper.id === id))
@@ -119,7 +120,7 @@ export const Dashboard: React.FC = () => {
         >
           {/* Full-bleed 3D Interactive Stage: Bird and UFO roam across the ENTIRE hero banner */}
           <div className="absolute inset-0 z-0 overflow-hidden" aria-label="Interactive research knowledge core">
-            <ResearchKnowledgeCore />
+            <ResearchKnowledgeCore searchBarRef={searchBarRef} />
           </div>
 
           <div className="relative z-10 grid min-h-[323px] lg:min-h-[343px] items-center gap-3 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] xl:gap-5 pointer-events-none">
@@ -143,6 +144,7 @@ export const Dashboard: React.FC = () => {
 
               {/* Search Bar */}
               <form
+                ref={searchBarRef}
                 role="search"
                 onSubmit={event => {
                   event.preventDefault();
