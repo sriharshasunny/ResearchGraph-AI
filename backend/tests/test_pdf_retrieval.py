@@ -621,3 +621,46 @@ def test_20_nat64_dns64_public_v4_allowed_and_non_public_v4_rejected():
         pdf_retrieval.validate_scholarly_download_url("https://[64:ff9b::9765:32a]/paper.pdf")
     assert exc_lit.value.code == "SECURITY_REJECTED"
 
+
+def test_21_preferred_source_url_reclaims_abstract_only_for_upgrade(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCHGRAPH_DATA_DIR", str(tmp_path / "rg_claim_upgrade"))
+    paper_uuid = "11111111-1111-4111-8111-111111111199"
+    meta = {
+        "id": "https://openalex.org/W999",
+        "title": "Abstract Only Upgrade Test",
+        "abstract": "Scholarly abstract.",
+        "pdf_url": "https://broken.example.org/missing.pdf",
+        "source": "OpenAlex",
+    }
+    first, should_run_1 = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta)
+    assert should_run_1 is True
+    pipeline._save_status_for_job(
+        USER_A,
+        paper_uuid,
+        expected_job_id=first["job_id"],
+        status="abstract_only",
+        stage="indexed",
+        progress=100,
+        message="Abstract indexed; PDF unavailable.",
+        vector_ready=True,
+        graph_ready=False,
+        full_text_ready=False,
+        indexed_scope="abstract_only",
+        paper=meta,
+    )
+
+    # Without preferred_source_url and unchanged metadata, claim stays idempotent (no churn).
+    _, should_run_same = pipeline.claim_ingestion_status(USER_A, paper_uuid, provider_metadata=meta)
+    assert should_run_same is False
+
+    # With explicit preferred_source_url, claim MUST reclaim so the same canonical paper upgrades.
+    upgraded, should_run_upgrade = pipeline.claim_ingestion_status(
+        USER_A,
+        paper_uuid,
+        provider_metadata=meta,
+        preferred_source_url="https://repo.example.edu/valid.pdf",
+    )
+    assert should_run_upgrade is True
+    assert upgraded["job_id"] != first["job_id"]
+    assert upgraded["paper_id"] == paper_uuid
+

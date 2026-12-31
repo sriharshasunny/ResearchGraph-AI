@@ -805,9 +805,13 @@ def _consolidate_owner_status_candidates(
 def _abstract_only_upgrade_needed(
     winning_row: dict[str, Any],
     provider_metadata: dict[str, Any] | None,
+    *,
+    preferred_source_url: str | None = None,
 ) -> bool:
     if winning_row.get("status") != "abstract_only":
         return False
+    if isinstance(preferred_source_url, str) and preferred_source_url.strip():
+        return True
     if not isinstance(provider_metadata, dict):
         return False
 
@@ -951,6 +955,7 @@ def claim_ingestion_status(
     lease_seconds: float | None = None,
     legacy_grace_seconds: float | None = None,
     force_reclaim: bool = False,
+    preferred_source_url: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Atomically promote owner-scoped legacy rows and claim a durable ingestion lease."""
     owner_id = _require_owner_id(owner_id)
@@ -1001,7 +1006,11 @@ def claim_ingestion_status(
             max_attempt = int(consolidated.pop("_max_attempt", 0))
             winning_status = str(consolidated.get("status") or "")
             is_active = _is_row_active(winning_raw, now_utc, grace)
-            upgrade_abstract = _abstract_only_upgrade_needed(consolidated, provider_metadata)
+            upgrade_abstract = _abstract_only_upgrade_needed(
+                consolidated,
+                provider_metadata,
+                preferred_source_url=preferred_source_url,
+            )
 
             if (
                 is_active
