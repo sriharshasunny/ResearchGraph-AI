@@ -72,8 +72,8 @@ def verify_staging_neo4j_target() -> bool:
         return False
 
 
-def verify_dedicated_staging_postgres_target() -> bool:
-    """Check the fixed staging project and reject libpq connection redirection."""
+def _verify_dedicated_staging_postgres_dsn(dsn_env_name: str) -> bool:
+    """Check the fixed staging project for a DSN env var and reject libpq connection redirection."""
     from psycopg import Error
     from psycopg.conninfo import conninfo_to_dict
 
@@ -85,18 +85,33 @@ def verify_dedicated_staging_postgres_target() -> bool:
         return False
     if not verify_non_production_staging_target(require_allowlist=True, require_dsn=True)["verified_non_production"]:
         return False
+    raw_dsn = os.getenv(dsn_env_name, "").strip()
+    if not raw_dsn:
+        return False
     try:
-        params = conninfo_to_dict(os.environ["TEST_POSTGRES_DSN"].strip())
+        params = conninfo_to_dict(raw_dsn)
     except (Error, ValueError):
         return False
     if {"hostaddr", "service", "servicefile"} & params.keys():
         return False
     host = params.get("host", "").lower()
     user = params.get("user", "").lower()
+    if any(prod_ref in host or prod_ref in user for prod_ref in _DEFAULT_PRODUCTION_SUPABASE_REFS):
+        return False
     return host == f"db.{ref}.supabase.co" or (
         bool(re.fullmatch(r"[a-z0-9-]+\.pooler\.supabase\.com", host))
         and user.endswith(f".{ref}")
     )
+
+
+def verify_dedicated_staging_postgres_target() -> bool:
+    """Check the restricted runtime staging DSN and reject libpq connection redirection."""
+    return _verify_dedicated_staging_postgres_dsn("TEST_POSTGRES_DSN")
+
+
+def verify_dedicated_staging_harness_postgres_target() -> bool:
+    """Check the staging-only harness DSN and reject libpq connection redirection."""
+    return _verify_dedicated_staging_postgres_dsn("TEST_POSTGRES_HARNESS_DSN")
 
 
 def _extract_supabase_project_ref(url: str) -> str | None:
@@ -280,6 +295,7 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         "TEST_SUPABASE_USER_A_JWT": _is_set("TEST_SUPABASE_USER_A_JWT"),
         "TEST_SUPABASE_USER_B_JWT": _is_set("TEST_SUPABASE_USER_B_JWT"),
         "TEST_POSTGRES_DSN": _is_set("TEST_POSTGRES_DSN"),
+        "TEST_POSTGRES_HARNESS_DSN": _is_set("TEST_POSTGRES_HARNESS_DSN"),
         "TEST_NEO4J_URI": _is_set("TEST_NEO4J_URI"),
         "TEST_NEO4J_USER": _is_set("TEST_NEO4J_USER"),
         "TEST_NEO4J_PASSWORD": _is_set("TEST_NEO4J_PASSWORD"),
