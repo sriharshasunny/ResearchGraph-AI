@@ -164,6 +164,36 @@ jobs:
           CORS_ORIGINS: ${{ secrets.STAGING_CORS_ORIGINS }}
         run: python -m backend.staging_preflight --require-live
 
+      - name: Verify dedicated staging harness role safety
+        env:
+          APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+          from backend.staging_preflight import (
+              verify_dedicated_staging_harness_postgres_target,
+              verify_staging_harness_role_safety,
+          )
+
+          if not verify_dedicated_staging_harness_postgres_target():
+              raise SystemExit("TEST_POSTGRES_HARNESS_DSN does not identify the dedicated staging project.")
+          harness_dsn = os.environ["TEST_POSTGRES_HARNESS_DSN"].strip()
+          with psycopg.connect(harness_dsn, autocommit=False) as conn:
+              result = verify_staging_harness_role_safety(conn)
+              conn.rollback()
+          if not result.get("ok"):
+              raise SystemExit(f"Staging harness role safety check failed: {result.get('reason')}")
+          print("Staging harness role verified: NOSUPERUSER, NOBYPASSRLS, NOINHERIT, member of authenticated.")
+          PY
+
       - name: Run live staging integration suite and reject skips
         env:
           # Keep ordinary local/mocked tests on SQLite. The dedicated Postgres
