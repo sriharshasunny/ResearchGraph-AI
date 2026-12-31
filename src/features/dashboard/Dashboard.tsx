@@ -64,6 +64,7 @@ export const Dashboard: React.FC = () => {
   } = useApp();
   const [query, setQuery] = useState('');
   const searchBarRef = useRef<HTMLFormElement>(null);
+  const searchButtonRef = useRef<HTMLButtonElement>(null);
 
   const recentPapers = recentlyViewed
     .map(id => allPapers.find(paper => paper.id === id))
@@ -120,7 +121,7 @@ export const Dashboard: React.FC = () => {
         >
           {/* Full-bleed 3D Interactive Stage: Bird and UFO roam across the ENTIRE hero banner */}
           <div className="absolute inset-0 z-0 overflow-hidden" aria-label="Interactive research knowledge core">
-            <ResearchKnowledgeCore searchBarRef={searchBarRef} />
+            <ResearchKnowledgeCore searchBarRef={searchBarRef} searchButtonRef={searchButtonRef} />
           </div>
 
           <div className="relative z-10 grid min-h-[323px] lg:min-h-[343px] items-center gap-3 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] xl:gap-5 pointer-events-none">
@@ -161,6 +162,7 @@ export const Dashboard: React.FC = () => {
                   className="min-w-0 flex-1 bg-transparent py-1.5 text-[12.5px] font-medium text-slate-900 dark:text-white outline-none placeholder:text-slate-400 dark:placeholder:text-slate-500 sm:text-[13px]"
                 />
                 <button
+                  ref={searchButtonRef}
                   type="submit"
                   className="inline-flex h-full shrink-0 items-center gap-1.5 rounded-full bg-[#2563EB] dark:bg-gradient-to-r dark:from-blue-600 dark:to-indigo-600 px-5 text-xs font-bold text-white shadow-md shadow-blue-500/25 dark:shadow-indigo-500/30 transition hover:bg-[#1D4ED8] dark:hover:from-blue-500 dark:hover:to-indigo-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:text-xs"
                 >
