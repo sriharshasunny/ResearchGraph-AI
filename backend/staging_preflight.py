@@ -114,6 +114,38 @@ def verify_dedicated_staging_harness_postgres_target() -> bool:
     return _verify_dedicated_staging_postgres_dsn("TEST_POSTGRES_HARNESS_DSN")
 
 
+def verify_staging_harness_role_safety(conn: Any) -> dict[str, Any]:
+    """Verify the staging harness role is NOSUPERUSER, NOBYPASSRLS, NOINHERIT, and a member of authenticated."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "select "
+            "  r.rolsuper, "
+            "  r.rolbypassrls, "
+            "  r.rolinherit, "
+            "  pg_has_role(current_user, 'authenticated', 'MEMBER') "
+            "from pg_roles r where r.rolname = current_user"
+        )
+        row = cur.fetchone()
+    if row is None:
+        return {"ok": False, "reason": "Could not inspect current PostgreSQL harness role in pg_roles."}
+    is_super, bypass_rls, is_inherit, is_auth_member = row
+    if is_super:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be NOSUPERUSER."}
+    if bypass_rls:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be NOBYPASSRLS."}
+    if is_inherit:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be NOINHERIT."}
+    if not is_auth_member:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be a member of 'authenticated'."}
+    return {
+        "ok": True,
+        "nosuperuser": True,
+        "nobypassrls": True,
+        "noinherit": True,
+        "member_authenticated": True,
+    }
+
+
 def _extract_supabase_project_ref(url: str) -> str | None:
     parsed = urlparse((url or "").strip())
     host = (parsed.hostname or "").lower()
