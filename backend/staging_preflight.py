@@ -22,6 +22,8 @@ STATE_BLOCKED = "BLOCKED"
 STATE_NOT_TESTED = "NOT_TESTED"
 
 _DEFAULT_PRODUCTION_SUPABASE_REFS = frozenset({"uhwsbovuzmwvbgrynfiy"})
+_PRODUCTION_NEO4J_HOST = "0caf03ef.databases.neo4j.io"
+_STAGING_SUPABASE_REF = "eeipjpnxbqjbgmqlxpxp"
 
 
 def _is_set(name: str) -> bool:
@@ -44,12 +46,57 @@ def _safe_http_or_https_ok(name: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def _safe_neo4j_uri_ok(name: str) -> bool:
-    raw = os.getenv(name, "").strip()
-    if not raw:
+def verify_staging_neo4j_target() -> bool:
+    """Verify the configured Neo4j endpoint without connecting or returning secret values."""
+    raw = os.getenv("TEST_NEO4J_URI", "").strip()
+    expected = os.getenv("TEST_NEO4J_EXPECTED_HOST", "").strip().lower()
+    if config.normalize_app_env() == "production" or expected == _PRODUCTION_NEO4J_HOST:
         return False
-    parsed = urlparse(raw)
-    return parsed.scheme in {"bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"} and bool(parsed.netloc)
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", expected):
+        return False
+    if not raw or any(c.isspace() or c == "\\" for c in raw):
+        return False
+    try:
+        parsed = urlparse(raw)
+        return (
+            parsed.scheme in {"bolt+s", "neo4j+s"}
+            and parsed.hostname == expected
+            and parsed.port in {None, 7687}
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path in {"", "/"}
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        return False
+
+
+def verify_dedicated_staging_postgres_target() -> bool:
+    """Check the fixed staging project and reject libpq connection redirection."""
+    from psycopg import Error
+    from psycopg.conninfo import conninfo_to_dict
+
+    ref = _STAGING_SUPABASE_REF
+    if os.getenv("TEST_SUPABASE_URL", "").strip().rstrip("/") != f"https://{ref}.supabase.co":
+        return False
+    allowlist = {part.strip().lower() for part in os.getenv("RG_STAGING_PROJECT_ALLOWLIST", "").split(",") if part.strip()}
+    if allowlist != {ref} or any(_is_set(name) for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")):
+        return False
+    if not verify_non_production_staging_target(require_allowlist=True, require_dsn=True)["verified_non_production"]:
+        return False
+    try:
+        params = conninfo_to_dict(os.environ["TEST_POSTGRES_DSN"].strip())
+    except (Error, ValueError):
+        return False
+    if {"hostaddr", "service", "servicefile"} & params.keys():
+        return False
+    host = params.get("host", "").lower()
+    user = params.get("user", "").lower()
+    return host == f"db.{ref}.supabase.co" or (
+        bool(re.fullmatch(r"[a-z0-9-]+\.pooler\.supabase\.com", host))
+        and user.endswith(f".{ref}")
+    )
 
 
 def _extract_supabase_project_ref(url: str) -> str | None:
@@ -236,6 +283,7 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         "TEST_NEO4J_URI": _is_set("TEST_NEO4J_URI"),
         "TEST_NEO4J_USER": _is_set("TEST_NEO4J_USER"),
         "TEST_NEO4J_PASSWORD": _is_set("TEST_NEO4J_PASSWORD"),
+        "TEST_NEO4J_EXPECTED_HOST": _is_set("TEST_NEO4J_EXPECTED_HOST"),
         "RG_STAGING_CONFIRMED": os.getenv("RG_STAGING_CONFIRMED", "").strip().lower() in {"1", "true", "yes"},
         "RG_STAGING_PROJECT_ALLOWLIST": _is_set("RG_STAGING_PROJECT_ALLOWLIST"),
         "APP_ENV": _is_set("APP_ENV") or _is_set("ENVIRONMENT"),
@@ -292,15 +340,17 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
     if postgres_state == STATE_NOT_CONFIGURED:
         blockers.append("Missing TEST_POSTGRES_DSN for live SQL migration / concurrent RPC verification.")
 
-    neo4j_vars_ready = all(env_presence[k] for k in ("TEST_NEO4J_URI", "TEST_NEO4J_USER", "TEST_NEO4J_PASSWORD"))
+    neo4j_vars_ready = all(env_presence[k] for k in (
+        "TEST_NEO4J_URI", "TEST_NEO4J_USER", "TEST_NEO4J_PASSWORD", "TEST_NEO4J_EXPECTED_HOST",
+    ))
     if app_env == "production":
         neo4j_state = STATE_BLOCKED
     elif not neo4j_vars_ready:
         neo4j_state = STATE_NOT_CONFIGURED
-        blockers.append("Missing TEST_NEO4J_URI, TEST_NEO4J_USER, or TEST_NEO4J_PASSWORD.")
-    elif not _safe_neo4j_uri_ok("TEST_NEO4J_URI"):
+        blockers.append("Missing TEST_NEO4J_URI, TEST_NEO4J_USER, TEST_NEO4J_PASSWORD or TEST_NEO4J_EXPECTED_HOST.")
+    elif not verify_staging_neo4j_target():
         neo4j_state = STATE_INVALID
-        blockers.append("TEST_NEO4J_URI has an invalid Neo4j scheme.")
+        blockers.append("TEST_NEO4J_URI does not identify the expected non-production Neo4j endpoint.")
     else:
         neo4j_state = STATE_READY
 
