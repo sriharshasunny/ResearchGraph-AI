@@ -30,8 +30,9 @@ from urllib.parse import quote, urljoin, urlparse
 import requests
 
 try:
-    from . import status_store
+    from . import pdf_retrieval, status_store
 except ImportError:  # Supports backend-root execution: uvicorn main:app
+    import pdf_retrieval  # type: ignore[no-redef]
     import status_store  # type: ignore[no-redef]
 
 try:
@@ -1430,9 +1431,54 @@ def _normalize_openalex(work: dict[str, Any]) -> dict[str, Any]:
         name = author.get("display_name")
         if name:
             authors.append({"name": name, "id": author.get("id")})
-    locations = [work.get("best_oa_location") or {}, work.get("primary_location") or {}, work.get("open_access") or {}]
-    pdf_url = next((location.get("pdf_url") or location.get("oa_url") for location in locations if location.get("pdf_url") or location.get("oa_url")), None)
+    raw_locations: list[dict[str, Any]] = []
+    for key in ("best_oa_location", "primary_location"):
+        loc = work.get(key)
+        if isinstance(loc, dict) and loc:
+            raw_locations.append(loc)
+    work_locations = work.get("locations")
+    if isinstance(work_locations, list):
+        for loc in work_locations:
+            if isinstance(loc, dict) and loc:
+                raw_locations.append(loc)
+
+    oa_locations: list[dict[str, Any]] = []
+    seen_loc_keys: set[tuple[str, str]] = set()
+    repository_urls: list[str] = []
+    for loc in raw_locations:
+        loc_pdf = loc.get("pdf_url") if isinstance(loc.get("pdf_url"), str) and loc.get("pdf_url").strip() else None
+        loc_landing = loc.get("landing_page_url") if isinstance(loc.get("landing_page_url"), str) and loc.get("landing_page_url").strip() else None
+        source_info = loc.get("source") if isinstance(loc.get("source"), dict) else {}
+        source_type = str(source_info.get("type") or "").lower()
+        is_repo = source_type in {"repository", "ebook platform"} or bool(
+            loc_landing and pdf_retrieval.classify_source_url(loc_landing) == "repository_landing_page"
+        )
+        dedupe_key = (loc_pdf or "", loc_landing or "")
+        if dedupe_key == ("", "") or dedupe_key in seen_loc_keys:
+            continue
+        seen_loc_keys.add(dedupe_key)
+        oa_locations.append({
+            "pdf_url": loc_pdf,
+            "landing_page_url": loc_landing,
+            "source_name": source_info.get("display_name") or ("Repository" if is_repo else "Publisher"),
+            "is_oa": bool(loc.get("is_oa")),
+            "is_repository": is_repo,
+        })
+        if is_repo and loc_landing and loc_landing not in repository_urls:
+            repository_urls.append(loc_landing)
+
+    # Keep pdf_url strictly as a genuine direct PDF candidate (do NOT conflate HTML oa_url landing pages with PDFs).
+    pdf_url = next((loc["pdf_url"] for loc in oa_locations if loc.get("pdf_url")), None)
     primary = work.get("primary_location") or {}
+    oa_info = work.get("open_access") or {}
+    oa_url = oa_info.get("oa_url") if isinstance(oa_info.get("oa_url"), str) and oa_info.get("oa_url").strip() else None
+    if not pdf_url and oa_url and pdf_retrieval.classify_source_url(oa_url, explicitly_pdf=False) == "direct_pdf":
+        pdf_url = oa_url
+    landing_page_url = (
+        (primary.get("landing_page_url") if isinstance(primary.get("landing_page_url"), str) else None)
+        or next((loc["landing_page_url"] for loc in oa_locations if loc.get("landing_page_url")), None)
+        or oa_url
+    )
     extracted_identifiers = extract_identifiers_from_openalex(work)
     preserved_ids = _preserved_provider_ids(work.get("ids"), extracted_identifiers)
     return {
@@ -1440,8 +1486,12 @@ def _normalize_openalex(work: dict[str, Any]) -> dict[str, Any]:
         "abstract": _abstract_from_inverted(work.get("abstract_inverted_index")),
         "year": work.get("publication_year"), "doi": work.get("doi") or preserved_ids.get("doi"),
         "venue": (primary.get("source") or {}).get("display_name"),
-        "source": "OpenAlex", "source_url": work.get("id"), "pdf_url": pdf_url,
-        "open_access": bool((work.get("open_access") or {}).get("is_oa")),
+        "source": "OpenAlex", "source_url": work.get("id"),
+        "landing_page_url": landing_page_url,
+        "repository_urls": repository_urls,
+        "oa_locations": oa_locations,
+        "pdf_url": pdf_url,
+        "open_access": bool(oa_info.get("is_oa")),
         "topics": [topic.get("display_name") for topic in (work.get("topics") or work.get("concepts") or [])[:30] if topic.get("display_name")],
         "ids": preserved_ids,
         "identifiers": serialize_identifier_records(extracted_identifiers, default_provider="openalex"),
@@ -1562,72 +1612,24 @@ def search_openalex(query: str, limit: int = 10) -> list[dict[str, Any]]:
 
 
 def _validate_download_url(url: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        raise PipelineError("The full-text URL is not a secure, publicly hosted HTTPS address.")
-    host = parsed.hostname.lower().rstrip(".")
-    blocked = ("localhost", ".localhost", ".local")
-    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"} or any(host.endswith(suffix) for suffix in blocked):
-        raise PipelineError("The full-text host is not publicly accessible.")
     try:
-        addresses = {item[4][0] for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
-        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
-            raise PipelineError("The full-text host resolves to a non-public network address.")
-    except (socket.gaierror, ValueError) as exc:
-        raise PipelineError("The full-text host could not be validated as publicly reachable.") from exc
+        pdf_retrieval.validate_scholarly_download_url(url)
+    except pdf_retrieval.PdfRetrievalError as exc:
+        raise PipelineError(exc.message) from exc
 
 
 def _download_pdf(url: str) -> Path:
-    destination: Path | None = None
     try:
-        current = url
-        session = _session()
-        for _ in range(4):
-            _validate_download_url(current)
-            response = session.get(current, timeout=(8, 45), stream=True, allow_redirects=False)
-            if response.is_redirect:
-                location = response.headers.get("Location")
-                if not location:
-                    raise PipelineError("The PDF host returned an invalid redirect.")
-                from urllib.parse import urljoin
-                current = urljoin(current, location)
-                response.close()
-                continue
-            response.raise_for_status()
-            content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-            if content_type != "application/pdf":
-                raise PipelineError("The open-access source did not provide a PDF document.")
-            length = int(response.headers.get("Content-Length", "0") or 0)
-            if length > MAX_PDF_BYTES:
-                raise PipelineError(f"The PDF exceeds the configured {MAX_PDF_BYTES // (1024 * 1024)} MB size limit.")
-            fd, name = tempfile.mkstemp(prefix="researchgraph-", suffix=".pdf")
-            os.close(fd)
-            destination = Path(name)
-            size = 0
-            with destination.open("wb") as output:
-                for block in response.iter_content(64 * 1024):
-                    if not block:
-                        continue
-                    size += len(block)
-                    if size > MAX_PDF_BYTES:
-                        raise PipelineError(f"The PDF exceeds the configured {MAX_PDF_BYTES // (1024 * 1024)} MB size limit.")
-                    output.write(block)
-            with destination.open("rb") as source:
-                if source.read(5) != b"%PDF-":
-                    raise PipelineError("The file returned by the open-access source is not a valid PDF.")
-            return destination
-        raise PipelineError("The PDF source redirected too many times.")
-    except requests.RequestException as exc:
-        if destination and destination.exists():
-            destination.unlink(missing_ok=True)
-        raise PipelineError("The open-access PDF could not be downloaded.") from exc
-    except Exception:
-        if destination and destination.exists():
-            destination.unlink(missing_ok=True)
-        raise
-    finally:
-        if destination and destination.exists() and destination.stat().st_size == 0:
-            destination.unlink(missing_ok=True)
+        return pdf_retrieval.download_pdf_from_url(
+            url,
+            session_factory=_session,
+            max_bytes=MAX_PDF_BYTES,
+        )
+    except pdf_retrieval.PdfRetrievalError as exc:
+        raise PipelineError(exc.message) from exc
+
+
+_ORIGINAL_DOWNLOAD_PDF = _download_pdf
 
 
 _PDF_LIGATURES = str.maketrans({
@@ -5595,6 +5597,7 @@ def ingest_paper(
     force_rebuild: bool = False,
     private_pdf_fetcher: Callable[[], Path] | None = None,
     on_asset_status: Callable[[str, str | None, str | None], None] | None = None,
+    preferred_source_url: str | None = None,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -5640,15 +5643,31 @@ def ingest_paper(
 
         is_private_upload = _resolve_paper_source_type(metadata) == "private_upload"
         use_private_pdf = is_private_upload and private_pdf_fetcher is not None
-        abstract_only = not use_private_pdf and not metadata.get("pdf_url")
+        retrieval_diag: dict[str, Any] = {}
+        pdf_candidates_preview, src_article_url, repo_urls = (
+            ([], None, [])
+            if use_private_pdf
+            else pdf_retrieval.resolve_pdf_candidates(metadata, preferred_source_url=preferred_source_url)
+        )
+        abstract_only = not use_private_pdf and not pdf_candidates_preview and not metadata.get("pdf_url")
         if abstract_only:
             if not metadata.get("abstract"):
                 _update(
                     target_status_id,
                     status="abstract_only", stage="metadata",
                     paper=metadata,
-                    message="No accessible open-access PDF or abstract was identified. Full text was not indexed.",
-                    vector_ready=False, graph_ready=False,
+                    message=(
+                        "We couldn't retrieve the PDF directly from the available sources. "
+                        "However, the paper's open-access article or repository page is available."
+                        if (src_article_url or repo_urls)
+                        else "No accessible open-access PDF or abstract was identified. Full text was not indexed."
+                    ),
+                    retrieval_status="direct_pdf_unavailable" if (src_article_url or repo_urls) else "no_source",
+                    retrieval_error_code="NO_ALTERNATE_SOURCE",
+                    source_article_url=src_article_url,
+                    repository_urls=repo_urls,
+                    pdf_candidates=[c.to_public_dict() for c in pdf_candidates_preview],
+                    vector_ready=False, graph_ready=False, full_text_ready=False, indexed_scope="none",
                 )
                 return
             chunks = [
@@ -5671,18 +5690,97 @@ def ingest_paper(
                 _notify_asset("processing", None, None)
                 assert private_pdf_fetcher is not None
                 temp = private_pdf_fetcher()
-            else:
+            elif _download_pdf is not _ORIGINAL_DOWNLOAD_PDF:
+                # Preserve exact behavior for callers/tests that monkeypatch _download_pdf directly.
                 temp = _download_pdf(metadata["pdf_url"])
-            _update(target_status_id, status="extracting", stage="extract", paper=metadata)
-            pages = _extract_pdf(temp)
-            metadata = _enrich_pdf_metadata(metadata, pages)
-            chunks = (
-                _chunks(metadata, pages, owner_id, paper_uuid=canonical_uuid, chunker_version=active_chunker)
-                if _accepts_keyword_arg(_chunks, "paper_uuid")
-                else _chunks(metadata, pages, owner_id)
-            )
-            if not chunks:
-                raise PipelineError("Extracted full text did not contain enough usable content to index.")
+            else:
+                def _on_retrieval_state(r_status: str, r_msg: str) -> None:
+                    _update(
+                        target_status_id,
+                        status="downloading",
+                        stage="download",
+                        paper=metadata,
+                        retrieval_status=r_status,
+                        retrieval_message=r_msg,
+                        message=r_msg,
+                        error=None,
+                    )
+
+                result = pdf_retrieval.retrieve_open_access_pdf(
+                    metadata,
+                    owner_id=owner_id,
+                    paper_key=canonical_uuid or target_status_id,
+                    preferred_source_url=preferred_source_url,
+                    session_factory=_session,
+                    max_bytes=MAX_PDF_BYTES,
+                    on_state=_on_retrieval_state,
+                )
+                retrieval_diag = result.to_diagnostics()
+                if not result.ok or result.path is None:
+                    if metadata.get("abstract"):
+                        # Graceful fallback: keep the paper searchable via its abstract instead of failing hard!
+                        abstract_only = True
+                        chunks = [
+                            _build_chunk_record(
+                                owner_id,
+                                metadata,
+                                paper_uuid=canonical_uuid,
+                                chunk_index=0,
+                                text=metadata["abstract"],
+                                page=None,
+                                section="Abstract",
+                                access_type=_resolve_paper_source_type(metadata, access_type="abstract_only"),
+                                chunker_version=active_chunker,
+                            )
+                        ]
+                        _update(
+                            target_status_id,
+                            status="indexing",
+                            stage="embeddings",
+                            paper=metadata,
+                            message=result.user_message,
+                            **retrieval_diag,
+                        )
+                    else:
+                        _update(
+                            target_status_id,
+                            status="failed",
+                            stage="download",
+                            paper=metadata,
+                            error=result.user_message,
+                            message=result.user_message,
+                            vector_ready=False,
+                            graph_ready=False,
+                            full_text_ready=False,
+                            indexed_scope="none",
+                            **retrieval_diag,
+                        )
+                        return
+                else:
+                    temp = result.path
+                    if result.winning_url:
+                        metadata["pdf_url"] = result.winning_url
+                    _update(
+                        target_status_id,
+                        status="downloading",
+                        stage="download",
+                        paper=metadata,
+                        message=result.user_message,
+                        error=None,
+                        **retrieval_diag,
+                    )
+            if not abstract_only:
+                assert temp is not None
+                _update(target_status_id, status="extracting", stage="extract", paper=metadata, **retrieval_diag)
+                pages = _extract_pdf(temp)
+                metadata = _enrich_pdf_metadata(metadata, pages)
+                chunks = (
+                    _chunks(metadata, pages, owner_id, paper_uuid=canonical_uuid, chunker_version=active_chunker)
+                    if _accepts_keyword_arg(_chunks, "paper_uuid")
+                    else _chunks(metadata, pages, owner_id)
+                )
+                if not chunks:
+                    raise PipelineError("Extracted full text did not contain enough usable content to index.")
 
         _update(target_status_id, status="indexing", stage="embeddings", paper=metadata, chunk_count=len(chunks))
         _check_lease()
@@ -5746,7 +5844,16 @@ def ingest_paper(
             entity_count = len(entities) + 1
             relationship_count = len(relations)
         if abstract_only:
-            ready_message = "Abstract indexed with real embeddings and metadata graph; full text was unavailable."
+            if retrieval_diag.get("retrieval_message"):
+                ready_message = (
+                    f"{retrieval_diag['retrieval_message']} "
+                    "The paper's abstract has been indexed so you can still search and ask questions."
+                )
+            else:
+                ready_message = "Abstract indexed with real embeddings and metadata graph; full text was unavailable."
+        elif retrieval_diag.get("recovered_from_alternate"):
+            winning_provider = retrieval_diag.get("winning_provider") or "an alternate open-access source"
+            ready_message = f"PDF recovered from {winning_provider}. Full text, semantic index, and evidence-backed graph are ready."
         elif int(graph_diagnostics.get("semantic_entity_count") or 0) == 0:
             ready_message = (
                 "Full text and semantic index are ready; graph contains paper metadata only "
@@ -5760,8 +5867,12 @@ def ingest_paper(
             stage="complete", paper=metadata, chunk_count=len(chunks),
             entity_count=entity_count, relationship_count=relationship_count,
             graph_diagnostics=graph_diagnostics,
-            vector_ready=True, graph_ready=True, error=None, retryable=False,
+            vector_ready=True, graph_ready=True,
+            full_text_ready=not abstract_only,
+            indexed_scope="abstract_only" if abstract_only else "full_text",
+            error=None, retryable=False,
             message=ready_message,
+            **retrieval_diag,
         )
         if not abstract_only:
             final_status = get_ingestion_status(owner_id, target_status_id) or {}

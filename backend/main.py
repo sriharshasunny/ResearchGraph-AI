@@ -633,6 +633,7 @@ app.add_middleware(
 
 class IngestRequest(BaseModel):
     paper_id: str = Field(min_length=1, max_length=500)
+    preferred_source_url: str | None = Field(default=None, max_length=1000)
 
     @field_validator("paper_id")
     @classmethod
@@ -640,6 +641,18 @@ class IngestRequest(BaseModel):
         cleaned = value.strip()
         if not cleaned or len(cleaned) > 500:
             raise ValueError("paper_id must be between 1 and 500 non-whitespace characters.")
+        return cleaned
+
+    @field_validator("preferred_source_url")
+    @classmethod
+    def validate_preferred_source_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not cleaned.startswith("https://"):
+            raise ValueError("preferred_source_url must use https://.")
         return cleaned
 
 
@@ -1647,6 +1660,7 @@ def ingest(
                 paper_uuid,
                 provider_metadata=worker_metadata,
                 job_id=claimed_job_id,
+                preferred_source_url=request.preferred_source_url,
             )
         except Exception as exc:
             release_failed_claim(caller.user_id, paper_uuid, expected_job_id=claimed_job_id)

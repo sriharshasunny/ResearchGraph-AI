@@ -17,7 +17,16 @@ interface OpenAlexWork {
     pdf_url?: string | null;
     source?: { display_name?: string | null } | null;
   } | null;
-  best_oa_location?: { pdf_url?: string | null } | null;
+  best_oa_location?: {
+    landing_page_url?: string | null;
+    pdf_url?: string | null;
+    source?: { display_name?: string | null } | null;
+  } | null;
+  locations?: Array<{
+    landing_page_url?: string | null;
+    pdf_url?: string | null;
+    source?: { display_name?: string | null } | null;
+  }> | null;
   open_access?: { is_oa?: boolean | null; oa_url?: string | null } | null;
 }
 
@@ -41,6 +50,25 @@ const backendBaseUrl = (
   (import.meta.env.DEV ? '/backend' : 'https://researchgraph-ai-qdl5.onrender.com')
 ).replace(/\/$/, '');
 
+export interface PdfSourceCandidate {
+  url: string;
+  provider: string;
+  host: string;
+  source_kind: 'direct_pdf' | 'repository_landing_page' | 'publisher_article_page' | 'metadata_only';
+  label: string;
+}
+
+export interface RetrievalAttempt {
+  provider: string;
+  host: string;
+  source_kind: string;
+  attempt_number: number;
+  http_status?: number | null;
+  error_code?: string | null;
+  duration_ms: number;
+  recovered?: boolean;
+}
+
 export interface IngestionStatus {
   paper_id: string;
   canonical_paper_id?: string;
@@ -52,7 +80,20 @@ export interface IngestionStatus {
   chunk_count?: number;
   vector_ready?: boolean;
   graph_ready?: boolean;
+  full_text_ready?: boolean;
+  indexed_scope?: 'full_text' | 'abstract_only' | 'none';
   updated_at?: string;
+  retrieval_status?: string;
+  retrieval_error_code?: string | null;
+  retrieval_message?: string;
+  recovered_from_alternate?: boolean;
+  winning_provider?: string | null;
+  winning_source_kind?: string | null;
+  source_article_url?: string | null;
+  repository_urls?: string[];
+  pdf_candidates?: PdfSourceCandidate[];
+  attempt_count?: number;
+  attempts?: RetrievalAttempt[];
 }
 
 export interface PaperAssetSummary {
@@ -512,8 +553,16 @@ const backendRequest = async <T,>(path: string, init?: RequestInit): Promise<T> 
   return data as T;
 };
 
-export const ingestPaper = (paperId: string) => backendRequest<IngestionStatus>('/api/papers/ingest', {
-  method: 'POST', body: JSON.stringify({ paper_id: paperId }),
+export const ingestPaper = (
+  paperId: string,
+  options?: { preferredSourceUrl?: string; signal?: AbortSignal },
+) => backendRequest<IngestionStatus>('/api/papers/ingest', {
+  method: 'POST',
+  body: JSON.stringify({
+    paper_id: paperId,
+    ...(options?.preferredSourceUrl ? { preferred_source_url: options.preferredSourceUrl } : {}),
+  }),
+  signal: options?.signal,
 });
 
 export const getPaperIngestionStatus = (paperId: string) => backendRequest<IngestionStatus>(`/api/paper-status?paper_id=${encodeURIComponent(paperId)}`);
@@ -1235,12 +1284,34 @@ const academicUrl = (value?: string | null) => {
   }
 };
 
+const isLikelyDirectPdfUrl = (url: string | undefined): boolean => {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (host.endsWith('arxiv.org') && path.startsWith('/pdf/')) return true;
+    return path.endsWith('.pdf') || path.includes('/pdf/') || path.endsWith('/pdf');
+  } catch {
+    return false;
+  }
+};
+
 const toPaper = (work: OpenAlexWork): Paper => {
   const doi = work.doi?.replace(/^https?:\/\/doi\.org\//i, '');
-  const url = academicUrl(work.primary_location?.landing_page_url) || academicUrl(work.id);
-  const pdfUrl = academicUrl(work.primary_location?.pdf_url)
-    || academicUrl(work.best_oa_location?.pdf_url)
-    || academicUrl(work.open_access?.oa_url);
+  const url = academicUrl(work.primary_location?.landing_page_url)
+    || academicUrl(work.best_oa_location?.landing_page_url)
+    || academicUrl(work.open_access?.oa_url)
+    || academicUrl(work.id);
+  const altPdf = (work.locations || [])
+    .map(loc => academicUrl(loc.pdf_url))
+    .find((candidate): candidate is string => Boolean(candidate));
+  const oaUrl = academicUrl(work.open_access?.oa_url);
+  // Keep pdfUrl strictly for direct PDF URLs; never treat an HTML landing page as a downloadable PDF.
+  const pdfUrl = academicUrl(work.best_oa_location?.pdf_url)
+    || academicUrl(work.primary_location?.pdf_url)
+    || altPdf
+    || (isLikelyDirectPdfUrl(oaUrl) ? oaUrl : undefined);
 
   return {
     id: work.id,
