@@ -17,7 +17,7 @@ export type BirdState =
 
 export type PaperEvent =
   | { type: 'none' }
-  | { type: 'reveal_pickup' }
+  | { type: 'reveal_pickup'; position: THREE.Vector3 }
   | { type: 'grab_paper' }
   | { type: 'release_to_globe' };
 
@@ -26,26 +26,32 @@ export type PaperEvent =
  * Tuned for relaxed, believable, non-robotic songbird/gull motion.
  */
 export const BIRD_CONFIG = {
-  scale: 0.148,
+  scale: 0.152,
   /** Distance from birdBodyGroup origin to the bottom of the gripping toes in local space. */
   localFootBottomY: 0.282,
   /** Maximum frame delta (seconds) so tab switches never cause teleporting. */
   maxDt: 0.045,
 
-  // Sky flight durations (seconds)
+  // Sky flight durations (seconds) — relaxed 10–15s flight before getting tired and landing
   takeoffDuration: [1.9, 2.35] as const,
-  flyingDuration: [4.8, 7.6] as const,
-  approachingDuration: [2.2, 3.0] as const,
-  landingDuration: [1.45, 1.85] as const,
+  flyingDuration: [10.0, 15.0] as const,
+  approachingDuration: [2.2, 2.9] as const,
+  landingDuration: [1.55, 1.95] as const,
+
+  // Unhurried paper collection & delivery durations (seconds)
+  pickupApproachDuration: [2.0, 2.7] as const,
+  pickupSnagDuration: 0.65,
+  carryToThrowDuration: [2.1, 2.8] as const,
+  firstErrandDelay: [1.8, 3.6] as const,
 
   // Perch / search-bar behavior durations (seconds)
-  idleDuration: [2.0, 4.0] as const,
-  restingDuration: [2.8, 5.2] as const,
-  perchedLookDuration: [2.2, 4.2] as const,
-  /** Total time spent on the search bar / button before the bird feels like taking off. */
-  perchDwellBudget: [10.0, 17.5] as const,
+  idleDuration: [2.2, 4.2] as const,
+  restingDuration: [3.0, 5.4] as const,
+  perchedLookDuration: [2.4, 4.4] as const,
+  /** Total rest/explore time on the white search bar / button before energy recovers for takeoff. */
+  perchDwellBudget: [8.5, 13.5] as const,
   /** Minimum stay on the button after landing before considering walking/takeoff. */
-  minPostLandingStay: 1.6,
+  minPostLandingStay: 1.8,
 
   // Walking & hopping parameters
   walkStepDuration: 0.34,
@@ -60,8 +66,8 @@ export const BIRD_CONFIG = {
   brakeFlapRate: 7.4,
   wingBobAmplitude: 0.011,
 
-  // Probability of picking up a glowing research paper during a flight cycle
-  paperErrandChance: 0.58,
+  // High chance to collect a paper from a random spot during each 10–15s flight
+  paperErrandChance: 0.88,
 
   // Weights when choosing the next on-perch behavior (normalized dynamically)
   perchWeights: {
@@ -214,14 +220,21 @@ export class BirdBehaviorController {
   private c2 = new THREE.Vector3();
   private c3 = new THREE.Vector3();
 
-  // Flight sub-behavior (varied sweeping loops, soaring vs flapping bursts, optional paper errand)
+  // Flight sub-behavior (varied sweeping loops, energy-driven soaring, random-spot paper errands)
   private flySeed = randRange(0, Math.PI * 2);
   private flyStyle: 'figure8' | 'glide_arc' | 'globe_circle' = 'figure8';
   private flyBurstTimer = randRange(1.4, 2.6);
   private isFlappingBurst = true;
+  private energy = 1.0; // Drains over 10–15s flight; recharges while resting on search bar!
   private wantsPaperErrand = false;
-  private paperSubPhase: 'none' | 'approaching_pickup' | 'carrying_to_throw' | 'done' = 'none';
+  private errandTriggerTime = 2.6;
+  private pickupSpotIndex = -1;
+  private pickupDuration = 2.3;
+  private carryDuration = 2.4;
+  private paperSubPhase: 'none' | 'waiting' | 'approaching_pickup' | 'snagging' | 'carrying_to_throw' | 'done' = 'none';
   private paperSubTime = 0;
+  private activePickupPos = new THREE.Vector3();
+  private activeThrowPos = new THREE.Vector3();
   private carryingPaper = false;
   private nextFlightFromRight = false;
 
@@ -257,6 +270,44 @@ export class BirdBehaviorController {
       this.pos.copy(startPos);
       this.enterState('approaching', anchors);
     }
+  }
+
+  /**
+   * Pick a varied, believable research-paper pickup spot around the hero scene
+   * (never repeating the same location twice in a row!).
+   */
+  private pickRandomPaperSpot(anchors: BirdAnchors): THREE.Vector3 {
+    const gX = anchors.globePos.x || 0.85;
+    const vw = anchors.viewW;
+    const vh = anchors.viewH;
+    const rightLimit = gX - anchors.globeRadius * 1.12;
+    const perchY = anchors.buttonPerch.y;
+
+    const candidates: THREE.Vector3[] = [
+      // 1. Lower-left cliff ledge above the blue hardcover books stack
+      new THREE.Vector3(-vw * 0.34, Math.max(-vh * 0.24, perchY - 0.16), 1.56),
+      // 2. High misty mountain peak (center-upper sky)
+      new THREE.Vector3(THREE.MathUtils.lerp(anchors.buttonPerch.x, rightLimit, 0.50), Math.min(vh * 0.34, perchY + 0.56), 1.50),
+      // 3. Lower-center valley clouds (between search bar & globe)
+      new THREE.Vector3(THREE.MathUtils.lerp(anchors.buttonPerch.x + 0.20, rightLimit, 0.62), Math.max(-vh * 0.14, perchY + 0.04), 1.52),
+      // 4. Upper-left galaxy-mist drift (high left sky)
+      new THREE.Vector3(-vw * 0.22, Math.min(vh * 0.38, perchY + 0.62), 1.54),
+      // 5. Mid-right sky floating near the glowing left rim of the globe
+      new THREE.Vector3(rightLimit - 0.08, perchY + 0.26, 1.50),
+      // 6. Floating gently above the right side of the search bar
+      new THREE.Vector3(THREE.MathUtils.clamp(anchors.buttonPerch.x + 0.22, -vw * 0.25, rightLimit), perchY + 0.30, 1.56),
+    ];
+
+    let idx = Math.floor(Math.random() * candidates.length);
+    if (idx === this.pickupSpotIndex) {
+      idx = (idx + 1 + Math.floor(Math.random() * (candidates.length - 1))) % candidates.length;
+    }
+    this.pickupSpotIndex = idx;
+    const chosen = candidates[idx].clone();
+    // Add subtle organic jitter so even returning to a zone feels fresh
+    chosen.x = THREE.MathUtils.clamp(chosen.x + randRange(-0.10, 0.10), -vw * 0.42, rightLimit);
+    chosen.y = THREE.MathUtils.clamp(chosen.y + randRange(-0.06, 0.06), -vh * 0.26, vh * 0.40);
+    return chosen;
   }
 
   private pickNextPerchState(anchors: BirdAnchors): BirdState {
@@ -348,9 +399,11 @@ export class BirdBehaviorController {
     } else if (next === 'takeoff') {
       this.stateDuration = randRange(BIRD_CONFIG.takeoffDuration[0], BIRD_CONFIG.takeoffDuration[1]);
       this.perchTotalTime = 0;
+      this.energy = 1.0;
       this.perchDwellTarget = randRange(BIRD_CONFIG.perchDwellBudget[0], BIRD_CONFIG.perchDwellBudget[1]);
       this.wantsPaperErrand = Math.random() < BIRD_CONFIG.paperErrandChance;
-      this.paperSubPhase = 'none';
+      this.errandTriggerTime = randRange(BIRD_CONFIG.firstErrandDelay[0], BIRD_CONFIG.firstErrandDelay[1]);
+      this.paperSubPhase = this.wantsPaperErrand ? 'waiting' : 'none';
       this.paperSubTime = 0;
       this.c0.copy(this.pos);
       const liftDir = Math.random() < 0.72 ? 1 : -0.65;
@@ -652,45 +705,89 @@ export class BirdBehaviorController {
 
         if (u >= 1) {
           this.enterState('flying', anchors);
-          if (this.wantsPaperErrand) {
-            this.paperSubPhase = 'approaching_pickup';
-            this.paperSubTime = 0;
-            this.c0.copy(this.pos);
-            this.c3.copy(anchors.paperPickup);
-            this.c1.set(THREE.MathUtils.lerp(this.c0.x, anchors.paperPickup.x, 0.35), this.c0.y + 0.12, 1.50);
-            this.c2.set(THREE.MathUtils.lerp(this.c0.x, anchors.paperPickup.x, 0.72), anchors.paperPickup.y + 0.14, 1.49);
-            paperEvent = { type: 'reveal_pickup' };
-          }
         }
       }
     } else if (this.state === 'flying') {
-      // Optional serene paper collection & globe toss errand mid-flight
+      // Drain energy naturally over the 10–15s flight; lower energy => more restful soaring glides before landing!
+      this.energy = Math.max(0, 1 - this.stateTime / this.stateDuration);
+
+      // Kick off a random-location paper collection errand partway through the relaxed flight
+      if (this.paperSubPhase === 'waiting' && this.stateTime >= this.errandTriggerTime) {
+        this.activePickupPos.copy(this.pickRandomPaperSpot(anchors));
+        this.pickupDuration = randRange(BIRD_CONFIG.pickupApproachDuration[0], BIRD_CONFIG.pickupApproachDuration[1]);
+        this.paperSubPhase = 'approaching_pickup';
+        this.paperSubTime = 0;
+        this.c0.copy(this.pos);
+        this.c3.copy(this.activePickupPos);
+        this.c1.set(
+          THREE.MathUtils.lerp(this.c0.x, this.activePickupPos.x, 0.35),
+          Math.max(this.c0.y, this.activePickupPos.y) + 0.20,
+          1.52
+        );
+        this.c2.set(
+          THREE.MathUtils.lerp(this.c0.x, this.activePickupPos.x, 0.72),
+          this.activePickupPos.y + 0.18,
+          1.52
+        );
+        paperEvent = { type: 'reveal_pickup', position: this.activePickupPos.clone() };
+      }
+
       if (this.paperSubPhase === 'approaching_pickup') {
         this.paperSubTime += dt;
-        const pU = Math.min(1, this.paperSubTime / 1.45);
-        this.c3.copy(anchors.paperPickup);
+        const pU = Math.min(1, this.paperSubTime / this.pickupDuration);
         evalCubic(this.c0, this.c1, this.c2, this.c3, easeInOutCubic(pU), this.pos);
-        flapRate = pU > 0.65 ? BIRD_CONFIG.cruiseFlapRate * 0.9 : BIRD_CONFIG.cruiseFlapRate;
-        flapAmp = 0.52;
-        wantTailSpread = pU > 0.7 ? 0.28 : 0.08;
+        flapRate = pU > 0.65 ? BIRD_CONFIG.cruiseFlapRate * 0.85 : BIRD_CONFIG.cruiseFlapRate;
+        flapAmp = pU > 0.7 ? 0.44 : 0.54;
+        wantTailSpread = pU > 0.7 ? 0.30 : 0.08;
         if (pU >= 1) {
-          this.paperSubPhase = 'carrying_to_throw';
+          this.paperSubPhase = 'snagging';
           this.paperSubTime = 0;
           this.carryingPaper = true;
           paperEvent = { type: 'grab_paper' };
+        }
+      } else if (this.paperSubPhase === 'snagging') {
+        // Gentle decelerating hover-swoop grabbing the glowing paper
+        this.paperSubTime += dt;
+        const sU = Math.min(1, this.paperSubTime / BIRD_CONFIG.pickupSnagDuration);
+        this.pos.set(
+          this.activePickupPos.x + Math.sin(sU * Math.PI) * 0.05,
+          this.activePickupPos.y + Math.sin(sU * Math.PI) * 0.055,
+          this.activePickupPos.z
+        );
+        flapRate = BIRD_CONFIG.cruiseFlapRate * 1.05;
+        flapAmp = 0.52;
+        wantTailSpread = 0.24;
+        if (sU >= 1) {
+          this.paperSubPhase = 'carrying_to_throw';
+          this.paperSubTime = 0;
+          this.carryDuration = randRange(BIRD_CONFIG.carryToThrowDuration[0], BIRD_CONFIG.carryToThrowDuration[1]);
+          const gX = anchors.globePos.x || 0.85;
+          // Choose a varied clean sky vantage facing the globe for the toss!
+          this.activeThrowPos.set(
+            THREE.MathUtils.clamp(gX - anchors.globeRadius * randRange(1.45, 1.95), -anchors.viewW * 0.20, gX - anchors.globeRadius * 1.25),
+            THREE.MathUtils.clamp(anchors.buttonPerch.y + randRange(0.42, 0.68), 0.24, anchors.viewH * 0.38),
+            1.52
+          );
           this.c0.copy(this.pos);
-          this.c3.copy(anchors.throwLaunch);
-          this.c1.set(this.pos.x - 0.06, this.pos.y + 0.16, 1.52);
-          this.c2.set(THREE.MathUtils.lerp(this.pos.x, anchors.throwLaunch.x, 0.7), anchors.throwLaunch.y + 0.12, 1.52);
+          this.c3.copy(this.activeThrowPos);
+          this.c1.set(
+            THREE.MathUtils.lerp(this.c0.x, this.activeThrowPos.x, 0.36),
+            Math.max(this.c0.y, this.activeThrowPos.y) + 0.22,
+            1.54
+          );
+          this.c2.set(
+            THREE.MathUtils.lerp(this.c0.x, this.activeThrowPos.x, 0.72),
+            this.activeThrowPos.y + 0.16,
+            1.52
+          );
         }
       } else if (this.paperSubPhase === 'carrying_to_throw') {
         this.paperSubTime += dt;
-        const cU = Math.min(1, this.paperSubTime / 1.65);
-        this.c3.copy(anchors.throwLaunch);
+        const cU = Math.min(1, this.paperSubTime / this.carryDuration);
         evalCubic(this.c0, this.c1, this.c2, this.c3, easeInOutCubic(cU), this.pos);
-        flapRate = BIRD_CONFIG.climbFlapRate;
-        flapAmp = 0.58;
-        if (cU > 0.62) {
+        flapRate = BIRD_CONFIG.climbFlapRate * 0.96;
+        flapAmp = 0.56;
+        if (cU > 0.64) {
           const toGlobe = Math.atan2(anchors.globePos.x - this.pos.x, 0.95 - this.pos.z + 0.8);
           bodyYawOverride = THREE.MathUtils.lerp(this.yaw, toGlobe, Math.min(1, dt * 4.5));
           bodyPitchOverride = -0.18;
@@ -699,38 +796,39 @@ export class BirdBehaviorController {
           this.paperSubPhase = 'done';
           this.carryingPaper = false;
           paperEvent = { type: 'release_to_globe' };
-          // Enjoy a graceful post-throw glide before eventually returning to the Search button
-          this.stateTime = Math.min(this.stateTime, Math.max(0, this.stateDuration - randRange(2.4, 3.8)));
-          this.flyBurstTimer = 1.6;
+          this.flyBurstTimer = 2.0;
           this.isFlappingBurst = false;
         }
       } else {
-        // Varied, relaxed soaring loops across the misty mountain sky
+        // Varied, relaxed soaring loops — glides more often as the bird gets tired (energy < 0.32)!
+        const tiredFactor = this.energy < 0.32 ? 1.55 : 1.0;
         this.flyBurstTimer -= dt;
         if (this.flyBurstTimer <= 0) {
           this.isFlappingBurst = !this.isFlappingBurst;
-          this.flyBurstTimer = this.isFlappingBurst ? randRange(1.15, 2.0) : randRange(1.6, 2.9);
+          this.flyBurstTimer = this.isFlappingBurst
+            ? randRange(1.0, 1.8) / tiredFactor
+            : randRange(1.8, 3.2) * tiredFactor;
         }
         isGliding = !this.isFlappingBurst;
-        flapRate = isGliding ? 0.6 : BIRD_CONFIG.cruiseFlapRate;
-        flapAmp = isGliding ? 0.04 : 0.52;
-        wantTailSpread = isGliding ? 0.30 : 0.08;
+        flapRate = isGliding ? 0.55 : BIRD_CONFIG.cruiseFlapRate * (this.energy < 0.25 ? 0.88 : 1.0);
+        flapAmp = isGliding ? 0.04 : 0.50;
+        wantTailSpread = isGliding ? 0.32 : 0.08;
 
         const gX = anchors.globePos.x || 0.85;
         const centerX = THREE.MathUtils.lerp(anchors.buttonPerch.x + 0.10, gX - anchors.globeRadius * 0.95, 0.48);
-        const ampX = Math.max(0.45, Math.min(0.86, (gX - anchors.globeRadius * 0.85 - anchors.buttonPerch.x) * 0.72));
-        const baseY = Math.max(0.26, anchors.buttonPerch.y + 0.48);
-        const w = this.stateTime * 0.46 + this.flySeed;
+        const ampX = Math.max(0.45, Math.min(0.88, (gX - anchors.globeRadius * 0.85 - anchors.buttonPerch.x) * 0.74));
+        const baseY = Math.max(0.28, anchors.buttonPerch.y + 0.48);
+        const w = this.stateTime * 0.42 + this.flySeed;
 
         let tx = centerX;
         let ty = baseY;
         let tz = 1.48;
         if (this.flyStyle === 'figure8') {
           tx = centerX + Math.sin(w) * ampX;
-          ty = baseY + Math.sin(w * 2) * 0.19;
-          tz = 1.44 + Math.cos(w) * 0.20;
+          ty = baseY + Math.sin(w * 2) * 0.20;
+          tz = 1.44 + Math.cos(w) * 0.22;
         } else if (this.flyStyle === 'glide_arc') {
-          tx = centerX + Math.sin(w * 0.85) * ampX * 1.05;
+          tx = centerX + Math.sin(w * 0.85) * ampX * 1.06;
           ty = baseY + Math.cos(w * 1.15) * 0.22;
           tz = 1.48 + Math.sin(w * 0.7) * 0.18;
         } else {
@@ -748,7 +846,7 @@ export class BirdBehaviorController {
         );
         this.pos.y = THREE.MathUtils.lerp(
           this.pos.y,
-          THREE.MathUtils.clamp(ty, Math.max(0.14, anchors.buttonPerch.y + 0.22), anchors.viewH * 0.44),
+          THREE.MathUtils.clamp(ty, Math.max(0.16, anchors.buttonPerch.y + 0.24), anchors.viewH * 0.44),
           steerAlpha
         );
         this.pos.z = THREE.MathUtils.lerp(this.pos.z, THREE.MathUtils.clamp(tz, 1.24, 1.78), steerAlpha);

@@ -139,6 +139,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const globeDragRef = useRef<HTMLDivElement>(null);
 
   const handleAction = useCallback((page: string) => {
     if (onNavigate) onNavigate(page);
@@ -1191,6 +1192,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     // Paper delivery state (0=hidden, 1=floating at pickup, 2=carried, 3=parabolic toss, 4=building arcs, 5=fade)
     let courierPhase = 0;
     let courierProgress = 0;
+    const activePaperPickupPos = new THREE.Vector3(-0.18, 0.30, 1.48);
     const throwStartPos = new THREE.Vector3();
     const throwDestPos = new THREE.Vector3();
     let rippleProg = 1.0;
@@ -1203,8 +1205,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     let rotVelY = 0;
     let targetRotY = 0;
 
+    const dragSurface: HTMLElement = globeDragRef.current ?? canvas;
     const onPointerDown = (e: PointerEvent) => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = container.getBoundingClientRect();
       const clickX = e.clientX - rect.left;
       const clickY = e.clientY - rect.top;
       const globeScreen = projectToScreen(masterGlobe.position);
@@ -1216,7 +1219,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         isDragging = true;
         prevX = e.clientX;
         rotVelY = 0;
-        canvas.setPointerCapture(e.pointerId);
+        dragSurface.setPointerCapture(e.pointerId);
       }
     };
 
@@ -1230,13 +1233,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
     const onPointerUp = (e: PointerEvent) => {
       isDragging = false;
-      try { canvas.releasePointerCapture(e.pointerId); } catch { }
+      try { dragSurface.releasePointerCapture(e.pointerId); } catch { }
     };
 
-    canvas.addEventListener('pointerdown', onPointerDown);
-    canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerUp);
+    dragSurface.addEventListener('pointerdown', onPointerDown);
+    dragSurface.addEventListener('pointermove', onPointerMove);
+    dragSurface.addEventListener('pointerup', onPointerUp);
+    dragSurface.addEventListener('pointercancel', onPointerUp);
 
     const pillBaseAnchorY: Record<string, number> = {};
     const tmpProj = new THREE.Vector3();
@@ -1262,6 +1265,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const G_X = (tmpProj.x + 1) * 0.5 * W;
       const G_Y = (1 - tmpProj.y) * 0.5 * H;
       const screenGlobeR = (GLOBE_R / 5.2) * (H / (2 * Math.tan(THREE.MathUtils.degToRad(19))));
+      if (globeDragRef.current) {
+        const hitR = screenGlobeR * 1.25;
+        globeDragRef.current.style.left = `${(G_X - hitR).toFixed(1)}px`;
+        globeDragRef.current.style.top = `${(G_Y - hitR).toFixed(1)}px`;
+        globeDragRef.current.style.width = `${(hitR * 2).toFixed(1)}px`;
+        globeDragRef.current.style.height = `${(hitR * 2).toFixed(1)}px`;
+      }
       const totalPills = pillDefs.length;
       const nextPos: Record<
         string,
@@ -1340,17 +1350,17 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       if (bEl && cRect.width > 0 && cRect.height > 0) {
         const bRect = bEl.getBoundingClientRect();
         if (bRect.width > 0 && bRect.height > 0) {
-          // Exact horizontal center & top surface of the blue Search → button (accounts for pill rounding).
+          // Exact horizontal center of the blue Search → button, resting visibly ON TOP of the white search bar outer edge!
           const btnCenterX = bRect.left - cRect.left + bRect.width * 0.50;
-          const btnTopY = bRect.top - cRect.top + 0.5;
-          screenToWorld(btnCenterX, btnTopY, PERCH_Z, tmpPerchOut);
+          const barTopY = (sEl ? sEl.getBoundingClientRect().top : bRect.top) - cRect.top + 1.5;
+          screenToWorld(btnCenterX, barTopY, PERCH_Z, tmpPerchOut);
           birdAnchors.buttonPerch.set(tmpPerchOut.x, tmpPerchOut.y + FOOT_OFFSET_WORLD, PERCH_Z);
           birdAnchors.walkMaxX = birdAnchors.buttonPerch.x;
 
           if (sEl) {
             const sRect = sEl.getBoundingClientRect();
             const walkLeftPx = sRect.left - cRect.left + Math.min(sRect.width * 0.44, Math.max(90, sRect.width * 0.38));
-            screenToWorld(walkLeftPx, btnTopY, PERCH_Z, tmpPerchOut);
+            screenToWorld(walkLeftPx, barTopY, PERCH_Z, tmpPerchOut);
             birdAnchors.walkMinX = Math.min(tmpPerchOut.x, birdAnchors.buttonPerch.x - 0.12);
           } else {
             birdAnchors.walkMinX = birdAnchors.buttonPerch.x - 0.38;
@@ -1581,6 +1591,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
       // Trigger paper errand events emitted by the behavior controller
       if (pose.paperEvent.type === 'reveal_pickup') {
+        activePaperPickupPos.copy(pose.paperEvent.position);
         courierPhase = 1;
         courierProgress = 0;
         activePaper.visible = true;
@@ -1614,9 +1625,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         paperHaloMat.opacity = easeOutCubic(courierProgress) * (0.48 + 0.14 * Math.sin(elapsed * 5.0));
         paperHalo.scale.setScalar(0.23 + 0.04 * Math.sin(elapsed * 5.0));
         activePaper.position.set(
-          birdAnchors.paperPickup.x,
-          birdAnchors.paperPickup.y + Math.sin(elapsed * 3.2) * 0.025,
-          birdAnchors.paperPickup.z
+          activePaperPickupPos.x,
+          activePaperPickupPos.y + Math.sin(elapsed * 3.2) * 0.025,
+          activePaperPickupPos.z
         );
         activePaper.rotation.set(0.08 * Math.sin(elapsed * 2.1), elapsed * 0.7, 0.12 * Math.cos(elapsed * 1.8));
       } else if (courierPhase === 2) {
@@ -1630,7 +1641,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         activePaper.rotation.x += 0.25;
       } else if (courierPhase === 3) {
         // Parabolic toss across the mountain sky straight into the 3D globe!
-        courierProgress += dt * 0.76; // ~1.3s crisp energetic throw arc
+        courierProgress += dt * 0.56; // ~1.78s graceful flight arc
         const t = Math.min(1.0, courierProgress);
         const arcY = Math.sin(t * Math.PI) * 0.36;
         activePaper.position.lerpVectors(throwStartPos, throwDestPos, t);
@@ -1782,10 +1793,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       intersectionObserver?.disconnect();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver.disconnect();
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerUp);
+      dragSurface.removeEventListener('pointerdown', onPointerDown);
+      dragSurface.removeEventListener('pointermove', onPointerMove);
+      dragSurface.removeEventListener('pointerup', onPointerUp);
+      dragSurface.removeEventListener('pointercancel', onPointerUp);
       legGeo.dispose();
       toeGeo.dispose();
       backToeGeo.dispose();
@@ -1805,12 +1816,18 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       ref={containerRef}
       className="relative w-full h-full min-h-[420px] lg:min-h-[446px] select-none flex items-center justify-center overflow-visible"
     >
-      {/* 3D WebGL Canvas — Transparent alpha, blends cleanly into mountain background image */}
+      {/* 3D WebGL Canvas — Transparent alpha, pointer-events-none so search bar stays 100% interactive while bird sits cleanly ON TOP */}
       <canvas
         ref={canvasRef}
-        className="w-full h-full cursor-default active:cursor-grabbing block focus:outline-none pointer-events-auto"
+        className="w-full h-full block focus:outline-none pointer-events-none"
         style={{ background: 'transparent' }}
         aria-label="3D Natural Knowledge Earth with soaring research courier bird"
+      />
+      {/* Invisible drag handle localized strictly over the 3D Earth globe */}
+      <div
+        ref={globeDragRef}
+        className="absolute rounded-full cursor-grab active:cursor-grabbing pointer-events-auto z-[5]"
+        aria-hidden="true"
       />
 
       {/* SVG Connector Lines from HUD Pills to 3D Earth Rim Anchors (Clean, Contoured & Glowing) */}

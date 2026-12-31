@@ -119,8 +119,8 @@ export const Dashboard: React.FC = () => {
             backgroundRepeat: 'no-repeat',
           }}
         >
-          {/* Full-bleed 3D Interactive Stage: Bird and UFO roam across the ENTIRE hero banner */}
-          <div className="absolute inset-0 z-0 overflow-hidden" aria-label="Interactive research knowledge core">
+          {/* Full-bleed 3D Interactive Stage: sits cleanly above search bar (pointer-events-none) so the perched bird is never clipped behind the white pill */}
+          <div className="absolute inset-0 z-20 overflow-hidden pointer-events-none" aria-label="Interactive research knowledge core">
             <ResearchKnowledgeCore searchBarRef={searchBarRef} searchButtonRef={searchButtonRef} />
           </div>
 
