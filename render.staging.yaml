@@ -1,0 +1,85 @@
+# Standalone staging Render Blueprint for ResearchGraph AI.
+# Keeps production render.yaml completely untouched and prevents any reference
+# to production environment groups, databases, or graph instances.
+#
+# IMPORTANT:
+# - All secrets and environment-specific origins use `sync: false` (unset placeholders).
+# - autoDeploy is disabled initially so only explicitly reviewed commits are deployed.
+# - Create the dedicated environment group `researchgraph-ai-staging-env` in Render
+#   with staging-only values before deploying.
+
+envVarGroups:
+  - name: researchgraph-ai-staging-env
+    envVars:
+      # --- Environment & CORS ---
+      - key: APP_ENV
+        value: staging
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: CORS_ORIGINS
+        sync: false
+
+      # --- Supabase Auth, PostgREST & Private Storage (staging only) ---
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_PRIVATE_BUCKET
+        value: research-papers
+      # Kept "false" because /api/health/ready uses callerless anon probes that
+      # legitimately receive 42501/404 under strict RLS and private bucket visibility;
+      # setting "true" would return 503 on healthy isolated projects. Definite schema
+      # defects (PGRST205/42P01/PGRST204) and public=true buckets already return 503.
+      - key: PRIVATE_UPLOADS_REQUIRED
+        value: "false"
+
+      # --- Trusted Activity Writes (required for research_activity_events INSERT) ---
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+
+      # --- PostgreSQL Ingestion Status Store & pgvector (restricted staging role) ---
+      - key: SUPABASE_DB_URL
+        sync: false
+      - key: INGESTION_STATUS_BACKEND
+        value: postgres
+      - key: RESEARCHGRAPH_DATA_DIR
+        value: /tmp/researchgraph-data
+
+      # --- Dedicated Staging Neo4j Knowledge Graph (TLS + restricted user) ---
+      - key: NEO4J_URI
+        sync: false
+      - key: NEO4J_USERNAME
+        sync: false
+      - key: NEO4J_PASSWORD
+        sync: false
+      - key: NEO4J_DATABASE
+        value: neo4j
+      - key: NEO4J_REQUIRED
+        value: "true"
+
+      # --- Google Gemini (embeddings 768-dim + LLM; Gap ranking stays local unless consented) ---
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_LLM_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: GEMINI_EMBEDDING_DIMENSION
+        value: "768"
+
+      # --- Operator Diagnostics (disabled by default in staging) ---
+      - key: RG_DIAGNOSTICS_ENABLED
+        value: "false"
+
+services:
+  - type: web
+    name: researchgraph-ai-staging
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health/live
+    autoDeploy: false
+    envVars:
+      - fromGroup: researchgraph-ai-staging-env

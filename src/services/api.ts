@@ -1,5 +1,6 @@
 import type { Paper } from '../types';
 import { supabase } from '../lib/supabase';
+import { resolveApiBaseUrl } from '../config/previewIsolation';
 import { buildAuthorizedPdfPath, buildPrivateUploadFormData } from '../context/workspaceIsolation';
 
 export { buildAuthorizedPdfPath, buildPrivateUploadFormData };
@@ -43,12 +44,14 @@ export interface PaperSearchResult {
 }
 
 // Local Vite development uses a same-origin proxy so the hosted API remains
-// reachable without requiring local CORS changes. Explicit env configuration
-// takes precedence for developers running a local or alternate backend.
-const backendBaseUrl = (
-  import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.DEV ? '/backend' : 'https://researchgraph-ai-qdl5.onrender.com')
-).replace(/\/$/, '');
+// reachable without requiring local CORS changes. Vercel Preview builds fail
+// closed when VITE_API_BASE_URL is missing or targets production.
+const backendBaseUrl = resolveApiBaseUrl({
+  configuredUrl: import.meta.env.VITE_API_BASE_URL,
+  allowedApiOrigins: import.meta.env.VITE_PREVIEW_ALLOWED_API_ORIGINS,
+  isDev: Boolean(import.meta.env.DEV),
+  isPreview: import.meta.env.VITE_IS_VERCEL_PREVIEW === '1',
+});
 
 export interface PdfSourceCandidate {
   url: string;
