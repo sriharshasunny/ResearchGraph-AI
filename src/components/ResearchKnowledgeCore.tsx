@@ -4,6 +4,7 @@ import { useApp } from '../context/AppContext';
 import { GLOBE_RAW_BASE64 } from './researchGraphGlobeRaw';
 import type { PageType } from '../types';
 import { BIRD_CONFIG, BirdBehaviorController, type BirdAnchors } from './birdBehaviorController';
+import { UFO_CONFIG, UfoBehaviorController } from './ufoBehaviorController';
 import {
   Network,
   Sparkles,
@@ -1175,7 +1176,159 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const impactBeacon = spr(glowT, 0x38bdf8, 0.08, 0, spinGroup);
 
     // ─────────────────────────────────────────────────────────────
-    // 4. MODULAR BIRD BEHAVIOR CONTROLLER & ANCHORS
+    // 3B. SLEEK 3D RESEARCH UFO (ALTERNATES WITH THE BIRD IN THE SKY)
+    // ─────────────────────────────────────────────────────────────
+    const ufoRoot = new THREE.Group();
+    ufoRoot.rotation.order = 'YXZ';
+    ufoRoot.visible = false;
+
+    const ufoHullProfile = [
+      new THREE.Vector2(0.0, -0.14),
+      new THREE.Vector2(0.24, -0.13),
+      new THREE.Vector2(0.46, -0.07),
+      new THREE.Vector2(0.68, -0.01),
+      new THREE.Vector2(0.74, 0.025),
+      new THREE.Vector2(0.64, 0.06),
+      new THREE.Vector2(0.40, 0.115),
+      new THREE.Vector2(0.26, 0.13),
+      new THREE.Vector2(0.0, 0.135),
+    ];
+    const ufoHullGeo = new THREE.LatheGeometry(ufoHullProfile, 36);
+    const ufoHullMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      metalness: 0.78,
+      roughness: 0.28,
+      emissive: 0x0f172a,
+      emissiveIntensity: 0.35,
+    });
+    ufoRoot.add(new THREE.Mesh(ufoHullGeo, ufoHullMat));
+
+    const ufoRimGeo = new THREE.TorusGeometry(0.66, 0.022, 10, 40);
+    ufoRimGeo.rotateX(Math.PI / 2);
+    const ufoRimMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      metalness: 0.85,
+      roughness: 0.22,
+      emissive: 0x1e3a8a,
+      emissiveIntensity: 0.45,
+    });
+    ufoRoot.add(new THREE.Mesh(ufoRimGeo, ufoRimMat));
+
+    const ufoDomeGeo = new THREE.SphereGeometry(0.28, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.52);
+    const ufoDomeMat = new THREE.MeshStandardMaterial({
+      color: 0x7dd3fc,
+      metalness: 0.15,
+      roughness: 0.12,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 0.65,
+      transparent: true,
+      opacity: 0.78,
+    });
+    const ufoDome = new THREE.Mesh(ufoDomeGeo, ufoDomeMat);
+    ufoDome.scale.set(1.0, 0.72, 1.0);
+    ufoDome.position.set(0, 0.10, 0);
+    ufoRoot.add(ufoDome);
+
+    const ufoCoreGeo = new THREE.SphereGeometry(0.11, 16, 12);
+    const ufoCoreMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
+    const ufoCore = new THREE.Mesh(ufoCoreGeo, ufoCoreMat);
+    ufoCore.position.set(0, 0.145, 0);
+    ufoRoot.add(ufoCore);
+
+    const ufoRingGroup = new THREE.Group();
+    const ufoLightGeo = new THREE.SphereGeometry(0.036, 10, 8);
+    const ufoLightColors = [0x38bdf8, 0xa855f7, 0x22d3ee, 0xfbbf24];
+    const ufoLightMats: THREE.MeshBasicMaterial[] = ufoLightColors.map(
+      col => new THREE.MeshBasicMaterial({ color: col })
+    );
+    const UFO_LIGHT_COUNT = 10;
+    for (let li = 0; li < UFO_LIGHT_COUNT; li++) {
+      const ang = (li / UFO_LIGHT_COUNT) * Math.PI * 2;
+      const bulb = new THREE.Mesh(ufoLightGeo, ufoLightMats[li % ufoLightMats.length]);
+      bulb.position.set(Math.cos(ang) * 0.58, 0.015, Math.sin(ang) * 0.58);
+      ufoRingGroup.add(bulb);
+    }
+    ufoRoot.add(ufoRingGroup);
+
+    const ufoBottomGlowMat = new THREE.SpriteMaterial({
+      map: glowT,
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const ufoBottomGlow = new THREE.Sprite(ufoBottomGlowMat);
+    ufoBottomGlow.scale.set(1.55, 0.92, 1);
+    ufoBottomGlow.position.set(0, -0.18, 0);
+    ufoRoot.add(ufoBottomGlow);
+
+    const ufoFadeMaterials: Array<{
+      mat: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+      baseColor: THREE.Color;
+      baseOpacity: number;
+      baseEmissiveIntensity?: number;
+    }> = [];
+    const seenUfoMats = new Set<THREE.Material>();
+    ufoRoot.traverse(obj => {
+      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.Material && !seenUfoMats.has(obj.material)) {
+        seenUfoMats.add(obj.material);
+        if (obj.material instanceof THREE.MeshStandardMaterial || obj.material instanceof THREE.MeshBasicMaterial) {
+          ufoFadeMaterials.push({
+            mat: obj.material,
+            baseColor: obj.material.color.clone(),
+            baseOpacity: obj.material.opacity,
+            baseEmissiveIntensity: obj.material instanceof THREE.MeshStandardMaterial ? obj.material.emissiveIntensity : undefined,
+          });
+        }
+      }
+    });
+
+    ufoRoot.scale.setScalar(UFO_CONFIG.scale);
+    scene.add(ufoRoot);
+
+    const UFO_TRAIL_LEN = 18;
+    const ufoTrailPositions = new Float32Array(UFO_TRAIL_LEN * 3);
+    const ufoTrailAlphas = new Float32Array(UFO_TRAIL_LEN);
+    for (let i = 0; i < UFO_TRAIL_LEN; i++) {
+      ufoTrailAlphas[i] = (1.0 - i / UFO_TRAIL_LEN) * 0.42;
+    }
+    const ufoTrailGeo = new THREE.BufferGeometry();
+    ufoTrailGeo.setAttribute('position', new THREE.BufferAttribute(ufoTrailPositions, 3));
+    ufoTrailGeo.setAttribute('alpha', new THREE.BufferAttribute(ufoTrailAlphas, 1));
+    const ufoTrailMat = new THREE.ShaderMaterial({
+      uniforms: { color: { value: new THREE.Color(0x67e8f9) } },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      vertexShader: `
+        attribute float alpha;
+        varying float vAlpha;
+        void main() {
+          vAlpha = alpha;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = (1.5 + alpha * 3.0) * (20.0 / -mv.z);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 color;
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+          if (d > 1.0) discard;
+          float strength = pow(1.0 - d, 2.0);
+          gl_FragColor = vec4(color, strength * vAlpha);
+        }
+      `,
+    });
+    const ufoTrailPoints = new THREE.Points(ufoTrailGeo, ufoTrailMat);
+    ufoTrailPoints.visible = false;
+    scene.add(ufoTrailPoints);
+    const ufoTrailHistory: THREE.Vector3[] = [];
+
+    // ─────────────────────────────────────────────────────────────
+    // 4. MODULAR BIRD & UFO BEHAVIOR CONTROLLERS (ALTERNATING SKY)
     // ─────────────────────────────────────────────────────────────
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
@@ -1194,6 +1347,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const tmpPerchOut = new THREE.Vector3();
     const tmpQuad = new THREE.Vector3();
     let birdController: BirdBehaviorController | null = null;
+    const ufoController = new UfoBehaviorController();
+    let activeVisitor: 'ufo' | 'bird' = prefersReducedMotion ? 'bird' : 'ufo';
+    let handoffCooldown = 0;
 
     // Paper delivery state (0=hidden, 1=floating at pickup, 2=carried, 3=parabolic toss, 4=building arcs, 5=fade)
     let courierPhase = 0;
@@ -1382,7 +1538,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
 
     updateChoreographyAnchors();
-    birdController = new BirdBehaviorController(birdAnchors, prefersReducedMotion);
+    birdController = new BirdBehaviorController(birdAnchors, prefersReducedMotion, !prefersReducedMotion);
+    if (!prefersReducedMotion) {
+      ufoController.triggerEnter(birdAnchors);
+    }
 
     let animId = 0;
     let isInView = true;
@@ -1500,11 +1659,67 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       });
 
       // ─────────────────────────────────────────────────────────
-      // 4. MODULAR REALISTIC BIRD MOTION CONTROLLER
+      // 4. ALTERNATING SKY VISITORS: UFO -> BIRD -> UFO -> BIRD
       // ─────────────────────────────────────────────────────────
-      // Update exact DOM button anchor every frame so bird feet never lag or detach on resize/scroll.
       updateChoreographyAnchors();
       const pose = birdController!.update(dt, elapsed, birdAnchors);
+      const ufoPose = ufoController.update(dt, elapsed, birdAnchors);
+
+      if (!prefersReducedMotion) {
+        if (activeVisitor === 'ufo' && ufoController.isHidden()) {
+          handoffCooldown += dt;
+          if (handoffCooldown >= 1.0) {
+            handoffCooldown = 0;
+            activeVisitor = 'bird';
+            birdController!.setHoldHidden(true);
+            birdController!.triggerEmerge(birdAnchors);
+          }
+        } else if (activeVisitor === 'bird' && birdController!.isHidden()) {
+          handoffCooldown += dt;
+          if (handoffCooldown >= 1.0) {
+            handoffCooldown = 0;
+            activeVisitor = 'ufo';
+            ufoController.triggerEnter(birdAnchors);
+          }
+        } else {
+          handoffCooldown = 0;
+        }
+      }
+
+      // Apply UFO transform, rotating ring, mist fade & subtle anti-gravity glow
+      ufoRoot.position.copy(ufoPose.position);
+      ufoRoot.rotation.set(ufoPose.pitch, ufoPose.yaw, ufoPose.bank);
+      ufoRoot.scale.setScalar(UFO_CONFIG.scale * ufoPose.scaleFactor);
+      ufoRoot.visible = ufoPose.visibility > 0.015;
+      ufoRingGroup.rotation.y = ufoPose.ringAngle;
+      ufoBottomGlowMat.opacity = ufoPose.visibility * ufoPose.glowStrength * 0.42;
+      for (let ui = 0; ui < ufoFadeMaterials.length; ui++) {
+        const entry = ufoFadeMaterials[ui];
+        const targetOp = entry.baseOpacity * ufoPose.visibility;
+        entry.mat.transparent = targetOp < 0.99;
+        entry.mat.opacity = targetOp;
+        entry.mat.depthWrite = targetOp >= 0.99;
+        entry.mat.color.copy(entry.baseColor).lerp(MOUNTAIN_MIST_COLOR, ufoPose.mistBlend * 0.65);
+        if (entry.baseEmissiveIntensity !== undefined && entry.mat instanceof THREE.MeshStandardMaterial) {
+          entry.mat.emissiveIntensity = entry.baseEmissiveIntensity * ufoPose.visibility;
+        }
+      }
+      if (ufoPose.resetTrail || !ufoRoot.visible) {
+        ufoTrailHistory.length = 0;
+        ufoTrailPoints.visible = false;
+        ufoTrailMat.opacity = 0;
+      } else {
+        ufoTrailHistory.unshift(ufoRoot.position.clone());
+        if (ufoTrailHistory.length > UFO_TRAIL_LEN) ufoTrailHistory.pop();
+        for (let i = 0; i < ufoTrailHistory.length; i++) {
+          ufoTrailPositions[i * 3] = ufoTrailHistory[i].x;
+          ufoTrailPositions[i * 3 + 1] = ufoTrailHistory[i].y;
+          ufoTrailPositions[i * 3 + 2] = ufoTrailHistory[i].z;
+        }
+        ufoTrailGeo.attributes.position.needsUpdate = true;
+        ufoTrailPoints.visible = ufoPose.trailOpacityTarget > 0.02 || ufoTrailMat.opacity > 0.01;
+        ufoTrailMat.opacity = THREE.MathUtils.lerp(ufoTrailMat.opacity, ufoPose.trailOpacityTarget, Math.min(1, dt * 5.0));
+      }
 
       // Apply eye blink
       const lidScale = 0.01 + pose.blink * 1.15;
@@ -1800,6 +2015,19 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       mLeg.dispose();
       eyelidGeo.dispose();
       eyelidMat.dispose();
+      ufoHullGeo.dispose();
+      ufoHullMat.dispose();
+      ufoRimGeo.dispose();
+      ufoRimMat.dispose();
+      ufoDomeGeo.dispose();
+      ufoDomeMat.dispose();
+      ufoCoreGeo.dispose();
+      ufoCoreMat.dispose();
+      ufoLightGeo.dispose();
+      ufoLightMats.forEach(m => m.dispose());
+      ufoBottomGlowMat.dispose();
+      ufoTrailGeo.dispose();
+      ufoTrailMat.dispose();
       paperHaloMat.dispose();
       renderer.dispose();
     };

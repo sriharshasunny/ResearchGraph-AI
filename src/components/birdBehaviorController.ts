@@ -245,11 +245,12 @@ export class BirdBehaviorController {
   private visibility = 0;
   private mistBlend = 1;
   private scaleFactor: number = BIRD_CONFIG.mountainScaleFactor;
+  private holdHidden = false;
 
   private readonly outPos = new THREE.Vector3();
   private readonly tmpVec = new THREE.Vector3();
 
-  constructor(anchors: BirdAnchors, reducedMotion: boolean) {
+  constructor(anchors: BirdAnchors, reducedMotion: boolean, startHidden = false) {
     this.reducedMotion = reducedMotion;
 
     if (reducedMotion) {
@@ -265,10 +266,25 @@ export class BirdBehaviorController {
       this.mistBlend = 0;
       this.scaleFactor = 1;
       this.stateDuration = 9999;
+    } else if (startHidden) {
+      this.holdHidden = true;
+      this.enterState('hidden_in_mountains', anchors);
     } else {
       // Start smoothly emerging from behind the misty alpine peaks into open flight!
       this.enterState('emerging_from_mountains', anchors);
     }
+  }
+
+  public isHidden(): boolean {
+    return this.state === 'hidden_in_mountains';
+  }
+
+  public setHoldHidden(hold: boolean): void {
+    this.holdHidden = hold;
+  }
+
+  public triggerEmerge(anchors: BirdAnchors): void {
+    this.enterState('emerging_from_mountains', anchors);
   }
 
   /**
@@ -669,7 +685,7 @@ export class BirdBehaviorController {
       trailOpacityTarget = 0;
       resetTrail = true;
 
-      if (this.stateTime >= this.stateDuration) {
+      if (!this.holdHidden && this.stateTime >= this.stateDuration) {
         this.enterState('emerging_from_mountains', anchors);
       }
     } else if (this.state === 'emerging_from_mountains' && this.activeCurve) {

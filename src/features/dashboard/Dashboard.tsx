@@ -107,11 +107,11 @@ export const Dashboard: React.FC = () => {
           style={{
             backgroundImage: theme === 'dark'
               ? `
-                linear-gradient(90deg, rgba(8, 14, 26, 0.64) 0%, rgba(11, 20, 38, 0.47) 36%, rgba(15, 23, 42, 0.06) 60%, rgba(8, 14, 26, 0.12) 100%),
+                linear-gradient(90deg, rgba(8, 14, 26, 0.49) 0%, rgba(11, 20, 38, 0.32) 36%, rgba(15, 23, 42, 0.02) 60%, rgba(8, 14, 26, 0.04) 100%),
                 url(/hero_academic_bg.jpg)
               `
               : `
-                linear-gradient(90deg, rgba(255, 255, 255, 0.76) 0%, rgba(255, 255, 255, 0.60) 36%, rgba(255, 255, 255, 0.08) 58%, transparent 75%),
+                linear-gradient(90deg, rgba(255, 255, 255, 0.61) 0%, rgba(255, 255, 255, 0.45) 36%, rgba(255, 255, 255, 0.02) 58%, transparent 72%),
                 url(/hero_academic_bg.jpg)
               `,
             backgroundPosition: 'center',
