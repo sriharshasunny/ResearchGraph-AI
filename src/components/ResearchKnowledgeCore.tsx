@@ -255,7 +255,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     renderer.setPixelRatio(activeDpr);
     renderer.setClearColor(0x000000, 0); // 100% transparent clear
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.24;
 
     const scene = new THREE.Scene();
     scene.background = null;
@@ -264,16 +264,16 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     camera.position.set(0, 0.08, 5.2);
     camera.lookAt(0, 0, 0);
 
-    // ── Lighting (Natural Sun & Soft Sky Fill) ──
-    const sunDir = new THREE.Vector3(-0.62, 0.38, 0.69).normalize();
-    const sunLight = new THREE.DirectionalLight(0xfff5e6, 1.6);
+    // ── Lighting (Bright Balanced Daylight & Soft Sky Fill) ──
+    const sunDir = new THREE.Vector3(-0.56, 0.36, 0.74).normalize();
+    const sunLight = new THREE.DirectionalLight(0xfff8ee, 1.85);
     sunLight.position.copy(sunDir).multiplyScalar(20);
     scene.add(sunLight);
 
-    const ambientLight = new THREE.AmbientLight(0xdde8ff, 0.65);
+    const ambientLight = new THREE.AmbientLight(0xe4efff, 0.92);
     scene.add(ambientLight);
 
-    const spaceBackLight = new THREE.DirectionalLight(0x38bdf8, 0.45);
+    const spaceBackLight = new THREE.DirectionalLight(0x60c5ff, 0.72);
     spaceBackLight.position.set(4, -2, -6);
     scene.add(spaceBackLight);
 
@@ -457,9 +457,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           const ob = 0.8 + 0.4 * fbm(px * 8, sla * 8, pz * 8, 2);
           const oi = sm(72, 82, la + (n1 - 0.5) * 10) * 0.9;
 
-          let orr = lerp(6, 24, sh) * ob;
-          let og = lerp(26, 96, sh) * ob;
-          let obb = lerp(62, 130, sh) * ob;
+          let orr = lerp(18, 48, sh) * ob;
+          let og = lerp(58, 128, sh) * ob;
+          let obb = lerp(112, 182, sh) * ob;
           orr = lerp(orr, 235, oi);
           og = lerp(og, 240, oi);
           obb = lerp(obb, 248, oi);
@@ -601,28 +601,32 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           vec3 Vv = normalize(cameraPosition - vP);
           float nd = dot(N, sun);
 
-          // Ambient daylight baseline so the shaded side is softly lit by alpine mountain sky:
-          float lit = smoothstep(-0.25, 0.4, nd);
-          float dif = max(nd, 0.0);
-          float ambient = 0.40 + 0.14 * max(0.0, dot(N, vec3(0.0, 1.0, 0.0)));
+          // Luminous atmospheric daylight wrap so oceans & shaded hemisphere stay bright & vibrant:
+          float lit = smoothstep(-0.42, 0.45, nd);
+          float dif = mix(max(nd, 0.0), pow(max(nd * 0.52 + 0.48, 0.0), 1.3), 0.55);
+          float ambient = 0.68 + 0.16 * max(0.0, dot(N, vec3(0.0, 1.0, 0.0)));
 
           vec3 day = texture2D(dayT, vUv).rgb;
           vec3 nl = texture2D(nightT, vUv).rgb;
           float sp = texture2D(specT, vUv).r;
 
-          vec3 lightColor = mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.96, 0.9), lit);
-          vec3 col = day * (ambient + 0.85 * dif) * lightColor;
+          // Lift dark oceans into rich sapphire blue while keeping continents crisp & natural:
+          vec3 liftedOcean = day * 1.48 + vec3(0.025, 0.105, 0.24);
+          vec3 baseAlbedo = mix(day * 1.12, liftedOcean, sp * 0.88);
 
-          // Soft golden research city lights visible on the shaded hemisphere:
-          col += nl * (1.0 - lit) * 1.15;
+          vec3 lightColor = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.92), lit);
+          vec3 col = baseAlbedo * (ambient + 0.72 * dif) * lightColor;
+
+          // Soft golden research city lights subtly glowing on the cooler hemisphere:
+          col += nl * (1.0 - lit) * 0.88;
 
           // Ocean specular glint
           vec3 H = normalize(sun + Vv);
-          col += vec3(0.9, 0.95, 1.0) * pow(max(dot(N, H), 0.0), 160.0) * sp * 0.38 * step(-0.05, nd);
+          col += vec3(0.92, 0.97, 1.0) * pow(max(dot(N, H), 0.0), 120.0) * sp * 0.42 * smoothstep(-0.18, 0.15, nd);
 
-          // Natural atmospheric limb Fresnel directly on Earth's surface (No outer mesh, zero black ring):
-          float f = pow(1.0 - max(dot(N, Vv), 0.0), 3.0);
-          col += vec3(0.32, 0.62, 1.0) * f * (0.35 + 0.85 * smoothstep(-0.25, 0.5, nd));
+          // Luminous atmospheric limb Fresnel directly on Earth's surface:
+          float f = pow(1.0 - max(dot(N, Vv), 0.0), 2.6);
+          col += vec3(0.38, 0.74, 1.0) * f * (0.58 + 0.90 * smoothstep(-0.4, 0.55, nd));
 
           gl_FragColor = vec4(col, 1.0);
         }
@@ -632,6 +636,46 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(GLOBE_R, perf.earthWSeg, perf.earthHSeg), earthMat);
     spinGroup.add(earthMesh);
 
+    // Subtle outer atmospheric glow halo + thin BackSide corona shell for a luminous space-Earth aura
+    const atmoHalo = spr(glowT, 0x5bb8ff, GLOBE_R * 2.95, 0.38, masterGlobe);
+    atmoHalo.position.set(0, 0, -0.06);
+
+    const atmoShellMat = new THREE.ShaderMaterial({
+      uniforms: {
+        glowColor: { value: new THREE.Color(0x5ec6ff) },
+      },
+      vertexShader: `
+        varying vec3 vN, vP;
+        void main() {
+          vN = normalize(mat3(modelMatrix) * normal);
+          vec4 w = modelMatrix * vec4(position, 1.0);
+          vP = w.xyz;
+          gl_Position = projectionMatrix * viewMatrix * w;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 glowColor;
+        varying vec3 vN, vP;
+        void main() {
+          vec3 N = normalize(vN);
+          vec3 V = normalize(cameraPosition - vP);
+          // BackSide normals point outward, so dot(N, V) is 0 at the outer silhouette and
+          // increasingly negative toward Earth's limb; glow peaks hugging the limb and dissolves outward.
+          float rim = pow(clamp(-dot(N, V) * 1.45, 0.0, 1.0), 2.6);
+          gl_FragColor = vec4(glowColor, rim * 0.65);
+        }
+      `,
+      side: THREE.BackSide,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const atmoShell = new THREE.Mesh(
+      new THREE.SphereGeometry(GLOBE_R * 1.13, perf.cloudWSeg, perf.cloudHSeg),
+      atmoShellMat
+    );
+    masterGlobe.add(atmoShell);
+
     // Natural Clouds Layer from landing page
     const cloudsMesh = new THREE.Mesh(
       new THREE.SphereGeometry(GLOBE_R * 1.012, perf.cloudWSeg, perf.cloudHSeg),
@@ -639,7 +683,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         map: E.cloud,
         transparent: true,
         depthWrite: false,
-        opacity: 0.65,
+        opacity: 0.68,
         blending: THREE.AdditiveBlending
       })
     );
@@ -656,7 +700,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       if (disposed) return;
       map.anisotropy = maxAniso;
       cloudsMesh.material.map = map;
-      cloudsMesh.material.opacity = 0.46;
+      cloudsMesh.material.opacity = 0.58;
     });
 
     // Subtle Ambient Research Constellation Particles (Twinkling subtle stars/dust across hero mountains)
@@ -974,29 +1018,32 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       birdLegs.push(legPivot);
     });
 
-    // Subtle soft contact shadow under perched feet on the search bar / Search button top rim
-    const perchShadowTex = (() => {
-      const c = mkc(64, 64), ctx = c.getContext('2d')!;
-      const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-      g.addColorStop(0, 'rgba(15, 23, 42, 0.45)');
-      g.addColorStop(0.55, 'rgba(15, 23, 42, 0.18)');
-      g.addColorStop(1, 'rgba(15, 23, 42, 0)');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, 64, 64);
-      return tex(c);
-    })();
-    const perchShadowMat = new THREE.MeshBasicMaterial({
-      map: perchShadowTex,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      side: THREE.DoubleSide
+    // Collect bird materials once so diving into the mountains smoothly fades opacity & blends into alpine mist
+    const birdFadeMaterials: Array<{
+      mat: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+      baseColor: THREE.Color;
+      baseEmissive?: THREE.Color;
+      baseEmissiveIntensity?: number;
+      hasAlphaTest: boolean;
+    }> = [];
+    const seenBirdMats = new Set<THREE.Material>();
+    birdRoot.traverse(obj => {
+      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.Material && !seenBirdMats.has(obj.material)) {
+        seenBirdMats.add(obj.material);
+        if (obj.material instanceof THREE.MeshStandardMaterial || obj.material instanceof THREE.MeshBasicMaterial) {
+          birdFadeMaterials.push({
+            mat: obj.material,
+            baseColor: obj.material.color.clone(),
+            baseEmissive: obj.material instanceof THREE.MeshStandardMaterial ? obj.material.emissive.clone() : undefined,
+            baseEmissiveIntensity: obj.material instanceof THREE.MeshStandardMaterial ? obj.material.emissiveIntensity : undefined,
+            hasAlphaTest: obj.material.alphaTest > 0,
+          });
+        }
+      }
     });
-    const perchShadow = new THREE.Mesh(new THREE.PlaneGeometry(0.115, 0.042), perchShadowMat);
-    perchShadow.rotation.x = -Math.PI / 2;
-    scene.add(perchShadow);
+    const MOUNTAIN_MIST_COLOR = new THREE.Color(0xcad9ec);
 
-    // High-visibility scholar bird scale so folded wings, head turns, and gripping toes read clearly
+    // High-visibility scholar bird scale for clear open-sky flight silhouettes
     const BIRD_SCALE = BIRD_CONFIG.scale;
     birdRoot.scale.setScalar(BIRD_SCALE);
     scene.add(birdRoot);
@@ -1193,9 +1240,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     const birdAnchors: BirdAnchors = {
-      buttonPerch: new THREE.Vector3(-0.95, 0.0, 1.55),
-      walkMinX: -1.42,
-      walkMaxX: -0.95,
+      skyBaselineY: 0.0,
       globePos: masterGlobe.position,
       globeRadius: GLOBE_R,
       viewW: 3.6,
@@ -1352,66 +1397,41 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       return out.copy(camera.position).addScaledVector(tmpRay, t);
     };
 
-    // Compute exact Search button top-surface perch, search-bar walk span, and sky anchors.
-    // Re-queried every frame while perched/landing so the feet stay glued during resize or scroll.
+    // Compute open-sky flight bounds relative to the search bar and Earth globe.
     const updateChoreographyAnchors = () => {
       const cRect = container.getBoundingClientRect();
       const sEl = searchBarRef?.current;
       const bEl = searchButtonRef?.current;
-      const PERCH_Z = 1.55;
-      const FOOT_OFFSET_WORLD = BIRD_CONFIG.localFootBottomY * BIRD_CONFIG.scale;
+      const SKY_Z = BIRD_CONFIG.foregroundZ;
       const vhCurr = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
       const vwCurr = vhCurr * (W / (H || 1));
       birdAnchors.viewW = vwCurr;
       birdAnchors.viewH = vhCurr;
       birdAnchors.globePos = masterGlobe.position;
 
-      if (bEl && cRect.width > 0 && cRect.height > 0) {
-        const bRect = bEl.getBoundingClientRect();
-        if (bRect.width > 0 && bRect.height > 0) {
-          // Exact horizontal center of the blue Search → button, resting visibly ON TOP of the white search bar outer edge!
-          const btnCenterX = bRect.left - cRect.left + bRect.width * 0.50;
-          const barTopY = (sEl ? sEl.getBoundingClientRect().top : bRect.top) - cRect.top + 1.5;
-          screenToWorld(btnCenterX, barTopY, PERCH_Z, tmpPerchOut);
-          birdAnchors.buttonPerch.set(tmpPerchOut.x, tmpPerchOut.y + FOOT_OFFSET_WORLD, PERCH_Z);
-          birdAnchors.walkMaxX = birdAnchors.buttonPerch.x;
-
-          if (sEl) {
-            const sRect = sEl.getBoundingClientRect();
-            const walkLeftPx = sRect.left - cRect.left + Math.min(sRect.width * 0.44, Math.max(90, sRect.width * 0.38));
-            screenToWorld(walkLeftPx, barTopY, PERCH_Z, tmpPerchOut);
-            birdAnchors.walkMinX = Math.min(tmpPerchOut.x, birdAnchors.buttonPerch.x - 0.12);
-          } else {
-            birdAnchors.walkMinX = birdAnchors.buttonPerch.x - 0.38;
-          }
-        }
-      } else if (sEl && cRect.width > 0 && cRect.height > 0) {
-        const sRect = sEl.getBoundingClientRect();
-        if (sRect.width > 0 && sRect.height > 0) {
-          const localX = sRect.left - cRect.left + sRect.width * 0.85;
-          const localTopY = sRect.top - cRect.top + 1.5;
-          screenToWorld(localX, localTopY, PERCH_Z, tmpPerchOut);
-          birdAnchors.buttonPerch.set(tmpPerchOut.x, tmpPerchOut.y + FOOT_OFFSET_WORLD, PERCH_Z);
-          birdAnchors.walkMaxX = birdAnchors.buttonPerch.x;
-          const walkLeftPx = sRect.left - cRect.left + sRect.width * 0.42;
-          screenToWorld(walkLeftPx, localTopY, PERCH_Z, tmpPerchOut);
-          birdAnchors.walkMinX = Math.min(tmpPerchOut.x, birdAnchors.buttonPerch.x - 0.12);
+      const refEl = bEl || sEl;
+      if (refEl && cRect.width > 0 && cRect.height > 0) {
+        const r = refEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          const barTopY = (sEl ? sEl.getBoundingClientRect().top : r.top) - cRect.top;
+          screenToWorld(r.left - cRect.left + r.width * 0.5, barTopY, SKY_Z, tmpPerchOut);
+          birdAnchors.skyBaselineY = tmpPerchOut.y + 0.08;
+        } else {
+          birdAnchors.skyBaselineY = -vhCurr * 0.04;
         }
       } else {
-        birdAnchors.buttonPerch.set(-vwCurr * 0.16, -vhCurr * 0.03, PERCH_Z);
-        birdAnchors.walkMaxX = birdAnchors.buttonPerch.x;
-        birdAnchors.walkMinX = birdAnchors.buttonPerch.x - 0.38;
+        birdAnchors.skyBaselineY = -vhCurr * 0.04;
       }
 
       const gX = masterGlobe.position.x || 0.85;
-      const midX = THREE.MathUtils.lerp(birdAnchors.buttonPerch.x, gX - GLOBE_R * 0.96, 0.56);
+      const midX = THREE.MathUtils.lerp(-vwCurr * 0.16, gX - GLOBE_R * 0.96, 0.56);
       birdAnchors.paperPickup.set(
-        THREE.MathUtils.clamp(midX, birdAnchors.buttonPerch.x + 0.28, gX - GLOBE_R * 1.16),
-        Math.max(0.24, birdAnchors.buttonPerch.y + 0.38),
+        THREE.MathUtils.clamp(midX, -vwCurr * 0.25, gX - GLOBE_R * 1.16),
+        Math.max(0.24, birdAnchors.skyBaselineY + 0.36),
         1.48
       );
       birdAnchors.throwLaunch.set(
-        THREE.MathUtils.clamp(birdAnchors.paperPickup.x - 0.14, birdAnchors.buttonPerch.x + 0.20, gX - GLOBE_R * 1.26),
+        THREE.MathUtils.clamp(birdAnchors.paperPickup.x - 0.14, -vwCurr * 0.20, gX - GLOBE_R * 1.26),
         Math.min(0.66, birdAnchors.paperPickup.y + 0.24),
         1.52
       );
@@ -1586,27 +1606,40 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
       birdRoot.position.copy(pose.position);
       birdRoot.rotation.set(pose.pitch, pose.yaw, pose.bank);
+      birdRoot.scale.setScalar(BIRD_SCALE * pose.scaleFactor);
+      birdRoot.visible = pose.visibility > 0.015;
 
-      // Soft contact shadow tracks directly under the bird feet on the Search button / search bar rim
-      perchShadow.position.set(
-        pose.shadowX,
-        birdAnchors.buttonPerch.y - BIRD_CONFIG.localFootBottomY * BIRD_CONFIG.scale,
-        birdAnchors.buttonPerch.z - 0.01
-      );
-      perchShadowMat.opacity = pose.shadowOpacity;
-
-      // Aerodynamic trail fades away cleanly when landing/perched
-      const tailPos = tmpTailPos.copy(tmpTailOffset).applyEuler(birdRoot.rotation).add(birdRoot.position).clone();
-      trailHistory.unshift(tailPos);
-      if (trailHistory.length > TRAIL_LEN) trailHistory.pop();
-      for (let i = 0; i < trailHistory.length; i++) {
-        trailPositions[i * 3] = trailHistory[i].x;
-        trailPositions[i * 3 + 1] = trailHistory[i].y;
-        trailPositions[i * 3 + 2] = trailHistory[i].z;
+      // Smoothly blend opacity & atmospheric mist tint as the bird dives deep into / emerges from the mountains
+      const isFading = pose.visibility < 0.99;
+      for (let mi = 0; mi < birdFadeMaterials.length; mi++) {
+        const entry = birdFadeMaterials[mi];
+        entry.mat.transparent = isFading;
+        entry.mat.opacity = pose.visibility;
+        entry.mat.depthWrite = !isFading || entry.hasAlphaTest;
+        entry.mat.color.copy(entry.baseColor).lerp(MOUNTAIN_MIST_COLOR, pose.mistBlend * 0.72);
+        if (entry.baseEmissive && entry.mat instanceof THREE.MeshStandardMaterial) {
+          entry.mat.emissiveIntensity = (entry.baseEmissiveIntensity ?? 0) * (1 - pose.mistBlend * 0.75);
+        }
       }
-      trailGeo.attributes.position.needsUpdate = true;
-      birdTrailPoints.visible = pose.trailOpacityTarget > 0.02 || trailMat.opacity > 0.01;
-      trailMat.opacity = THREE.MathUtils.lerp(trailMat.opacity, pose.trailOpacityTarget, Math.min(1, dt * 6.0));
+
+      // Reset wind trail while hidden deep in mountains so re-emergence never stretches a stale line
+      if (pose.resetTrail || !birdRoot.visible) {
+        trailHistory.length = 0;
+        birdTrailPoints.visible = false;
+        trailMat.opacity = 0;
+      } else {
+        const tailPos = tmpTailPos.copy(tmpTailOffset).applyEuler(birdRoot.rotation).add(birdRoot.position).clone();
+        trailHistory.unshift(tailPos);
+        if (trailHistory.length > TRAIL_LEN) trailHistory.pop();
+        for (let i = 0; i < trailHistory.length; i++) {
+          trailPositions[i * 3] = trailHistory[i].x;
+          trailPositions[i * 3 + 1] = trailHistory[i].y;
+          trailPositions[i * 3 + 2] = trailHistory[i].z;
+        }
+        trailGeo.attributes.position.needsUpdate = true;
+        birdTrailPoints.visible = pose.trailOpacityTarget > 0.02 || trailMat.opacity > 0.01;
+        trailMat.opacity = THREE.MathUtils.lerp(trailMat.opacity, pose.trailOpacityTarget, Math.min(1, dt * 6.0));
+      }
 
       // Trigger paper errand events emitted by the behavior controller
       if (pose.paperEvent.type === 'reveal_pickup') {
@@ -1827,9 +1860,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       mLeg.dispose();
       eyelidGeo.dispose();
       eyelidMat.dispose();
-      perchShadowTex.dispose();
-      perchShadowMat.dispose();
-      perchShadow.geometry.dispose();
+      atmoShell.geometry.dispose();
+      atmoShellMat.dispose();
+      atmoHalo.material.dispose();
       paperHaloMat.dispose();
       renderer.dispose();
     };
