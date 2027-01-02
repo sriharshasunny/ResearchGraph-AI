@@ -216,11 +216,11 @@ def validate_runtime_configuration(settings: AppSettings | None = None) -> AppSe
             raise ConfigurationError("CORS_ORIGINS must define at least one explicit origin in staging/production.")
         if "*" in cfg.cors_origins:
             raise ConfigurationError("Wildcard CORS_ORIGINS='*' is forbidden in staging/production.")
-        if cfg.app_env == "production" and any(
-            (urlparse(origin).hostname or "").lower() in {"localhost", "127.0.0.1", "0.0.0.0"}
+        if cfg.app_env in {"staging", "production"} and any(
+            (urlparse(origin).hostname or "").lower() in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
             for origin in cfg.cors_origins
         ):
-            raise ConfigurationError("Localhost origins in CORS_ORIGINS are forbidden in production.")
+            raise ConfigurationError("Localhost origins in CORS_ORIGINS are forbidden in staging/production.")
 
     return cfg
 

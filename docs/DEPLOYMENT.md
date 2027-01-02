@@ -84,3 +84,33 @@ Run these explicit smoke checks after readiness passes:
 3. **ChromaDB, Neo4j & RAG End-to-End Smoke Test:**
    - Query `POST /api/rag/query` scoped to the uploaded paper/workspace and verify grounded `[S#]` chunk citations and graph triples.
    - Query `GET /api/graph/paper?paper_id=...` (and `GET /api/graph`) to confirm Neo4j `Paper`/`Chunk`/`Entity`/`Evidence` nodes were published cleanly.
+
+## 7. Isolated Staging Environment (`render.staging.yaml` & Vercel Preview Guard)
+
+- **Standalone Render staging blueprint ([`render.staging.yaml`](../render.staging.yaml)):**
+  - Provisions a separate Web Service (`researchgraph-ai-staging`) bound to an isolated environment group (`researchgraph-ai-staging-env`), leaving production `render.yaml` completely untouched.
+  - Uses `APP_ENV=staging`, `INGESTION_STATUS_BACKEND=postgres`, `GEMINI_EMBEDDING_DIMENSION=768` (matching `extensions.vector(768)` in `app_private.paper_chunks`), `NEO4J_REQUIRED=true`, `autoDeploy: false` (manual deploy of reviewed commits only), and `healthCheckPath: /api/health/live`.
+  - All credentials and environment-specific origins use `sync: false` unset placeholders:
+    - Auth, PostgREST & private uploads: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_PRIVATE_BUCKET`
+    - Trusted activity writes (`research_activity_events` `INSERT` is granted to `service_role` only): `SUPABASE_SECRET_KEY` (modern `sb_secret_...` key; `SUPABASE_SERVICE_ROLE_KEY` is legacy fallback only)
+    - Postgres status store & pgvector: `SUPABASE_DB_URL` (restricted runtime role only)
+    - Knowledge Graph: `NEO4J_URI` (TLS), `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`
+    - AI Provider: `GEMINI_API_KEY` (Gap Analysis ranking stays local by default unless explicitly consented per run)
+    - CORS: `CORS_ORIGINS` (exact stable Vercel Preview origin; `*` and `localhost` origins are forbidden in both `staging` and `production`)
+    - Private uploads readiness: `PRIVATE_UPLOADS_REQUIRED` stays `"false"` because `/api/health/ready` executes callerless anon probes that legitimately receive `42501`/`404` under strict RLS and private bucket visibility (setting `"true"` would return `503` on healthy isolated projects; definite schema defects like `PGRST205`/`42P01`/`PGRST204` and `public=true` buckets already force `503`).
+  - **Stable Preview CORS origin guidance:** Do **not** put temporary/ephemeral per-deployment Vercel URLs (e.g. `<project>-<hash>-<team>.vercel.app`, which change on every push/rebuild) into `CORS_ORIGINS`. Configure a **stable branch-specific Vercel Preview alias** or an **approved custom staging domain** mapped to the staging branch, and list that exact HTTPS origin in `CORS_ORIGINS` (never `*` or broad wildcard regexes).
+  - Legacy `CHROMA_*` variables are not required; the active vector store in `backend/requirements.txt` and `backend/config.py` is `supabase_pgvector`.
+- **Fail-closed Vercel Preview guard ([`src/config/previewIsolation.ts`](../src/config/previewIsolation.ts), [`vite.config.ts`](../vite.config.ts)):**
+  - When `VERCEL_ENV=preview` (or `VITE_VERCEL_ENV=preview`), builds and runtime startup require explicit, valid bare HTTPS origins (no paths other than `/`, no query strings, no fragments, no embedded credentials, no HTTP, no localhost) for:
+    - `VITE_API_BASE_URL`
+    - `VITE_SUPABASE_URL` (`*.supabase.co`)
+    - `VITE_SUPABASE_ANON_KEY` (public anon/publishable key only — rejects `sb_secret_...`, legacy `service_role` JWTs, and unreadable three-segment JWT payloads without echoing key values)
+    - `VITE_PREVIEW_ALLOWED_API_ORIGINS` (comma-separated explicit allowlist of approved staging API origins; missing/empty fails closed and production origins are rejected)
+    - `VITE_PREVIEW_ALLOWED_SUPABASE_URLS` (comma-separated explicit allowlist of approved staging Supabase project origins; missing/empty fails closed and production refs are rejected)
+  - Any target absent from its corresponding allowlist, any known production backend hostname, and any known production Supabase project ref are rejected.
+  - Preview builds never fall back to the production backend URL. Local development (`DEV` proxy `/backend`) and Production behavior remain unchanged.
+- **Missing prerequisites & cost notes before live staging rollout:**
+  - Provision/confirm a dedicated non-production Neo4j instance with TLS and restricted credentials.
+  - Create the `researchgraph-ai-staging-env` group and `researchgraph-ai-staging` service manually in Render, and set branch-scoped Preview vars in Vercel (production Render/Vercel settings stay untouched).
+  - Provision/verify synthetic User A and User B accounts on the non-production Supabase project; preserve existing data (no resets or blanket cleanup).
+  - Cost implications depend on your account plans: a second Render Web Service (`plan: free` sleeps when idle), a dedicated Neo4j staging instance, Gemini embedding/LLM quota consumption for synthetic test PDFs, and existing Supabase/Vercel Preview usage limits.

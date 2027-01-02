@@ -569,13 +569,18 @@ def test_readiness_unavailable_and_misconfigured_dependencies(monkeypatch, tmp_p
     assert res_no_neo.json()["status"] == "ready"
     assert res_no_neo.json()["services"]["neo4j"]["required"] is False
 
-    # 7. Missing CORS_ORIGINS or localhost in production fails configuration validation cleanly
+    # 7. Missing CORS_ORIGINS or localhost in production/staging fails configuration validation cleanly
     monkeypatch.delenv("CORS_ORIGINS", raising=False)
     with pytest.raises(config.ConfigurationError, match="CORS_ORIGINS"):
         config.validate_runtime_configuration()
     monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
     with pytest.raises(config.ConfigurationError, match="Localhost"):
         config.validate_runtime_configuration()
+    monkeypatch.setenv("APP_ENV", "staging")
+    for local_origin in ("http://localhost:5173", "http://127.0.0.1:5173", "http://[::1]:5173"):
+        monkeypatch.setenv("CORS_ORIGINS", local_origin)
+        with pytest.raises(config.ConfigurationError, match="Localhost"):
+            config.validate_runtime_configuration()
 
 
 def test_explicit_ai_smoke_endpoint_is_gated_and_validates_providers():
