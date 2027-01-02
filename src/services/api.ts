@@ -636,6 +636,38 @@ export const appendResearchMessage = (id: string, input: Partial<ResearchChatMes
 export const askResearchSession = (id: string, question: string, signal?: AbortSignal) => backendRequest<{
   session: ResearchChatSession; user_message: ResearchChatMessage; assistant_message: ResearchChatMessage; response: RagResponse;
 }>(`/api/research/sessions/${encodeURIComponent(id)}/ask`, { method: 'POST', body: JSON.stringify({ question }), signal });
+export interface ResearcherProfile {
+  owner_id: string;
+  full_name: string;
+  role_title: string;
+  affiliation: string;
+  bio: string;
+  orcid: string;
+  scholar_url: string;
+  visibility: 'public' | 'private';
+  research_fields: string[];
+  persisted: boolean;
+  updated_at: string | null;
+}
+
+export const getResearcherProfile = (signal?: AbortSignal) =>
+  backendRequest<ResearcherProfile>('/api/profile', { signal });
+
+export const saveResearcherProfile = (input: {
+  full_name: string;
+  role_title: string;
+  affiliation: string;
+  bio: string;
+  orcid: string;
+  scholar_url: string;
+  visibility: 'public' | 'private';
+  research_fields: string[];
+}) =>
+  backendRequest<ResearcherProfile>('/api/profile', {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+
 export const listActivityEvents = (params: { limit?: number; cursor?: string; category?: string; search?: string; from?: string; to?: string } = {}, signal?: AbortSignal) => {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => { if (value) query.set(key, String(value)); });

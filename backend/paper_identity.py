@@ -228,6 +228,21 @@ class WorkspaceChatMessageRecord:
     created_at: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ResearcherProfileRecord:
+    owner_id: uuid.UUID
+    full_name: str = ""
+    role_title: str = ""
+    affiliation: str = ""
+    bio: str = ""
+    orcid: str = ""
+    scholar_url: str = ""
+    visibility: Literal["public", "private"] = "private"
+    research_fields: tuple[str, ...] = ()
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
 def _supabase_rpc_config() -> tuple[str, str]:
     raw_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     parsed = urlparse(raw_url)
@@ -767,6 +782,140 @@ def delete_research_activity(caller: AuthenticatedCaller, event_id: str | None =
     rows = _postgrest_request("DELETE", project_url=project_url, publishable_key=key, access_token=token,
         resource="research_activity_events", params=params, prefer="return=representation")
     return len(rows)
+
+
+_ORCID_PATTERN = re.compile(r"^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$", re.IGNORECASE)
+
+
+def _normalize_profile_orcid(raw_orcid: str) -> str:
+    cleaned = raw_orcid.strip()
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"^https?://orcid\.org/", "", cleaned, flags=re.IGNORECASE).strip()
+    if not _ORCID_PATTERN.fullmatch(cleaned):
+        raise IdentityValidationError("ORCID must match format 0000-0000-0000-0000.")
+    return cleaned.upper()
+
+
+def _normalize_profile_scholar_url(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise IdentityValidationError("Google Scholar profile URL must be a valid https:// URL.")
+    has_scheme = bool(re.match(r"^[a-z][a-z0-9+.-]*:", cleaned, re.IGNORECASE))
+    candidate = cleaned if has_scheme else f"https://{cleaned}"
+    parsed = urlparse(candidate)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or "." not in parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        raise IdentityValidationError("Google Scholar profile URL must be a valid https:// URL.")
+    if len(candidate) > 300:
+        raise IdentityValidationError("Google Scholar profile URL must be at most 300 characters.")
+    return candidate
+
+
+def _normalize_profile_fields(raw_fields: Sequence[str] | None) -> list[str]:
+    if raw_fields is None:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_fields:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.split()).strip()[:48]
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+        if len(result) >= 12:
+            break
+    return result
+
+
+def _row_to_researcher_profile(row: dict[str, Any]) -> ResearcherProfileRecord:
+    raw_fields = row.get("research_fields")
+    fields = tuple(str(item).strip() for item in raw_fields if isinstance(item, str) and item.strip()) if isinstance(raw_fields, list) else ()
+    raw_vis = str(row.get("visibility") or "private").strip().lower()
+    visibility: Literal["public", "private"] = "public" if raw_vis == "public" else "private"
+    return ResearcherProfileRecord(
+        owner_id=uuid.UUID(normalize_uuid(str(row.get("owner_id") or ""))),
+        full_name=str(row.get("full_name") or ""),
+        role_title=str(row.get("role_title") or ""),
+        affiliation=str(row.get("affiliation") or ""),
+        bio=str(row.get("bio") or ""),
+        orcid=str(row.get("orcid") or ""),
+        scholar_url=str(row.get("scholar_url") or ""),
+        visibility=visibility,
+        research_fields=fields,
+        created_at=row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+        updated_at=row.get("updated_at") if isinstance(row.get("updated_at"), str) else None,
+    )
+
+
+def get_researcher_profile(caller: AuthenticatedCaller) -> ResearcherProfileRecord | None:
+    """Return the caller-owned researcher profile row from Supabase, or None if not yet created."""
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    rows = _postgrest_get(
+        project_url=project_url,
+        publishable_key=key,
+        access_token=token,
+        resource="researcher_profiles",
+        params={"select": "*", "owner_id": f"eq.{caller_uuid}", "limit": "1"},
+    )
+    if not rows:
+        return None
+    return _row_to_researcher_profile(rows[0])
+
+
+def upsert_researcher_profile(
+    caller: AuthenticatedCaller,
+    *,
+    full_name: str,
+    role_title: str = "",
+    affiliation: str = "",
+    bio: str = "",
+    orcid: str = "",
+    scholar_url: str = "",
+    visibility: Literal["public", "private"] = "private",
+    research_fields: Sequence[str] = (),
+) -> ResearcherProfileRecord:
+    """Validate and upsert the caller's own researcher profile under Supabase RLS."""
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    clean_vis: Literal["public", "private"] = "public" if visibility == "public" else "private"
+    payload: dict[str, Any] = {
+        "owner_id": caller_uuid,
+        "full_name": full_name.strip()[:120],
+        "role_title": role_title.strip()[:160],
+        "affiliation": affiliation.strip()[:200],
+        "bio": bio.strip()[:1000],
+        "orcid": _normalize_profile_orcid(orcid),
+        "scholar_url": _normalize_profile_scholar_url(scholar_url),
+        "visibility": clean_vis,
+        "research_fields": _normalize_profile_fields(research_fields),
+    }
+    rows = _postgrest_request(
+        "POST",
+        project_url=project_url,
+        publishable_key=key,
+        access_token=token,
+        resource="researcher_profiles",
+        params={"select": "*", "on_conflict": "owner_id"},
+        json_body=payload,
+        prefer="return=representation,resolution=merge-duplicates",
+    )
+    if not rows:
+        raise PaperIdentityError("Researcher profile could not be saved.")
+    return _row_to_researcher_profile(rows[0])
 
 
 def lookup_paper_ids_by_identifiers(

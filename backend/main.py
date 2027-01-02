@@ -83,6 +83,7 @@ try:
         get_identifiers_for_paper,
         get_owned_paper,
         get_owned_workspace,
+        get_researcher_profile,
         get_research_chat_session,
         get_workflow_deliverable,
         get_workspace_folder,
@@ -114,6 +115,7 @@ try:
         update_workspace_chat_session,
         update_workspace_milestone,
         update_workspace_paper_state,
+        upsert_researcher_profile,
     )
 except ImportError:  # Supports Render's backend-root execution: uvicorn main:app
     from paper_identity import (
@@ -144,6 +146,7 @@ except ImportError:  # Supports Render's backend-root execution: uvicorn main:ap
         get_identifiers_for_paper,
         get_owned_paper,
         get_owned_workspace,
+        get_researcher_profile,
         get_research_chat_session,
         get_workflow_deliverable,
         get_workspace_folder,
@@ -175,6 +178,7 @@ except ImportError:  # Supports Render's backend-root execution: uvicorn main:ap
         update_workspace_chat_session,
         update_workspace_milestone,
         update_workspace_paper_state,
+        upsert_researcher_profile,
     )
 
 try:
@@ -3029,6 +3033,86 @@ def research_session_ask(session_id: str, request: ResearchAskRequest, caller: A
         updated = mutate_research_chat_session(caller, session_id=session_id, values={"title":request.question[:64]})
         session = updated or session
     return {"session":session, "user_message":user_message, "assistant_message":assistant, "response":response}
+
+
+class ResearcherProfileUpdateRequest(BaseModel):
+    full_name: str = Field(default="", max_length=120)
+    role_title: str = Field(default="", max_length=160)
+    affiliation: str = Field(default="", max_length=200)
+    bio: str = Field(default="", max_length=1000)
+    orcid: str = Field(default="", max_length=64)
+    scholar_url: str = Field(default="", max_length=300)
+    visibility: Literal["public", "private"] = "private"
+    research_fields: list[str] = Field(default_factory=list, max_length=12)
+
+
+@app.get("/api/profile")
+def researcher_profile_get(caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    try:
+        record = get_researcher_profile(caller)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    if record is None:
+        return {
+            "owner_id": caller.user_id,
+            "full_name": "",
+            "role_title": "",
+            "affiliation": "",
+            "bio": "",
+            "orcid": "",
+            "scholar_url": "",
+            "visibility": "private",
+            "research_fields": [],
+            "persisted": False,
+            "updated_at": None,
+        }
+    return {
+        "owner_id": str(record.owner_id),
+        "full_name": record.full_name,
+        "role_title": record.role_title,
+        "affiliation": record.affiliation,
+        "bio": record.bio,
+        "orcid": record.orcid,
+        "scholar_url": record.scholar_url,
+        "visibility": record.visibility,
+        "research_fields": list(record.research_fields),
+        "persisted": True,
+        "updated_at": record.updated_at,
+    }
+
+
+@app.patch("/api/profile")
+def researcher_profile_update(
+    request: ResearcherProfileUpdateRequest,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    try:
+        record = upsert_researcher_profile(
+            caller,
+            full_name=request.full_name,
+            role_title=request.role_title,
+            affiliation=request.affiliation,
+            bio=request.bio,
+            orcid=request.orcid,
+            scholar_url=request.scholar_url,
+            visibility=request.visibility,
+            research_fields=request.research_fields,
+        )
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {
+        "owner_id": str(record.owner_id),
+        "full_name": record.full_name,
+        "role_title": record.role_title,
+        "affiliation": record.affiliation,
+        "bio": record.bio,
+        "orcid": record.orcid,
+        "scholar_url": record.scholar_url,
+        "visibility": record.visibility,
+        "research_fields": list(record.research_fields),
+        "persisted": True,
+        "updated_at": record.updated_at,
+    }
 
 
 @app.get("/api/activity/events")
