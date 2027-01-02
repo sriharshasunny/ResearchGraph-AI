@@ -4,7 +4,8 @@ import type { BirdAnchors } from './birdBehaviorController';
 export type UfoState = 'hidden' | 'entering' | 'cruising' | 'exiting';
 
 export const UFO_CONFIG = {
-  scale: 0.24,
+  // Exact scale matching the classic 9880fdb saucer hull radius (1.66 * 0.115 ≈ 0.19)
+  scale: 0.115,
   maxDt: 0.045,
   /** Calm, steady cruising speed matching the bird's graceful pace. */
   cruiseSpeed: 0.68,
@@ -135,9 +136,13 @@ export class UfoBehaviorController {
     const fgHalfH = anchors.viewH * depthRatio;
     const gX = anchors.globePos.x || 0.95;
     const globeLeftFg = (gX - anchors.globeRadius) * depthRatio;
-    const maxRightX = THREE.MathUtils.clamp(globeLeftFg - 0.36, -fgHalfW * 0.15, fgHalfW * 0.34);
-    const minLeftX = -fgHalfW * 0.88;
-    const minY = -fgHalfH * 0.28;
+    // Stay strictly in the open right-center mountain sky corridor so left content stays unobstructed.
+    const rawMinLeft = (anchors.contentRightX ?? -fgHalfW * 0.10) + 0.18;
+    const rawMaxRight = globeLeftFg - 0.20;
+    const hasDesktopCorridor = rawMaxRight - rawMinLeft >= 0.42;
+    const minLeftX = hasDesktopCorridor ? rawMinLeft : -fgHalfW * 0.60;
+    const maxRightX = hasDesktopCorridor ? rawMaxRight : fgHalfW * 0.60;
+    const minY = -fgHalfH * 0.24;
     const maxY = fgHalfH * 0.84;
     return { fgHalfW, fgHalfH, minLeftX, maxRightX, minY, maxY };
   }

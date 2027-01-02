@@ -1176,95 +1176,190 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const impactBeacon = spr(glowT, 0x38bdf8, 0.08, 0, spinGroup);
 
     // ─────────────────────────────────────────────────────────────
-    // 3B. SLEEK 3D RESEARCH UFO (ALTERNATES WITH THE BIRD IN THE SKY)
+    // 3B. CLASSIC HIGH-FIDELITY HERO UFO (RESTORED FROM 9880fdb)
     // ─────────────────────────────────────────────────────────────
+    const ufoPT = (() => {
+      const c = mkc(512, 64), x = c.getContext('2d')!;
+      x.fillStyle = '#808080'; x.fillRect(0, 0, 512, 64);
+      x.strokeStyle = '#303030'; x.lineWidth = 2;
+      for (let i = 0; i <= 16; i++) {
+        x.beginPath(); x.moveTo(i * 32, 0); x.lineTo(i * 32, 64); x.stroke();
+      }
+      const t = tex(c);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.repeat.set(3, 2);
+      return t;
+    })();
+
+    const ufoHT = (() => {
+      const c = mkc(512, 128), x = c.getContext('2d')!;
+      const g = x.createLinearGradient(0, 0, 0, 128);
+      g.addColorStop(0, '#8e9bb4'); g.addColorStop(0.5, '#c3ccdc'); g.addColorStop(1, '#7f8aa2');
+      x.fillStyle = g; x.fillRect(0, 0, 512, 128);
+      for (let i = 0; i < 16; i++) {
+        if (i % 3 === 0) { x.fillStyle = 'rgba(40,60,100,0.18)'; x.fillRect(i * 32, 0, 32, 128); }
+        x.fillStyle = 'rgba(20,30,50,0.5)'; x.fillRect(i * 32, 0, 1.5, 128);
+      }
+      const t = tex(c);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      return t;
+    })();
+
+    const ufoWT = (() => {
+      const c = mkc(512, 32), x = c.getContext('2d')!;
+      x.fillStyle = '#000'; x.fillRect(0, 0, 512, 32);
+      for (let i = 0; i < 32; i++) {
+        x.fillStyle = i % 5 === 0 ? '#ffc86a' : '#8fe8ff';
+        x.fillRect(i * 16 + 3, 10, 10, 12);
+      }
+      const t = tex(c);
+      t.wrapS = THREE.RepeatWrapping;
+      return t;
+    })();
+
     const ufoRoot = new THREE.Group();
     ufoRoot.rotation.order = 'YXZ';
     ufoRoot.visible = false;
+    const ufoModel = new THREE.Group();
+    ufoRoot.add(ufoModel);
 
-    const ufoHullProfile = [
-      new THREE.Vector2(0.0, -0.14),
-      new THREE.Vector2(0.24, -0.13),
-      new THREE.Vector2(0.46, -0.07),
-      new THREE.Vector2(0.68, -0.01),
-      new THREE.Vector2(0.74, 0.025),
-      new THREE.Vector2(0.64, 0.06),
-      new THREE.Vector2(0.40, 0.115),
-      new THREE.Vector2(0.26, 0.13),
-      new THREE.Vector2(0.0, 0.135),
-    ];
-    const ufoHullGeo = new THREE.LatheGeometry(ufoHullProfile, 36);
-    const ufoHullMat = new THREE.MeshStandardMaterial({
-      color: 0x334155,
-      metalness: 0.78,
-      roughness: 0.28,
-      emissive: 0x0f172a,
-      emissiveIntensity: 0.35,
-    });
-    ufoRoot.add(new THREE.Mesh(ufoHullGeo, ufoHullMat));
+    const ufoGeosToDispose: THREE.BufferGeometry[] = [];
+    const ufoMatsToDispose: THREE.Material[] = [];
+    const trackUfoGeo = <T extends THREE.BufferGeometry>(g: T): T => { ufoGeosToDispose.push(g); return g; };
+    const trackUfoMat = <T extends THREE.Material>(m: T): T => { ufoMatsToDispose.push(m); return m; };
 
-    const ufoRimGeo = new THREE.TorusGeometry(0.66, 0.022, 10, 40);
-    ufoRimGeo.rotateX(Math.PI / 2);
-    const ufoRimMat = new THREE.MeshStandardMaterial({
-      color: 0x94a3b8,
-      metalness: 0.85,
-      roughness: 0.22,
-      emissive: 0x1e3a8a,
-      emissiveIntensity: 0.45,
-    });
-    ufoRoot.add(new THREE.Mesh(ufoRimGeo, ufoRimMat));
+    const ufoHullMat = trackUfoMat(new THREE.MeshStandardMaterial({
+      map: ufoHT, color: 0xe6ecf6, metalness: 0.72, roughness: 0.3, bumpMap: ufoPT, bumpScale: 0.5, side: THREE.DoubleSide
+    }));
+    const ufoDarkMat = trackUfoMat(new THREE.MeshStandardMaterial({ color: 0x2a3042, metalness: 0.9, roughness: 0.4 }));
+    const ufoGmMat = (c: number) => trackUfoMat(new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide }));
 
-    const ufoDomeGeo = new THREE.SphereGeometry(0.28, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.52);
-    const ufoDomeMat = new THREE.MeshStandardMaterial({
-      color: 0x7dd3fc,
-      metalness: 0.15,
-      roughness: 0.12,
-      emissive: 0x0ea5e9,
-      emissiveIntensity: 0.65,
-      transparent: true,
-      opacity: 0.78,
-    });
-    const ufoDome = new THREE.Mesh(ufoDomeGeo, ufoDomeMat);
-    ufoDome.scale.set(1.0, 0.72, 1.0);
-    ufoDome.position.set(0, 0.10, 0);
-    ufoRoot.add(ufoDome);
+    const ufoHullGeo = trackUfoGeo(new THREE.LatheGeometry([
+      [0, -0.45], [0.34, -0.43], [0.5, -0.37], [0.9, -0.3], [1.3, -0.19],
+      [1.55, -0.09], [1.66, 0], [1.55, 0.08], [1.3, 0.15], [0.95, 0.22],
+      [0.7, 0.29], [0.52, 0.33], [0, 0.34]
+    ].map(q => new THREE.Vector2(q[0], q[1])), 64));
+    ufoModel.add(new THREE.Mesh(ufoHullGeo, ufoHullMat));
 
-    const ufoCoreGeo = new THREE.SphereGeometry(0.11, 16, 12);
-    const ufoCoreMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
-    const ufoCore = new THREE.Mesh(ufoCoreGeo, ufoCoreMat);
-    ufoCore.position.set(0, 0.145, 0);
-    ufoRoot.add(ufoCore);
-
-    const ufoRingGroup = new THREE.Group();
-    const ufoLightGeo = new THREE.SphereGeometry(0.036, 10, 8);
-    const ufoLightColors = [0x38bdf8, 0xa855f7, 0x22d3ee, 0xfbbf24];
-    const ufoLightMats: THREE.MeshBasicMaterial[] = ufoLightColors.map(
-      col => new THREE.MeshBasicMaterial({ color: col })
+    const ufoBand = new THREE.Mesh(
+      trackUfoGeo(new THREE.CylinderGeometry(1.67, 1.67, 0.13, 48, 1, true)),
+      trackUfoMat(new THREE.MeshStandardMaterial({
+        color: 0x10151f, emissive: 0xffffff, emissiveMap: ufoWT, emissiveIntensity: 1.6, metalness: 0.6, roughness: 0.4, side: THREE.DoubleSide
+      }))
     );
-    const UFO_LIGHT_COUNT = 10;
-    for (let li = 0; li < UFO_LIGHT_COUNT; li++) {
-      const ang = (li / UFO_LIGHT_COUNT) * Math.PI * 2;
-      const bulb = new THREE.Mesh(ufoLightGeo, ufoLightMats[li % ufoLightMats.length]);
-      bulb.position.set(Math.cos(ang) * 0.58, 0.015, Math.sin(ang) * 0.58);
-      ufoRingGroup.add(bulb);
-    }
-    ufoRoot.add(ufoRingGroup);
+    ufoModel.add(ufoBand);
 
-    const ufoBottomGlowMat = new THREE.SpriteMaterial({
+    const ufoCollar = new THREE.Mesh(trackUfoGeo(new THREE.TorusGeometry(0.68, 0.045, 10, 48)), ufoDarkMat);
+    ufoCollar.rotation.x = Math.PI / 2;
+    ufoCollar.position.y = 0.3;
+    ufoModel.add(ufoCollar);
+
+    const ufoAccMat = ufoGmMat(0x66e8ff);
+    const ufoAcc = new THREE.Mesh(trackUfoGeo(new THREE.TorusGeometry(1.64, 0.018, 8, 96)), ufoAccMat);
+    ufoAcc.rotation.x = Math.PI / 2;
+    ufoAcc.position.y = 0.075;
+    ufoModel.add(ufoAcc);
+
+    const ufoVentGeo = trackUfoGeo(new THREE.BoxGeometry(0.2, 0.03, 0.07));
+    const ufoSlitGeo = trackUfoGeo(new THREE.BoxGeometry(0.16, 0.012, 0.025));
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      const v = new THREE.Mesh(ufoVentGeo, ufoDarkMat);
+      const s = new THREE.Mesh(ufoSlitGeo, ufoAccMat);
+      v.position.set(Math.cos(a) * 1.12, 0.2, Math.sin(a) * 1.12);
+      v.rotation.y = -a;
+      s.position.set(Math.cos(a) * 1.12, 0.218, Math.sin(a) * 1.12);
+      s.rotation.y = -a;
+      ufoModel.add(v, s);
+    }
+
+    const ufoDome = new THREE.Mesh(
+      trackUfoGeo(new THREE.SphereGeometry(0.64, 36, 20, 0, Math.PI * 2, 0, Math.PI / 2)),
+      trackUfoMat(new THREE.MeshPhysicalMaterial({
+        color: 0x9fd8ff, metalness: 0, roughness: 0.03, transparent: true, opacity: 0.45, clearcoat: 1, emissive: 0x0a3a66, emissiveIntensity: 0.5, side: THREE.DoubleSide
+      }))
+    );
+    ufoDome.position.y = 0.3;
+    ufoDome.scale.y = 0.85;
+    ufoModel.add(ufoDome);
+
+    const alienMat = trackUfoMat(new THREE.MeshStandardMaterial({ color: 0x6f8a78, roughness: 0.6 }));
+    const alienHead = new THREE.Mesh(trackUfoGeo(new THREE.SphereGeometry(0.075, 12, 10)), alienMat);
+    alienHead.scale.set(1, 1.35, 1);
+    alienHead.position.set(0, 0.62, 0);
+    ufoModel.add(alienHead);
+
+    const alienBody = new THREE.Mesh(trackUfoGeo(new THREE.ConeGeometry(0.1, 0.26, 10)), alienMat);
+    alienBody.position.set(0, 0.42, 0);
+    ufoModel.add(alienBody);
+
+    const alienEyeGeo = trackUfoGeo(new THREE.SphereGeometry(0.02, 8, 6));
+    const alienEyeMat = ufoGmMat(0x000000);
+    [-1, 1].forEach(s => {
+      const eye = new THREE.Mesh(alienEyeGeo, alienEyeMat);
+      eye.position.set(s * 0.035, 0.64, 0.06);
+      ufoModel.add(eye);
+    });
+
+    const consoleMesh = new THREE.Mesh(
+      trackUfoGeo(new THREE.CylinderGeometry(0.3, 0.34, 0.04, 18)),
+      trackUfoMat(new THREE.MeshStandardMaterial({ color: 0x1a3a5a, emissive: 0x2a8acf, emissiveIntensity: 0.5 }))
+    );
+    consoleMesh.position.y = 0.34;
+    ufoModel.add(consoleMesh);
+
+    const ufoAnt = new THREE.Mesh(trackUfoGeo(new THREE.CylinderGeometry(0.012, 0.02, 0.4, 8)), ufoDarkMat);
+    ufoAnt.position.y = 1.04;
+    ufoModel.add(ufoAnt);
+    const ufoTipMat = trackUfoMat(new THREE.MeshBasicMaterial({ color: 0xff5a5a }));
+    const ufoTip = new THREE.Mesh(trackUfoGeo(new THREE.SphereGeometry(0.04, 10, 8)), ufoTipMat);
+    ufoTip.position.y = 1.24;
+    ufoModel.add(ufoTip);
+
+    const ufoEm = new THREE.Mesh(trackUfoGeo(new THREE.CircleGeometry(0.34, 32)), ufoGmMat(0x7ff0ff));
+    ufoEm.rotation.x = Math.PI / 2;
+    ufoEm.position.y = -0.455;
+    ufoModel.add(ufoEm);
+
+    const ufoBottomGlowMat = trackUfoMat(new THREE.SpriteMaterial({
       map: glowT,
-      color: 0x38bdf8,
+      color: 0x44ddff,
       transparent: true,
       opacity: 0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-    });
+    }));
     const ufoBottomGlow = new THREE.Sprite(ufoBottomGlowMat);
-    ufoBottomGlow.scale.set(1.55, 0.92, 1);
-    ufoBottomGlow.position.set(0, -0.18, 0);
-    ufoRoot.add(ufoBottomGlow);
+    ufoBottomGlow.scale.set(2.6, 2.6, 1);
+    ufoBottomGlow.position.y = -0.55;
+    ufoModel.add(ufoBottomGlow);
+
+    const ufoRingGroup = new THREE.Group();
+    const ufoLrGeo = trackUfoGeo(new THREE.SphereGeometry(0.045, 8, 8));
+    const ufoLrAmberMat = ufoGmMat(0xffc86a);
+    const ufoLrCyanMat = ufoGmMat(0x66f0ff);
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2;
+      const l = new THREE.Mesh(ufoLrGeo, i % 2 ? ufoLrAmberMat : ufoLrCyanMat);
+      l.position.set(Math.cos(a) * 1.1, -0.36, Math.sin(a) * 1.1);
+      ufoRingGroup.add(l);
+    }
+    ufoModel.add(ufoRingGroup);
+
+    const ufoLr2Group = new THREE.Group();
+    const ufoLr2Geo = trackUfoGeo(new THREE.SphereGeometry(0.03, 8, 8));
+    const ufoLr2CoralMat = ufoGmMat(0xff9a5a);
+    const ufoLr2AquaMat = ufoGmMat(0x9fe8ff);
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      const l = new THREE.Mesh(ufoLr2Geo, i % 2 ? ufoLr2CoralMat : ufoLr2AquaMat);
+      l.position.set(Math.cos(a) * 1.3, 0.17, Math.sin(a) * 1.3);
+      ufoLr2Group.add(l);
+    }
+    ufoModel.add(ufoLr2Group);
 
     const ufoFadeMaterials: Array<{
-      mat: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+      mat: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial | THREE.MeshPhysicalMaterial;
       baseColor: THREE.Color;
       baseOpacity: number;
       baseEmissiveIntensity?: number;
@@ -1273,12 +1368,19 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     ufoRoot.traverse(obj => {
       if (obj instanceof THREE.Mesh && obj.material instanceof THREE.Material && !seenUfoMats.has(obj.material)) {
         seenUfoMats.add(obj.material);
-        if (obj.material instanceof THREE.MeshStandardMaterial || obj.material instanceof THREE.MeshBasicMaterial) {
+        if (
+          obj.material instanceof THREE.MeshStandardMaterial ||
+          obj.material instanceof THREE.MeshBasicMaterial ||
+          obj.material instanceof THREE.MeshPhysicalMaterial
+        ) {
           ufoFadeMaterials.push({
             mat: obj.material,
             baseColor: obj.material.color.clone(),
             baseOpacity: obj.material.opacity,
-            baseEmissiveIntensity: obj.material instanceof THREE.MeshStandardMaterial ? obj.material.emissiveIntensity : undefined,
+            baseEmissiveIntensity:
+              obj.material instanceof THREE.MeshStandardMaterial || obj.material instanceof THREE.MeshPhysicalMaterial
+                ? obj.material.emissiveIntensity
+                : undefined,
           });
         }
       }
@@ -1514,11 +1616,17 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           const barTopY = (sEl ? sEl.getBoundingClientRect().top : r.top) - cRect.top;
           screenToWorld(r.left - cRect.left + r.width * 0.5, barTopY, SKY_Z, tmpPerchOut);
           birdAnchors.skyBaselineY = tmpPerchOut.y + 0.08;
+          // Exact right edge of the left-side hero content column so bird & UFO stay clear of headline/search/chips
+          const contentRightPx = (sEl ? sEl.getBoundingClientRect().right : r.right) - cRect.left;
+          screenToWorld(contentRightPx, barTopY, SKY_Z, tmpPerchOut);
+          birdAnchors.contentRightX = tmpPerchOut.x;
         } else {
           birdAnchors.skyBaselineY = -vhCurr * 0.04;
+          birdAnchors.contentRightX = undefined;
         }
       } else {
         birdAnchors.skyBaselineY = -vhCurr * 0.04;
+        birdAnchors.contentRightX = undefined;
       }
 
       const gX = masterGlobe.position.x || 0.85;
@@ -1692,15 +1800,26 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       ufoRoot.scale.setScalar(UFO_CONFIG.scale * ufoPose.scaleFactor);
       ufoRoot.visible = ufoPose.visibility > 0.015;
       ufoRingGroup.rotation.y = ufoPose.ringAngle;
-      ufoBottomGlowMat.opacity = ufoPose.visibility * ufoPose.glowStrength * 0.42;
+      ufoLr2Group.rotation.y = -ufoPose.ringAngle * 0.72;
+      ufoWT.offset.x = (elapsed * 0.14) % 1;
+      ufoTipMat.opacity = (0.35 + 0.65 * (Math.sin(elapsed * 5.2) * 0.5 + 0.5)) * ufoPose.visibility;
+      ufoBottomGlowMat.opacity = ufoPose.visibility * ufoPose.glowStrength * 0.55;
       for (let ui = 0; ui < ufoFadeMaterials.length; ui++) {
         const entry = ufoFadeMaterials[ui];
+        if (entry.mat === ufoTipMat) {
+          entry.mat.transparent = true;
+          entry.mat.depthWrite = false;
+          continue;
+        }
         const targetOp = entry.baseOpacity * ufoPose.visibility;
         entry.mat.transparent = targetOp < 0.99;
         entry.mat.opacity = targetOp;
         entry.mat.depthWrite = targetOp >= 0.99;
         entry.mat.color.copy(entry.baseColor).lerp(MOUNTAIN_MIST_COLOR, ufoPose.mistBlend * 0.65);
-        if (entry.baseEmissiveIntensity !== undefined && entry.mat instanceof THREE.MeshStandardMaterial) {
+        if (
+          entry.baseEmissiveIntensity !== undefined &&
+          (entry.mat instanceof THREE.MeshStandardMaterial || entry.mat instanceof THREE.MeshPhysicalMaterial)
+        ) {
           entry.mat.emissiveIntensity = entry.baseEmissiveIntensity * ufoPose.visibility;
         }
       }
@@ -2015,17 +2134,11 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       mLeg.dispose();
       eyelidGeo.dispose();
       eyelidMat.dispose();
-      ufoHullGeo.dispose();
-      ufoHullMat.dispose();
-      ufoRimGeo.dispose();
-      ufoRimMat.dispose();
-      ufoDomeGeo.dispose();
-      ufoDomeMat.dispose();
-      ufoCoreGeo.dispose();
-      ufoCoreMat.dispose();
-      ufoLightGeo.dispose();
-      ufoLightMats.forEach(m => m.dispose());
-      ufoBottomGlowMat.dispose();
+      ufoPT.dispose();
+      ufoHT.dispose();
+      ufoWT.dispose();
+      ufoGeosToDispose.forEach(g => g.dispose());
+      ufoMatsToDispose.forEach(m => m.dispose());
       ufoTrailGeo.dispose();
       ufoTrailMat.dispose();
       paperHaloMat.dispose();

@@ -67,6 +67,8 @@ export interface BirdAnchors {
   /** Visible sky bounds in world units (at z = 0). */
   viewW: number;
   viewH: number;
+  /** World-space X right edge of the left-side hero content column (foregroundZ plane). */
+  contentRightX?: number;
   /** Default glowing paper pickup spot in open misty mountain sky. */
   paperPickup: THREE.Vector3;
   /** Throw vantage point cleanly facing the globe. */
@@ -298,10 +300,14 @@ export class BirdBehaviorController {
     const fgHalfH = anchors.viewH * depthRatio;
     const gX = anchors.globePos.x || 0.95;
     const globeLeftFg = (gX - anchors.globeRadius) * depthRatio;
-    // Stay clearly left of the Earth globe so the bird roams the whole hero instead of hugging Earth
-    const maxRightX = THREE.MathUtils.clamp(globeLeftFg - 0.34, -fgHalfW * 0.15, fgHalfW * 0.34);
-    const minLeftX = -fgHalfW * 0.90;
-    const minY = -fgHalfH * 0.44;
+    // Stay strictly in the open right-center mountain sky corridor:
+    // clear of the left content column (headline/search/chips) and clear of the Earth globe.
+    const rawMinLeft = (anchors.contentRightX ?? -fgHalfW * 0.10) + 0.16;
+    const rawMaxRight = globeLeftFg - 0.18;
+    const hasDesktopCorridor = rawMaxRight - rawMinLeft >= 0.42;
+    const minLeftX = hasDesktopCorridor ? rawMinLeft : -fgHalfW * 0.60;
+    const maxRightX = hasDesktopCorridor ? rawMaxRight : fgHalfW * 0.60;
+    const minY = -fgHalfH * 0.34;
     const maxY = fgHalfH * 0.84;
     return { fgHalfW, fgHalfH, minLeftX, maxRightX, minY, maxY, depthRatio };
   }
