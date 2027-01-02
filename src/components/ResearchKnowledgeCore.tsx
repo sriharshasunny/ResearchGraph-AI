@@ -139,7 +139,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
   const { setActivePage, setSearchQuery } = useApp();
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const svgRef = useRef<SVGSVGElement>(null);
   const globeDragRef = useRef<HTMLDivElement>(null);
 
   const handleAction = useCallback((page: string) => {
@@ -216,17 +215,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
   ];
 
   const [pillPositions, setPillPositions] = useState<
-    Record<string, { x: number; y: number; startX: number; startY: number; ax: number; ay: number }>
+    Record<string, { y: number }>
   >({});
   const [perf] = useState<CorePerfProfile>(detectCorePerfProfile);
-  const [useSvgGlow, setUseSvgGlow] = useState<boolean>(() => perf.useGlowFilter);
-  const svgBeaconRefs = useRef<Record<string, {
-    lineGlow?: SVGLineElement | null;
-    lineMain?: SVGLineElement | null;
-    halo?: SVGCircleElement | null;
-    midDot?: SVGCircleElement | null;
-    coreDot?: SVGCircleElement | null;
-  }>>({});
 
   useEffect(() => {
     const container = containerRef.current;
@@ -1505,7 +1496,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     dragSurface.addEventListener('pointerup', onPointerUp);
     dragSurface.addEventListener('pointercancel', onPointerUp);
 
-    const pillBaseAnchorY: Record<string, number> = {};
     const tmpProj = new THREE.Vector3();
     const tmpBaseGlobePos = new THREE.Vector3();
     const tmpTailOffset = new THREE.Vector3(0, -0.01, -0.06);
@@ -1517,9 +1507,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
       const vw = vh * (W / H);
       if (W >= 1150) {
-        tmpBaseGlobePos.set(0.41 * vw, 0, 0);
+        tmpBaseGlobePos.set(0.49 * vw, 0, 0);
       } else if (W >= 900) {
-        tmpBaseGlobePos.set(0.35 * vw, 0, 0);
+        tmpBaseGlobePos.set(0.42 * vw, 0, 0);
       } else {
         tmpBaseGlobePos.set(0, -vh * 0.28, 0);
       }
@@ -1537,30 +1527,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         globeDragRef.current.style.height = `${(hitR * 2).toFixed(1)}px`;
       }
       const totalPills = pillDefs.length;
-      const nextPos: Record<
-        string,
-        { x: number; y: number; startX: number; startY: number; ax: number; ay: number }
-      > = {};
+      const nextPos: Record<string, { y: number }> = {};
 
       pillDefs.forEach((p, index) => {
         const tSlot = (index - (totalPills - 1) / 2) / ((totalPills - 1) / 2);
-        const stepY = Math.min(50, Math.max(42, (H - 96) / 6));
-        let py = G_Y + tSlot * (3 * stepY);
-        py = THREE.MathUtils.clamp(py, 22, H - 26);
-
-        const rimAngle = tSlot * (Math.PI * 0.31);
-        const ax = G_X + screenGlobeR * Math.cos(rimAngle);
-        const ay = G_Y + screenGlobeR * Math.sin(rimAngle);
-        pillBaseAnchorY[p.id] = ay;
-
-        const baseLineLen = 40;
-        const contourOffset = Math.cos(tSlot * (Math.PI * 0.48)) * 28;
-        let startX = ax + baseLineLen + contourOffset;
-        const maxStartX = W - 180;
-        if (startX > maxStartX) startX = maxStartX;
-        if (startX < ax + 24) startX = ax + 24;
-
-        nextPos[p.id] = { x: startX, y: py, startX, startY: py, ax, ay };
+        const stepY = Math.min(48, Math.max(40, (H - 96) / 6));
+        const py = THREE.MathUtils.clamp(G_Y + tSlot * (3 * stepY), 26, H - 30);
+        nextPos[p.id] = { y: py };
       });
       setPillPositions(nextPos);
     };
@@ -1658,7 +1631,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     let lastNow = performance.now();
     let fpsWinStart = lastNow;
     let fpsFrames = 0;
-    let lastAnchorDeltaPx = 0;
 
     const applyDpr = (nextDpr: number) => {
       const clamped = Math.max(1.0, Math.min(perf.dprCap, nextDpr));
@@ -1717,7 +1689,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         const avgMs = (now - fpsWinStart) / fpsFrames;
         if (avgMs > 22.0 && activeDpr > 1.0) {
           applyDpr(activeDpr - 0.15);
-          if (avgMs > 24) setUseSvgGlow(false);
         }
         fpsWinStart = now;
         fpsFrames = 0;
@@ -1728,10 +1699,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const vw = vh * (W / H);
       const bobY = Math.sin(elapsed * 0.9) * 0.03;
       if (W >= 1150) {
-        masterGlobe.position.x = 0.41 * vw;
+        masterGlobe.position.x = 0.49 * vw;
         masterGlobe.position.y = bobY;
       } else if (W >= 900) {
-        masterGlobe.position.x = 0.35 * vw;
+        masterGlobe.position.x = 0.42 * vw;
         masterGlobe.position.y = bobY;
       } else {
         masterGlobe.position.x = 0;
@@ -1794,10 +1765,11 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         }
       }
 
-      // Apply UFO transform, rotating ring, mist fade & subtle anti-gravity glow
+      // Apply UFO transform with camera-distance compensation so it stays a compact constant size (never balloons when close)
       ufoRoot.position.copy(ufoPose.position);
       ufoRoot.rotation.set(ufoPose.pitch, ufoPose.yaw, ufoPose.bank);
-      ufoRoot.scale.setScalar(UFO_CONFIG.scale * ufoPose.scaleFactor);
+      const ufoDistComp = THREE.MathUtils.clamp((5.2 - ufoPose.position.z) / (5.2 - UFO_CONFIG.foregroundZ), 0.55, 2.2);
+      ufoRoot.scale.setScalar(UFO_CONFIG.scale * ufoDistComp * ufoPose.scaleFactor);
       ufoRoot.visible = ufoPose.visibility > 0.015;
       ufoRingGroup.rotation.y = ufoPose.ringAngle;
       ufoLr2Group.rotation.y = -ufoPose.ringAngle * 0.72;
@@ -1882,7 +1854,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
       birdRoot.position.copy(pose.position);
       birdRoot.rotation.set(pose.pitch, pose.yaw, pose.bank);
-      birdRoot.scale.setScalar(BIRD_SCALE * pose.scaleFactor);
+      // Camera-distance compensation keeps the bird compact when flying close and shrinks naturally only deep in mountains
+      const birdDistComp = THREE.MathUtils.clamp((5.2 - pose.position.z) / (5.2 - BIRD_CONFIG.foregroundZ), 0.55, 2.2);
+      birdRoot.scale.setScalar(BIRD_SCALE * birdDistComp * pose.scaleFactor);
       birdRoot.visible = pose.visibility > 0.015;
 
       // Smoothly blend opacity & atmospheric mist tint as the bird dives deep into / emerges from the mountains
@@ -2088,28 +2062,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         rippleMat2.opacity = 0;
       }
 
-      // ─────────────────────────────────────────────────────────
-      // 6. UPDATE SVG GLOBE RIM ANCHORS WITHOUT REACT RE-RENDERS
-      // ─────────────────────────────────────────────────────────
-      const screenPerWorldY = H / (2 * Math.tan(THREE.MathUtils.degToRad(19)) * 5.2);
-      const anchorDeltaPx = -bobY * screenPerWorldY;
-      if (Math.abs(anchorDeltaPx - lastAnchorDeltaPx) >= 0.45) {
-        lastAnchorDeltaPx = anchorDeltaPx;
-        for (let idx = 0; idx < pillDefs.length; idx++) {
-          const p = pillDefs[idx];
-          const baseY = pillBaseAnchorY[p.id];
-          if (baseY === undefined) continue;
-          const nextAy = (baseY + anchorDeltaPx).toFixed(1);
-          const refs = svgBeaconRefs.current[p.id];
-          if (!refs) continue;
-          if (refs.lineGlow) refs.lineGlow.setAttribute('y2', nextAy);
-          if (refs.lineMain) refs.lineMain.setAttribute('y2', nextAy);
-          if (refs.halo) refs.halo.setAttribute('cy', nextAy);
-          if (refs.midDot) refs.midDot.setAttribute('cy', nextAy);
-          if (refs.coreDot) refs.coreDot.setAttribute('cy', nextAy);
-        }
-      }
-
       renderer.render(scene, camera);
     };
 
@@ -2165,81 +2117,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         aria-hidden="true"
       />
 
-      {/* SVG Connector Lines from HUD Pills to 3D Earth Rim Anchors (Clean, Contoured & Glowing) */}
-      <svg
-        ref={svgRef}
-        className="absolute inset-0 w-full h-full pointer-events-none z-10 overflow-visible"
-      >
-        <defs>
-          <filter id="coreGlow" x="-30%" y="-30%" width="160%" height="160%">
-            <feGaussianBlur stdDeviation="2.5" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
-        </defs>
-        {pillDefs.map(p => {
-          const pos = pillPositions[p.id];
-          if (!pos) return null;
-          if (!svgBeaconRefs.current[p.id]) svgBeaconRefs.current[p.id] = {};
-          const slot = svgBeaconRefs.current[p.id];
-          return (
-            <g key={p.id}>
-              {/* Soft ambient optical glow line */}
-              <line
-                ref={(el) => { slot.lineGlow = el; }}
-                x1={pos.startX}
-                y1={pos.startY}
-                x2={pos.ax}
-                y2={pos.ay}
-                stroke={p.color}
-                strokeWidth="2.8"
-                opacity="0.30"
-                filter={useSvgGlow ? 'url(#coreGlow)' : undefined}
-              />
-              {/* Crisp colored connector line from pill left edge directly to Earth rim beacon */}
-              <line
-                ref={(el) => { slot.lineMain = el; }}
-                x1={pos.startX}
-                y1={pos.startY}
-                x2={pos.ax}
-                y2={pos.ay}
-                stroke={p.color}
-                strokeWidth="1.3"
-                opacity="0.85"
-              />
-              {/* Multi-tier glowing beacon on Earth rim */}
-              <circle
-                ref={(el) => { slot.halo = el; }}
-                cx={pos.ax}
-                cy={pos.ay}
-                r="6.5"
-                fill={p.color}
-                opacity="0.45"
-                filter={useSvgGlow ? 'url(#coreGlow)' : undefined}
-              />
-              <circle
-                ref={(el) => { slot.midDot = el; }}
-                cx={pos.ax}
-                cy={pos.ay}
-                r="3.5"
-                fill={p.color}
-                opacity="0.95"
-              />
-              <circle
-                ref={(el) => { slot.coreDot = el; }}
-                cx={pos.ax}
-                cy={pos.ay}
-                r="1.5"
-                fill="#ffffff"
-              />
-            </g>
-          );
-        })}
-      </svg>
-
-      {/* 7 Neatly Arranged Contoured Interactive Frosted Glass HUD Pills */}
+      {/* 7 Clean, Simple Stacked Frosted-Glass HUD Pills (no radiating lines/dots) */}
       {pillDefs.map(p => {
         const pos = pillPositions[p.id];
         if (!pos) return null;
@@ -2250,22 +2128,20 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
             type="button"
             onClick={p.action}
             style={{
-              left: `${pos.startX}px`,
-              top: `${pos.startY}px`,
+              right: '18px',
+              top: `${pos.y}px`,
               transform: 'translateY(-50%)',
-              borderColor: 'rgba(255, 255, 255, 0.22)',
-              boxShadow: `0 8px 32px rgba(0, 0, 0, 0.36), 0 0 16px ${p.color}18`
             }}
-            className="absolute z-20 flex items-center gap-2 sm:gap-2.5 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-full bg-slate-900/45 dark:bg-[#071328]/55 hover:bg-slate-800/60 dark:hover:bg-[#0c1f44]/75 text-white text-[11px] sm:text-xs font-semibold backdrop-blur-xl transition-all duration-200 hover:scale-105 hover:border-white/40 border cursor-pointer pointer-events-auto whitespace-nowrap group"
+            className="absolute z-20 flex items-center gap-2 px-3 py-1.5 rounded-full border border-white/20 bg-slate-900/45 dark:bg-[#071328]/55 hover:bg-slate-800/65 dark:hover:bg-[#0c1f44]/75 text-white text-[11px] sm:text-xs font-medium backdrop-blur-xl shadow-[0_6px_24px_rgba(0,0,0,0.28)] transition-all duration-200 hover:scale-[1.03] hover:border-white/35 cursor-pointer pointer-events-auto whitespace-nowrap group"
           >
             <Icon
-              className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0 transition-transform group-hover:scale-110"
-              style={{ color: p.color, filter: `drop-shadow(0 0 6px ${p.color})` }}
+              className="w-3.5 h-3.5 flex-shrink-0 transition-transform group-hover:scale-110"
+              style={{ color: p.color }}
             />
-            <span className="leading-none text-white/95 group-hover:text-white font-medium tracking-tight transition-colors">
+            <span className="leading-none text-white/95 group-hover:text-white tracking-tight transition-colors">
               {p.name}
             </span>
-            <span className="text-[9.5px] sm:text-[10px] font-mono px-2 py-0.5 rounded-full font-bold leading-none bg-white/15 text-white/90 border border-white/20 group-hover:bg-white/25 transition-colors shadow-sm">
+            <span className="text-[9.5px] sm:text-[10px] font-mono px-1.5 py-0.5 rounded-full font-semibold leading-none bg-white/12 text-white/90 border border-white/15 group-hover:bg-white/20 transition-colors">
               {p.tag}
             </span>
           </button>

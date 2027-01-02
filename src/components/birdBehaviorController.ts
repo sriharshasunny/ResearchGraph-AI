@@ -23,7 +23,8 @@ export type PaperEvent =
  * with deep misty mountain dives and re-emergence.
  */
 export const BIRD_CONFIG = {
-  scale: 0.178,
+  // Compact balanced foreground scale (distance-compensated in renderer so it never balloons when close)
+  scale: 0.138,
   /** Maximum frame delta (seconds) so tab switches never cause teleporting. */
   maxDt: 0.045,
 

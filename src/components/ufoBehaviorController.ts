@@ -4,15 +4,15 @@ import type { BirdAnchors } from './birdBehaviorController';
 export type UfoState = 'hidden' | 'entering' | 'cruising' | 'exiting';
 
 export const UFO_CONFIG = {
-  // Exact scale matching the classic 9880fdb saucer hull radius (1.66 * 0.115 ≈ 0.19)
-  scale: 0.115,
+  // Compact constant saucer scale (distance-compensated in renderer so it never balloons when close)
+  scale: 0.068,
   maxDt: 0.045,
   /** Calm, steady cruising speed matching the bird's graceful pace. */
   cruiseSpeed: 0.68,
   cruiseDuration: [7.5, 10.5] as const,
   foregroundZ: 1.48,
   deepZ: -3.25,
-  deepScaleFactor: 0.48,
+  deepScaleFactor: 0.62,
 } as const;
 
 export interface UfoPoseOutput {
