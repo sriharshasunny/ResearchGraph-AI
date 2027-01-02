@@ -8,7 +8,7 @@ import { ProtectedRoute } from './components/ProtectedRoute';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { executeLogout } from './features/auth/routeGuard';
-import { buildAppPathForPage, parseAppPageFromPath } from './components/glass/appRouteHelpers';
+import { parseAppPageFromPath, resolveRouteSyncAction } from './components/glass/appRouteHelpers';
 
 const Dashboard = lazy(() => import('./features/dashboard/Dashboard').then((m) => ({ default: m.Dashboard })));
 const ChatPage = lazy(() => import('./features/chat/ChatPage').then((m) => ({ default: m.ChatPage })));
@@ -61,6 +61,7 @@ const MainAppLayout = () => {
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const lastPathRef = useRef(location.pathname);
   const lastPageRef = useRef(activePage);
+  const pendingPathRef = useRef<string | null>(null);
   const scrollByPageRef = useRef<Record<string, number>>({});
   const isRestoringScrollRef = useRef(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
@@ -81,42 +82,23 @@ const MainAppLayout = () => {
 
   // Bidirectional sync between /app/:page URL (browser back/forward/refresh) and AppContext activePage
   useEffect(() => {
-    const urlChanged = location.pathname !== lastPathRef.current;
-    const stateChanged = activePage !== lastPageRef.current;
-    lastPathRef.current = location.pathname;
-    lastPageRef.current = activePage;
+    const result = resolveRouteSyncAction({
+      pathname: location.pathname,
+      activePage,
+      lastPath: lastPathRef.current,
+      lastPage: lastPageRef.current,
+      pendingPath: pendingPathRef.current,
+    });
+    lastPathRef.current = result.nextLastPath;
+    lastPageRef.current = result.nextLastPage;
+    pendingPathRef.current = result.nextPendingPath;
 
-    if (urlChanged) {
-      const targetPage = parseAppPageFromPath(location.pathname);
-      if (targetPage !== activePage) {
-        setActivePage(targetPage);
-      }
-      return;
-    }
-
-    if (stateChanged) {
-      const expectedPath = buildAppPathForPage(activePage);
-      if (location.pathname !== expectedPath) {
-        navigate(expectedPath);
-      }
-      return;
-    }
-
-    // Ensure direct deep links (/app/workspace, /app/details?paper=...) survive parent AppProvider hydration resets
-    const urlPage = parseAppPageFromPath(location.pathname);
-    if (urlPage !== activePage) {
-      setActivePage(urlPage);
+    if (result.action === 'set_page') {
+      setActivePage(result.page);
+    } else if (result.action === 'navigate') {
+      navigate(result.path);
     }
   }, [activePage, location.pathname, navigate, setActivePage, user?.id, workspaceVersion]);
-
-  // Honor direct /app/<subpath> visits on initial mount
-  useEffect(() => {
-    const initialPage = parseAppPageFromPath(window.location.pathname);
-    if (initialPage !== 'dashboard' && initialPage !== activePage) {
-      setActivePage(initialPage);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // Route-aware scroll handling: preserve per-route position on browser Back/Forward (POP), reset on forward page switch
   useEffect(() => {

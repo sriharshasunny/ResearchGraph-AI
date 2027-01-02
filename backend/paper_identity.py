@@ -3094,6 +3094,17 @@ _WORKFLOW_DELIVERABLE_STATUSES = {
     "failed",
 }
 
+_SAFE_WORKFLOW_EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,120}$")
+
+
+def _normalize_workflow_execution_id(raw_value: Any) -> str | None:
+    if not isinstance(raw_value, str):
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned or not _SAFE_WORKFLOW_EXECUTION_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
 
 def _parse_workflow_deliverable_row(
     row: dict[str, Any],
@@ -3105,6 +3116,10 @@ def _parse_workflow_deliverable_row(
     row_owner = str(row.get("owner_id") or "").strip().lower()
     if row_owner != caller_uuid:
         return None
+    output_payload = row.get("output_payload") if isinstance(row.get("output_payload"), dict) else {}
+    execution_id = _normalize_workflow_execution_id(
+        row.get("workflow_execution_id") or output_payload.get("workflow_execution_id")
+    )
     return {
         "id": str(row.get("id") or ""),
         "owner_id": row_owner,
@@ -3114,8 +3129,9 @@ def _parse_workflow_deliverable_row(
         "question": row.get("question") or "",
         "status": row.get("status") or "completed",
         "scoped_paper_ids": list(row.get("scoped_paper_ids") or []),
-        "output_payload": row.get("output_payload") if isinstance(row.get("output_payload"), dict) else {},
+        "output_payload": output_payload,
         "citations": list(row.get("citations") or []),
+        "workflow_execution_id": execution_id,
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
     }
@@ -3132,6 +3148,7 @@ def create_workflow_deliverable(
     scoped_paper_ids: Sequence[str] = (),
     output_payload: dict[str, Any] | None = None,
     citations: Sequence[dict[str, Any]] = (),
+    workflow_execution_id: str | None = None,
 ) -> dict[str, Any]:
     if workflow_type not in _WORKFLOW_DELIVERABLE_TYPES:
         raise IdentityValidationError(f"Unsupported workflow_type '{workflow_type}'.")
@@ -3151,8 +3168,34 @@ def create_workflow_deliverable(
     verified_papers = list(_normalize_scoped_paper_uuids(caller, scoped_paper_ids))
     clean_payload = dict(output_payload) if isinstance(output_payload, dict) else {}
     clean_citations = [dict(c) for c in citations if isinstance(c, dict)][:50]
+    exec_id = _normalize_workflow_execution_id(
+        workflow_execution_id or clean_payload.get("workflow_execution_id")
+    )
 
     project_url, publishable_key = _supabase_rpc_config()
+    if exec_id:
+        clean_payload["workflow_execution_id"] = exec_id
+        dup_params: dict[str, str] = {
+            "select": "id,owner_id,workspace_id,workflow_type,title,question,status,scoped_paper_ids,output_payload,citations,created_at,updated_at",
+            "owner_id": f"eq.{caller_uuid}",
+            "workflow_type": f"eq.{workflow_type}",
+            "output_payload->>workflow_execution_id": f"eq.{exec_id}",
+            "limit": "1",
+        }
+        if ws_uuid:
+            dup_params["workspace_id"] = f"eq.{ws_uuid}"
+        existing_rows = _postgrest_get(
+            project_url=project_url,
+            publishable_key=publishable_key,
+            access_token=token,
+            resource="research_workflow_deliverables",
+            params=dup_params,
+        )
+        if existing_rows:
+            existing_parsed = _parse_workflow_deliverable_row(existing_rows[0], caller_uuid=caller_uuid)
+            if existing_parsed is not None:
+                return existing_parsed
+
     rows = _postgrest_request(
         "POST",
         project_url=project_url,

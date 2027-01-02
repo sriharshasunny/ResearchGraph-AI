@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import uuid
 from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field, field_validator
@@ -204,6 +205,7 @@ class ResearchWorkflowResponse(BaseModel):
     retrieval_plan: RetrievalPlan
     retrieval_metadata: dict[str, Any] = Field(default_factory=dict)
     model_metadata: dict[str, Any] = Field(default_factory=dict)
+    workflow_execution_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     deliverable_id: str | None = None
 
 

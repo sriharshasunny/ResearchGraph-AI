@@ -7,6 +7,7 @@ import {
   APP_PAGE_ROUTES,
   buildAppPathForPage,
   parseAppPageFromPath,
+  resolveRouteSyncAction,
 } from '../src/components/glass/appRouteHelpers.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,15 +64,86 @@ test('Phase 11 CSS: Liquid Glass design tokens and reduced-motion safeguards exi
 
 test('Phase 11 App shell: enforces MotionConfig reducedMotion, ProtectedRoute, /app/* URL sync, and lazy chunks', () => {
   const appTsx = readRepoFile('src/App.tsx');
+  const routeHelpers = readRepoFile('src/components/glass/appRouteHelpers.ts');
   assert.ok(appTsx.includes('MotionConfig reducedMotion="user"'));
   assert.ok(appTsx.includes('rg-app-shell rg-app-backdrop'));
   assert.ok(appTsx.includes('<ProtectedRoute>'));
   assert.ok(appTsx.includes('parseAppPageFromPath'));
-  assert.ok(appTsx.includes('buildAppPathForPage'));
+  assert.ok(appTsx.includes('resolveRouteSyncAction'));
+  assert.ok(routeHelpers.includes('buildAppPathForPage'));
   assert.ok(appTsx.includes('lazy('));
   assert.ok(appTsx.includes('path="/auth"'));
   assert.ok(appTsx.includes('path="/launch"'));
   assert.ok(appTsx.includes('path="/app/*"'));
+});
+
+test('resolveRouteSyncAction: clicking History from Workspace never reverts to stale /app/workspace', () => {
+  // Step 1: user is on /app/workspace and clicks History -> activePage updates to 'history'
+  const s1 = resolveRouteSyncAction({
+    pathname: '/app/workspace',
+    activePage: 'history',
+    lastPath: '/app/workspace',
+    lastPage: 'workspace',
+    pendingPath: null,
+  });
+  assert.equal(s1.action, 'navigate');
+  if (s1.action === 'navigate') assert.equal(s1.path, '/app/history');
+  assert.equal(s1.nextPendingPath, '/app/history');
+
+  // Step 2: effect re-runs before Router commits /app/history (e.g. StrictMode / hydration / dep change)
+  const s2 = resolveRouteSyncAction({
+    pathname: '/app/workspace',
+    activePage: 'history',
+    lastPath: s1.nextLastPath,
+    lastPage: s1.nextLastPage,
+    pendingPath: s1.nextPendingPath,
+  });
+  assert.equal(s2.action, 'none');
+  assert.equal(s2.nextPendingPath, '/app/history');
+
+  // Step 3: Router commits /app/history -> clears pendingPath cleanly
+  const s3 = resolveRouteSyncAction({
+    pathname: '/app/history',
+    activePage: 'history',
+    lastPath: s2.nextLastPath,
+    lastPage: s2.nextLastPage,
+    pendingPath: s2.nextPendingPath,
+  });
+  assert.equal(s3.action, 'none');
+  assert.equal(s3.nextPendingPath, null);
+
+  // Step 4: Browser Back to /app/workspace syncs activePage to workspace
+  const s4 = resolveRouteSyncAction({
+    pathname: '/app/workspace',
+    activePage: 'history',
+    lastPath: s3.nextLastPath,
+    lastPage: s3.nextLastPage,
+    pendingPath: s3.nextPendingPath,
+  });
+  assert.equal(s4.action, 'set_page');
+  if (s4.action === 'set_page') assert.equal(s4.page, 'workspace');
+
+  // Step 5: Browser Forward back to /app/history syncs activePage to history
+  const s5 = resolveRouteSyncAction({
+    pathname: '/app/history',
+    activePage: 'workspace',
+    lastPath: s4.nextLastPath,
+    lastPage: 'workspace',
+    pendingPath: null,
+  });
+  assert.equal(s5.action, 'set_page');
+  if (s5.action === 'set_page') assert.equal(s5.page, 'history');
+
+  // Step 6: Refresh directly on /app/history preserves History even if provider resets state to dashboard
+  const s6 = resolveRouteSyncAction({
+    pathname: '/app/history',
+    activePage: 'dashboard',
+    lastPath: '/app/history',
+    lastPage: 'dashboard',
+    pendingPath: null,
+  });
+  assert.equal(s6.action, 'set_page');
+  if (s6.action === 'set_page') assert.equal(s6.page, 'history');
 });
 
 test('Protected public Landing, Auth, LaunchSequence, and Home Hero section remain untouched visually', () => {
