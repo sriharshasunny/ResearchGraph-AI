@@ -272,22 +272,22 @@ export const Sidebar: React.FC = () => {
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    className="group relative flex min-h-[44px] max-h-[64px] w-full flex-1 items-center gap-3 rounded-2xl px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                    className="group relative flex h-[46px] w-full shrink-0 items-center gap-3 rounded-[14px] px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
                   >
                     {isActive && (
                       <motion.span
                         layoutId={`sidebar-active-pill-${surfaceId}`}
                         aria-hidden="true"
                         transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
-                        className={`pointer-events-none absolute inset-0 rounded-2xl border backdrop-blur-xl ${tone.activeGlass}`}
+                        className={`pointer-events-none absolute inset-0 rounded-[14px] border backdrop-blur-xl ${tone.activeGlass}`}
                       >
-                        <span className="pointer-events-none absolute inset-x-2 top-0 h-1/2 rounded-t-2xl bg-gradient-to-b from-white/70 to-transparent dark:from-white/15 dark:to-transparent" />
+                        <span className="pointer-events-none absolute inset-x-2 top-0 h-1/2 rounded-t-[14px] bg-gradient-to-b from-white/70 to-transparent dark:from-white/15 dark:to-transparent" />
                       </motion.span>
                     )}
                     {!isActive && (
                       <span
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 rounded-2xl border border-transparent transition-colors duration-150 group-hover:border-slate-200/75 group-hover:bg-white/75 group-hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_8px_-4px_rgba(15,23,42,0.08)] dark:group-hover:border-white/10 dark:group-hover:bg-white/[0.06] dark:group-hover:shadow-none"
+                        className="pointer-events-none absolute inset-0 rounded-[14px] border border-transparent transition-colors duration-150 group-hover:border-slate-200/75 group-hover:bg-white/75 group-hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_8px_-4px_rgba(15,23,42,0.08)] dark:group-hover:border-white/10 dark:group-hover:bg-white/[0.06] dark:group-hover:shadow-none"
                       />
                     )}
                     <motion.span
@@ -390,35 +390,35 @@ export const Sidebar: React.FC = () => {
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    className="group relative mx-auto flex min-h-[46px] max-h-[68px] w-full flex-1 flex-col items-center justify-center rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                    className="group relative mx-auto flex h-[44px] w-[54px] shrink-0 flex-col items-center justify-center rounded-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
                   >
                     {isActive && (
                       <motion.span
                         layoutId="compact-nav-pill"
                         transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
                         aria-hidden="true"
-                        className={`pointer-events-none absolute inset-0 rounded-2xl border backdrop-blur-xl ${tone.activeGlass}`}
+                        className={`pointer-events-none absolute inset-0 rounded-[13px] border backdrop-blur-xl ${tone.activeGlass}`}
                       >
-                        <span className="pointer-events-none absolute inset-x-1.5 top-0 h-1/2 rounded-t-2xl bg-gradient-to-b from-white/75 to-transparent dark:from-white/15 dark:to-transparent" />
+                        <span className="pointer-events-none absolute inset-x-1.5 top-0 h-1/2 rounded-t-[13px] bg-gradient-to-b from-white/75 to-transparent dark:from-white/15 dark:to-transparent" />
                       </motion.span>
                     )}
                     {!isActive && (
                       <span
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 rounded-2xl border border-transparent transition-[background-color,border-color,box-shadow] duration-150 group-hover:border-slate-200/80 group-hover:bg-white/75 group-hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_8px_-4px_rgba(15,23,42,0.1)] dark:group-hover:border-white/10 dark:group-hover:bg-white/[0.06] dark:group-hover:shadow-none"
+                        className="pointer-events-none absolute inset-0 rounded-[13px] border border-transparent transition-[background-color,border-color,box-shadow] duration-150 group-hover:border-slate-200/80 group-hover:bg-white/75 group-hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_8px_-4px_rgba(15,23,42,0.1)] dark:group-hover:border-white/10 dark:group-hover:bg-white/[0.06] dark:group-hover:shadow-none"
                       />
                     )}
                     <motion.span
-                      animate={reduceMotion ? undefined : { scale: isActive ? 1.12 : 1 }}
+                      animate={reduceMotion ? undefined : { scale: isActive ? 1.08 : 1 }}
                       transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
-                      className={`relative grid size-6 place-items-center bg-transparent transition-opacity duration-150 ${tone.iconColor} ${
+                      className={`relative grid size-5 place-items-center bg-transparent transition-opacity duration-150 ${tone.iconColor} ${
                         isActive ? 'opacity-100' : 'opacity-85 group-hover:opacity-100'
                       }`}
                     >
-                      <Icon className={`size-[19px] ${isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'}`} />
+                      <Icon className={`size-[17.5px] ${isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'}`} />
                     </motion.span>
                     <span
-                      className={`relative mt-1 block max-w-full truncate px-1 text-[9.5px] leading-none tracking-[-0.01em] transition-colors duration-150 ${
+                      className={`relative mt-0.5 block max-w-full truncate px-0.5 text-[9px] leading-none tracking-[-0.01em] transition-colors duration-150 ${
                         isActive
                           ? `font-bold ${tone.activeText}`
                           : 'font-medium text-slate-600 group-hover:text-slate-950 dark:text-slate-300 dark:group-hover:text-white'
