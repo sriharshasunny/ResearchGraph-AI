@@ -27,30 +27,27 @@ export const BIRD_CONFIG = {
   /** Maximum frame delta (seconds) so tab switches never cause teleporting. */
   maxDt: 0.045,
 
-  // Continuous flight & mountain cycle durations (seconds)
-  flyingDuration: [9.0, 13.0] as const,
-  /** Free roaming duration across the sky AFTER throwing a collected paper into the globe. */
-  postThrowFreeRoamDuration: [4.8, 6.8] as const,
-  diveDuration: [3.2, 4.0] as const,
-  hiddenDuration: [3.2, 4.8] as const,
-  emergeDuration: [3.2, 4.0] as const,
+  /** Single uniform cruising speed (world units/sec) used across ALL flight phases. */
+  cruiseSpeed: 0.72,
 
-  // Unhurried paper collection & delivery durations (seconds)
-  pickupApproachDuration: [1.9, 2.5] as const,
-  pickupSnagDuration: 0.60,
-  carryToThrowDuration: [2.0, 2.6] as const,
-  firstErrandDelay: [1.8, 3.4] as const,
+  // Continuous flight & mountain cycle durations (seconds)
+  flyingDuration: [10.0, 14.0] as const,
+  /** Free roaming duration across the sky AFTER throwing a collected paper into the globe. */
+  postThrowFreeRoamDuration: [5.0, 7.0] as const,
+  hiddenDuration: [3.2, 4.8] as const,
+
+  // Unhurried paper collection trigger & brief snatch window (seconds)
+  pickupSnagDuration: 0.42,
+  firstErrandDelay: [2.0, 3.6] as const,
 
   // Deep mountain depth & subtle aerial perspective scaling
   foregroundZ: 1.52,
   mountainDeepZ: -3.45,
   mountainScaleFactor: 0.58,
 
-  // Wingbeat kinematics
-  cruiseFlapRate: 8.2,
-  climbFlapRate: 10.4,
-  diveFlapRate: 6.4,
-  wingBobAmplitude: 0.011,
+  // Steady natural wingbeat kinematics
+  cruiseFlapRate: 7.6,
+  wingBobAmplitude: 0.008,
 
   // High chance to collect a paper during each open-sky flight cycle
   paperErrandChance: 0.85,
@@ -123,18 +120,12 @@ const smoothStep = (t: number) => {
   const c = Math.max(0, Math.min(1, t));
   return c * c * (3 - 2 * c);
 };
-const easeInOutCubic = (t: number) => {
-  const c = Math.max(0, Math.min(1, t));
-  return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
-};
-const easeInQuad = (t: number) => {
-  const c = Math.max(0, Math.min(1, t));
-  return c * c;
-};
-const easeOutQuad = (t: number) => {
-  const c = Math.max(0, Math.min(1, t));
-  return 1 - (1 - c) * (1 - c);
-};
+
+interface ArcLengthCurve {
+  points: THREE.Vector3[];
+  cumLen: number[];
+  totalLen: number;
+}
 
 const evalCubic = (
   p0: THREE.Vector3,
@@ -152,6 +143,45 @@ const evalCubic = (
     u2 * u * p0.y + 3 * u2 * t * p1.y + 3 * u * t2 * p2.y + t2 * t * p3.y,
     u2 * u * p0.z + 3 * u2 * t * p1.z + 3 * u * t2 * p2.z + t2 * t * p3.z
   );
+};
+
+/** Pre-sample a cubic Bezier by cumulative arc length so travel speed stays strictly uniform. */
+const buildArcLengthCurve = (
+  p0: THREE.Vector3,
+  p1: THREE.Vector3,
+  p2: THREE.Vector3,
+  p3: THREE.Vector3,
+  samples = 36
+): ArcLengthCurve => {
+  const points: THREE.Vector3[] = [];
+  const cumLen: number[] = [0];
+  let totalLen = 0;
+  for (let i = 0; i <= samples; i++) {
+    const pt = new THREE.Vector3();
+    evalCubic(p0, p1, p2, p3, i / samples, pt);
+    if (i > 0) {
+      totalLen += pt.distanceTo(points[i - 1]);
+      cumLen.push(totalLen);
+    }
+    points.push(pt);
+  }
+  return { points, cumLen, totalLen: Math.max(totalLen, 0.001) };
+};
+
+const evalArcLengthCurve = (curve: ArcLengthCurve, u: number, out: THREE.Vector3) => {
+  const clamped = Math.max(0, Math.min(1, u));
+  const target = clamped * curve.totalLen;
+  const { points, cumLen } = curve;
+  let lo = 0;
+  let hi = cumLen.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cumLen[mid] <= target) lo = mid;
+    else hi = mid;
+  }
+  const segLen = cumLen[hi] - cumLen[lo];
+  const alpha = segLen > 1e-6 ? (target - cumLen[lo]) / segLen : 0;
+  return out.lerpVectors(points[lo], points[hi], alpha);
 };
 
 export class BirdBehaviorController {
@@ -183,22 +213,23 @@ export class BirdBehaviorController {
   private blinkTimer = randRange(BIRD_CONFIG.blinkInterval[0], BIRD_CONFIG.blinkInterval[1]);
   private blinkProg = 0;
 
-  // Curve control points for smooth mountain dives, emergence, and paper errands
+  // Curve control points & arc-length lookup for strictly uniform-speed paths
   private c0 = new THREE.Vector3();
   private c1 = new THREE.Vector3();
   private c2 = new THREE.Vector3();
   private c3 = new THREE.Vector3();
+  private activeCurve: ArcLengthCurve | null = null;
 
-  // Flight sub-behavior (free roaming waypoints, soaring bursts, random-spot paper errands)
-  private flyBurstTimer = randRange(1.4, 2.4);
+  // Flight sub-behavior (uniform-speed free roaming, smooth wing rhythm, random-spot paper errands)
+  private flyBurstTimer = randRange(1.8, 3.0);
   private isFlappingBurst = true;
+  private flapAmpBlend = 0.54;
   private wantsPaperErrand = false;
-  private errandTriggerTime = 2.4;
+  private errandTriggerTime = 2.6;
   private postThrowRemaining = 0;
   private roamWaypoint = new THREE.Vector3(-0.2, 0.42, 1.50);
   private roamWaypointTimer = 0;
-  private roamSpeed = 0.78;
-  private flyVel = new THREE.Vector3(0.42, 0.08, 0);
+  private flyDir = new THREE.Vector3(1, 0, 0).normalize();
   private lastRoamZone = -1;
   private lastMountainGap = -1;
   private pickupSpotIndex = -1;
@@ -368,29 +399,31 @@ export class BirdBehaviorController {
       this.errandTriggerTime = randRange(BIRD_CONFIG.firstErrandDelay[0], BIRD_CONFIG.firstErrandDelay[1]);
       this.paperSubPhase = this.wantsPaperErrand ? 'waiting' : 'none';
       this.paperSubTime = 0;
+      this.activeCurve = null;
       this.roamWaypoint.copy(this.pickFreeRoamWaypoint(anchors));
-      this.roamWaypointTimer = randRange(2.0, 3.2);
-      this.flyBurstTimer = randRange(1.2, 2.2);
-      this.isFlappingBurst = Math.random() < 0.6;
-      this.flyVel.set(
-        Math.sin(this.yaw) * 0.58,
-        Math.max(-0.08, Math.min(0.16, -Math.sin(this.pitch) * 0.42)),
-        Math.cos(this.yaw) * 0.18
-      );
+      this.roamWaypointTimer = randRange(2.4, 4.0);
+      this.flyBurstTimer = randRange(1.8, 3.0);
+      this.isFlappingBurst = true;
+      // Preserve current travel direction smoothly so entering free roam never jerks
+      this.tmpVec.subVectors(this.pos, this.prevPos);
+      if (this.tmpVec.lengthSq() > 1e-8) {
+        this.flyDir.copy(this.tmpVec).normalize();
+      } else {
+        this.flyDir.set(Math.sin(this.yaw), -Math.sin(this.pitch) * 0.3, Math.cos(this.yaw)).normalize();
+      }
       this.visibility = 1;
       this.mistBlend = 0;
       this.scaleFactor = 1;
     } else if (next === 'diving_to_mountains') {
-      this.stateDuration = randRange(BIRD_CONFIG.diveDuration[0], BIRD_CONFIG.diveDuration[1]);
       this.paperSubPhase = 'none';
       this.carryingPaper = false;
       const targetGap = this.pickMountainGap(anchors);
       this.c0.copy(this.pos);
       this.c3.copy(targetGap);
-      // Graceful banked sweep rising briefly then plunging deep into the misty mountain valley
+      // Graceful banked sweep plunging deep into the misty mountain valley at constant speed
       this.c1.set(
         THREE.MathUtils.lerp(this.c0.x, targetGap.x * 0.52, 0.42),
-        Math.min(anchors.viewH * 0.44, Math.max(this.c0.y + 0.18, anchors.skyBaselineY + 0.48)),
+        Math.min(anchors.viewH * 0.44, Math.max(this.c0.y + 0.16, anchors.skyBaselineY + 0.46)),
         0.55
       );
       this.c2.set(
@@ -398,15 +431,17 @@ export class BirdBehaviorController {
         Math.max(targetGap.y + 0.25, anchors.skyBaselineY + 0.12),
         -1.95
       );
+      this.activeCurve = buildArcLengthCurve(this.c0, this.c1, this.c2, this.c3);
+      this.stateDuration = Math.max(1.2, this.activeCurve.totalLen / BIRD_CONFIG.cruiseSpeed);
     } else if (next === 'hidden_in_mountains') {
       this.stateDuration = randRange(BIRD_CONFIG.hiddenDuration[0], BIRD_CONFIG.hiddenDuration[1]);
+      this.activeCurve = null;
       this.visibility = 0;
       this.mistBlend = 1;
       this.scaleFactor = BIRD_CONFIG.mountainScaleFactor;
       this.carryingPaper = false;
       this.paperSubPhase = 'none';
     } else if (next === 'emerging_from_mountains') {
-      this.stateDuration = randRange(BIRD_CONFIG.emergeDuration[0], BIRD_CONFIG.emergeDuration[1]);
       const startGap = this.pickMountainGap(anchors);
       const exitTarget = this.pickFreeRoamWaypoint(anchors);
       exitTarget.z = BIRD_CONFIG.foregroundZ;
@@ -414,14 +449,16 @@ export class BirdBehaviorController {
       this.c3.copy(exitTarget);
       this.c1.set(
         THREE.MathUtils.lerp(startGap.x, exitTarget.x, 0.28),
-        startGap.y + 0.30,
+        startGap.y + 0.28,
         -1.85
       );
       this.c2.set(
         THREE.MathUtils.lerp(startGap.x, exitTarget.x, 0.68),
-        Math.max(exitTarget.y + 0.12, anchors.skyBaselineY + 0.38),
+        Math.max(exitTarget.y + 0.12, anchors.skyBaselineY + 0.36),
         0.60
       );
+      this.activeCurve = buildArcLengthCurve(this.c0, this.c1, this.c2, this.c3);
+      this.stateDuration = Math.max(1.2, this.activeCurve.totalLen / BIRD_CONFIG.cruiseSpeed);
       this.pos.copy(startGap);
       this.prevPos.copy(startGap);
       this.visibility = 0;
@@ -441,10 +478,10 @@ export class BirdBehaviorController {
       this.stateTime += dt;
     }
 
-    let wantTailSpread = 0.12;
+    let wantTailSpread = 0.14;
     let wantTailPitch = 0;
-    let flapRate: number = BIRD_CONFIG.cruiseFlapRate;
-    let flapAmp = 0.56;
+    const flapRate: number = BIRD_CONFIG.cruiseFlapRate;
+    let wantFlapAmp = 0.54;
     let isGliding = false;
     let trailOpacityTarget = 1;
     let resetTrail = false;
@@ -462,7 +499,7 @@ export class BirdBehaviorController {
     }
 
     // ──────────────────────────────────────────────────────────────
-    // STATE MACHINE (Continuous Flight ↔ Deep Mountain Hide ↔ Re-emerge)
+    // STATE MACHINE (Uniform-speed Continuous Flight ↔ Mountain Hide ↔ Re-emerge)
     // ──────────────────────────────────────────────────────────────
     if (this.state === 'flying') {
       this.visibility = 1;
@@ -472,93 +509,96 @@ export class BirdBehaviorController {
       if (this.reducedMotion) {
         // Soft calm hover-glide in open sky for reduced motion preference
         isGliding = true;
-        flapRate = 0.85;
-        flapAmp = 0.08;
+        wantFlapAmp = 0.08;
         this.pos.y = Math.min(anchors.viewH * 0.30, anchors.skyBaselineY + 0.46) + Math.sin(elapsed * 0.65) * 0.02;
         bodyYawOverride = 0.88;
         bodyPitchOverride = -0.04;
         trailOpacityTarget = 0.25;
       } else {
+        // Smooth gentle flapping/gliding wing rhythm without changing forward airspeed!
+        this.flyBurstTimer -= dt;
+        if (this.flyBurstTimer <= 0) {
+          this.isFlappingBurst = !this.isFlappingBurst;
+          this.flyBurstTimer = this.isFlappingBurst ? randRange(2.0, 3.2) : randRange(1.4, 2.4);
+        }
+        wantFlapAmp = this.isFlappingBurst ? 0.56 : 0.14;
+        wantTailSpread = this.isFlappingBurst ? 0.12 : 0.26;
+
         // Trigger a random-spot paper errand partway through the open-sky flight
         if (this.paperSubPhase === 'waiting' && this.stateTime >= this.errandTriggerTime) {
           this.activePickupPos.copy(this.pickRandomPaperSpot(anchors));
-          this.pickupDuration = randRange(BIRD_CONFIG.pickupApproachDuration[0], BIRD_CONFIG.pickupApproachDuration[1]);
           this.paperSubPhase = 'approaching_pickup';
           this.paperSubTime = 0;
           this.c0.copy(this.pos);
           this.c3.copy(this.activePickupPos);
           this.c1.set(
             THREE.MathUtils.lerp(this.c0.x, this.activePickupPos.x, 0.35),
-            Math.max(this.c0.y, this.activePickupPos.y) + 0.20,
+            Math.max(this.c0.y, this.activePickupPos.y) + 0.16,
             1.52
           );
           this.c2.set(
             THREE.MathUtils.lerp(this.c0.x, this.activePickupPos.x, 0.72),
-            this.activePickupPos.y + 0.16,
+            this.activePickupPos.y + 0.12,
             1.52
           );
+          this.activeCurve = buildArcLengthCurve(this.c0, this.c1, this.c2, this.c3);
+          this.pickupDuration = Math.max(0.8, this.activeCurve.totalLen / BIRD_CONFIG.cruiseSpeed);
           paperEvent = { type: 'reveal_pickup', position: this.activePickupPos.clone() };
         }
 
-        if (this.paperSubPhase === 'approaching_pickup') {
+        if (this.paperSubPhase === 'approaching_pickup' && this.activeCurve) {
           this.paperSubTime += dt;
           const pU = Math.min(1, this.paperSubTime / this.pickupDuration);
-          evalCubic(this.c0, this.c1, this.c2, this.c3, easeInOutCubic(pU), this.pos);
-          flapRate = pU > 0.65 ? BIRD_CONFIG.cruiseFlapRate * 0.86 : BIRD_CONFIG.cruiseFlapRate;
-          flapAmp = pU > 0.7 ? 0.44 : 0.56;
-          wantTailSpread = pU > 0.7 ? 0.30 : 0.10;
+          evalArcLengthCurve(this.activeCurve, pU, this.pos);
+          wantFlapAmp = 0.54;
           if (pU >= 1) {
+            this.tmpVec.subVectors(this.pos, this.prevPos);
+            if (this.tmpVec.lengthSq() > 1e-8) this.flyDir.copy(this.tmpVec).normalize();
             this.paperSubPhase = 'snagging';
             this.paperSubTime = 0;
+            this.activeCurve = null;
             this.carryingPaper = true;
             paperEvent = { type: 'grab_paper' };
           }
         } else if (this.paperSubPhase === 'snagging') {
+          // Keep flying smoothly through the pickup at the exact same cruise speed (zero abrupt stop!)
           this.paperSubTime += dt;
           const sU = Math.min(1, this.paperSubTime / BIRD_CONFIG.pickupSnagDuration);
-          this.pos.set(
-            this.activePickupPos.x + Math.sin(sU * Math.PI) * 0.05,
-            this.activePickupPos.y + Math.sin(sU * Math.PI) * 0.055,
-            this.activePickupPos.z
-          );
-          flapRate = BIRD_CONFIG.cruiseFlapRate * 1.05;
-          flapAmp = 0.54;
-          wantTailSpread = 0.24;
+          this.pos.addScaledVector(this.flyDir, BIRD_CONFIG.cruiseSpeed * dt);
+          wantFlapAmp = 0.56;
           if (sU >= 1) {
             this.paperSubPhase = 'carrying_to_throw';
             this.paperSubTime = 0;
-            this.carryDuration = randRange(BIRD_CONFIG.carryToThrowDuration[0], BIRD_CONFIG.carryToThrowDuration[1]);
             const gX = anchors.globePos.x || 0.85;
             this.activeThrowPos.set(
-              THREE.MathUtils.clamp(gX - anchors.globeRadius * randRange(1.45, 1.95), -anchors.viewW * 0.20, gX - anchors.globeRadius * 1.25),
-              THREE.MathUtils.clamp(anchors.skyBaselineY + randRange(0.42, 0.68), 0.24, anchors.viewH * 0.38),
+              THREE.MathUtils.clamp(gX - anchors.globeRadius * randRange(1.55, 2.05), -anchors.viewW * 0.20, gX - anchors.globeRadius * 1.32),
+              THREE.MathUtils.clamp(anchors.skyBaselineY + randRange(0.38, 0.64), 0.20, anchors.viewH * 0.36),
               1.52
             );
             this.c0.copy(this.pos);
             this.c3.copy(this.activeThrowPos);
             this.c1.set(
               THREE.MathUtils.lerp(this.c0.x, this.activeThrowPos.x, 0.36),
-              Math.max(this.c0.y, this.activeThrowPos.y) + 0.22,
+              Math.max(this.c0.y, this.activeThrowPos.y) + 0.16,
               1.54
             );
             this.c2.set(
               THREE.MathUtils.lerp(this.c0.x, this.activeThrowPos.x, 0.72),
-              this.activeThrowPos.y + 0.16,
+              this.activeThrowPos.y + 0.12,
               1.52
             );
+            this.activeCurve = buildArcLengthCurve(this.c0, this.c1, this.c2, this.c3);
+            this.carryDuration = Math.max(0.8, this.activeCurve.totalLen / BIRD_CONFIG.cruiseSpeed);
           }
-        } else if (this.paperSubPhase === 'carrying_to_throw') {
+        } else if (this.paperSubPhase === 'carrying_to_throw' && this.activeCurve) {
           this.paperSubTime += dt;
           const cU = Math.min(1, this.paperSubTime / this.carryDuration);
-          evalCubic(this.c0, this.c1, this.c2, this.c3, easeInOutCubic(cU), this.pos);
-          flapRate = BIRD_CONFIG.climbFlapRate * 0.96;
-          flapAmp = 0.56;
-          if (cU > 0.64) {
-            const toGlobe = Math.atan2(anchors.globePos.x - this.pos.x, 0.95 - this.pos.z + 0.8);
-            bodyYawOverride = THREE.MathUtils.lerp(this.yaw, toGlobe, 1 - Math.exp(-dt * 4.5));
-            bodyPitchOverride = -0.18;
-          }
+          evalArcLengthCurve(this.activeCurve, cU, this.pos);
+          wantFlapAmp = 0.56;
           if (cU >= 1) {
+            this.tmpVec.subVectors(this.pos, this.prevPos);
+            if (this.tmpVec.lengthSq() > 1e-8) this.flyDir.copy(this.tmpVec).normalize();
+            this.activeCurve = null;
             this.paperSubPhase = 'done';
             this.carryingPaper = false;
             paperEvent = { type: 'release_to_globe' };
@@ -568,42 +608,28 @@ export class BirdBehaviorController {
             );
             this.stateDuration = this.stateTime + this.postThrowRemaining;
             this.roamWaypoint.copy(this.pickFreeRoamWaypoint(anchors));
-            this.roamWaypointTimer = randRange(2.0, 3.0);
-            this.flyBurstTimer = 1.6;
-            this.isFlappingBurst = true;
-            this.flyVel.set(-0.28, 0.22, 0.12);
+            this.roamWaypointTimer = randRange(2.4, 3.8);
           }
         } else {
-          // Smooth continuous free-roaming flight with natural flapping bursts and soaring glides
+          // Strictly constant-speed free-roaming flight: steer direction only, keep speed exact!
           if (this.paperSubPhase === 'done') {
             this.postThrowRemaining = Math.max(0, this.postThrowRemaining - dt);
           }
-          this.flyBurstTimer -= dt;
-          if (this.flyBurstTimer <= 0) {
-            this.isFlappingBurst = !this.isFlappingBurst;
-            this.flyBurstTimer = this.isFlappingBurst
-              ? randRange(1.2, 2.2)
-              : randRange(1.8, 3.2);
-          }
-          isGliding = !this.isFlappingBurst;
-          flapRate = isGliding ? 0.65 : BIRD_CONFIG.cruiseFlapRate;
-          flapAmp = isGliding ? 0.05 : 0.60;
-          wantTailSpread = isGliding ? 0.32 : 0.10;
 
           this.roamWaypointTimer -= dt;
           const distToWp = this.pos.distanceTo(this.roamWaypoint);
-          if (distToWp < 0.28 || this.roamWaypointTimer <= 0) {
+          if (distToWp < 0.34 || this.roamWaypointTimer <= 0) {
             this.roamWaypoint.copy(this.pickFreeRoamWaypoint(anchors));
-            this.roamWaypointTimer = randRange(2.0, 3.4);
+            this.roamWaypointTimer = randRange(2.6, 4.4);
           }
 
           const bounds = this.getHeroFlightBounds(anchors);
           this.tmpVec.subVectors(this.roamWaypoint, this.pos);
-          const targetDist = this.tmpVec.length() || 1;
-          this.roamSpeed = THREE.MathUtils.lerp(this.roamSpeed, isGliding ? 0.92 : 1.18, Math.min(1, dt * 1.8));
-          this.tmpVec.multiplyScalar(this.roamSpeed / targetDist);
-          this.flyVel.lerp(this.tmpVec, Math.min(1, dt * 2.1));
-          this.pos.addScaledVector(this.flyVel, dt);
+          if (this.tmpVec.lengthSq() > 1e-6) {
+            this.tmpVec.normalize();
+            this.flyDir.lerp(this.tmpVec, Math.min(1, dt * 1.65)).normalize();
+          }
+          this.pos.addScaledVector(this.flyDir, BIRD_CONFIG.cruiseSpeed * dt);
 
           this.pos.x = THREE.MathUtils.clamp(this.pos.x, bounds.minLeftX, bounds.maxRightX);
           this.pos.y = THREE.MathUtils.clamp(this.pos.y, bounds.minY, bounds.maxY);
@@ -618,16 +644,13 @@ export class BirdBehaviorController {
           }
         }
       }
-    } else if (this.state === 'diving_to_mountains') {
-      // Smoothly bank and fly away deep into the distant misty mountain peaks, shrinking & fading into fog
+    } else if (this.state === 'diving_to_mountains' && this.activeCurve) {
+      // Uniform-speed glide away deep into the distant misty mountain peaks
       const u = Math.min(1, this.stateTime / this.stateDuration);
-      const e = easeInQuad(u) * 0.35 + smoothStep(u) * 0.65;
-      evalCubic(this.c0, this.c1, this.c2, this.c3, e, this.pos);
+      evalArcLengthCurve(this.activeCurve, u, this.pos);
 
-      isGliding = u > 0.38;
-      flapRate = isGliding ? 0.8 : BIRD_CONFIG.diveFlapRate;
-      flapAmp = isGliding ? 0.06 : 0.50;
-      wantTailSpread = isGliding ? 0.28 : 0.12;
+      wantFlapAmp = THREE.MathUtils.lerp(0.54, 0.28, smoothStep(u));
+      wantTailSpread = THREE.MathUtils.lerp(0.12, 0.24, smoothStep(u));
 
       // Gradually blend into cool mountain haze and fade cleanly out behind the ridges
       this.mistBlend = smoothStep((u - 0.12) / 0.66);
@@ -649,16 +672,13 @@ export class BirdBehaviorController {
       if (this.stateTime >= this.stateDuration) {
         this.enterState('emerging_from_mountains', anchors);
       }
-    } else if (this.state === 'emerging_from_mountains') {
-      // Climb back out of a different misty mountain valley gap, growing & clearing into crisp foreground flight
+    } else if (this.state === 'emerging_from_mountains' && this.activeCurve) {
+      // Uniform-speed climb back out of a different misty mountain valley gap
       const u = Math.min(1, this.stateTime / this.stateDuration);
-      const e = easeOutQuad(u) * 0.32 + smoothStep(u) * 0.68;
-      evalCubic(this.c0, this.c1, this.c2, this.c3, e, this.pos);
+      evalArcLengthCurve(this.activeCurve, u, this.pos);
 
-      isGliding = false;
-      flapRate = THREE.MathUtils.lerp(BIRD_CONFIG.climbFlapRate, BIRD_CONFIG.cruiseFlapRate, u);
-      flapAmp = THREE.MathUtils.lerp(0.64, 0.58, u);
-      wantTailSpread = 0.16;
+      wantFlapAmp = 0.56;
+      wantTailSpread = 0.14;
 
       this.visibility = smoothStep(u / 0.46);
       this.mistBlend = 1 - smoothStep((u - 0.18) / 0.68);
@@ -671,8 +691,12 @@ export class BirdBehaviorController {
       }
     }
 
+    // Smoothly blend wingbeat amplitude so flap <-> glide transitions look completely fluid
+    this.flapAmpBlend = THREE.MathUtils.lerp(this.flapAmpBlend, wantFlapAmp, Math.min(1, dt * 3.8));
+    const flapAmp = this.flapAmpBlend;
+
     // ──────────────────────────────────────────────────────────────
-    // ASYMMETRIC REAL-BIRD WINGBEAT (faster downstroke, softer recovery upstroke)
+    // STEADY, NATURAL ASYMMETRIC WINGBEAT
     // ──────────────────────────────────────────────────────────────
     this.flapPhase += dt * flapRate;
     const rawS = Math.sin(this.flapPhase);
