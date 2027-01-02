@@ -218,12 +218,12 @@ export const Sidebar: React.FC = () => {
   const renderCollapsedRail = () => (
     <>
       <nav aria-label="Compact primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3">
-        <div className="flex flex-col gap-3 px-2">
+        <div className="flex flex-col gap-2.5 px-1.5">
           {navGroups.map(({ group, items }, groupIndex) => (
             <div
               key={group}
-              className={`flex flex-col gap-1 ${
-                groupIndex > 0 ? 'border-t border-slate-200/75 pt-3 dark:border-white/[0.07]' : ''
+              className={`flex flex-col gap-1.5 ${
+                groupIndex > 0 ? 'border-t border-slate-200/70 pt-2.5 dark:border-white/[0.07]' : ''
               }`}
             >
               {items.map(({ id, label, rail, icon: Icon }) => {
@@ -239,24 +239,32 @@ export const Sidebar: React.FC = () => {
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    className={`group relative mx-auto flex h-[clamp(48px,6.8dvh,56px)] w-full flex-col items-center justify-center rounded-[14px] px-0 transition-[background-color,color,transform] duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 ${
-                      isActive
-                        ? 'text-white'
-                        : 'text-slate-600 hover:bg-slate-200/55 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white'
-                    }`}
+                    className="group relative mx-auto flex w-full flex-col items-center justify-center rounded-xl py-1 transition-transform duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                   >
                     {isActive && (
                       <motion.span
-                        layoutId="compact-nav-selection"
-                        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 480, damping: 39 }}
+                        layoutId="compact-nav-bar"
+                        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 500, damping: 38 }}
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 rounded-[14px] bg-gradient-to-br from-blue-500 via-blue-600 to-indigo-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.42),0_6px_14px_-4px_rgba(37,99,235,0.55)]"
+                        className="pointer-events-none absolute -left-1.5 top-2.5 h-6 w-[3px] rounded-r-full bg-blue-600 dark:bg-sky-400"
                       />
                     )}
-                    <span className="relative grid size-5 place-items-center motion-safe:transition-transform motion-safe:duration-150 motion-safe:group-hover:-translate-y-0.5">
-                      <Icon className="size-[19px] stroke-[1.85]" />
+                    <span
+                      className={`relative grid size-9 place-items-center rounded-xl transition-[background-color,color,box-shadow,transform] duration-150 ${
+                        isActive
+                          ? 'bg-gradient-to-br from-blue-600 via-blue-600 to-indigo-600 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_4px_12px_-3px_rgba(37,99,235,0.5)] dark:from-sky-400 dark:to-blue-500 dark:text-slate-950'
+                          : 'text-slate-500 group-hover:bg-slate-100 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:bg-white/[0.07] dark:group-hover:text-white'
+                      }`}
+                    >
+                      <Icon className="size-[18px] stroke-[1.85]" />
                     </span>
-                    <span className={`relative mt-1.5 block text-[10px] font-semibold tracking-tight leading-none ${isActive ? 'text-white' : 'text-slate-600 group-hover:text-blue-700 dark:text-slate-300 dark:group-hover:text-sky-300'}`}>
+                    <span
+                      className={`mt-1 block max-w-full truncate text-[10px] leading-none tracking-[-0.01em] ${
+                        isActive
+                          ? 'font-bold text-blue-700 dark:text-sky-300'
+                          : 'font-medium text-slate-500 group-hover:text-slate-800 dark:text-slate-400 dark:group-hover:text-slate-200'
+                      }`}
+                    >
                       {rail}
                     </span>
                   </button>
@@ -266,18 +274,18 @@ export const Sidebar: React.FC = () => {
           ))}
         </div>
       </nav>
-      <div className="shrink-0 border-t border-slate-200/75 px-2 py-2.5 dark:border-white/[0.07]">
+      <div className="shrink-0 border-t border-slate-200/70 px-1.5 py-2.5 dark:border-white/[0.07]">
         <button
           type="button"
           title="Account profile"
           onClick={() => setIsProfileOpen(true)}
           aria-label="Account profile"
-          className="group mx-auto flex h-[50px] w-full flex-col items-center justify-center rounded-[14px] px-1 text-slate-600 transition-[background-color,color,transform] duration-150 hover:bg-slate-200/55 hover:text-slate-950 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 dark:text-slate-300 dark:hover:bg-white/[0.06] dark:hover:text-white"
+          className="group mx-auto flex w-full flex-col items-center justify-center rounded-xl py-1 transition-transform duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
         >
-          <span className="grid size-5 place-items-center">
-            <UserRound className="size-[19px] stroke-[1.85]" />
+          <span className="grid size-9 place-items-center rounded-xl text-slate-500 transition-colors duration-150 group-hover:bg-slate-100 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:bg-white/[0.07] dark:group-hover:text-white">
+            <UserRound className="size-[18px] stroke-[1.85]" />
           </span>
-          <span className="mt-1.5 block text-[10px] font-semibold leading-none text-slate-600 group-hover:text-blue-700 dark:text-slate-300 dark:group-hover:text-sky-300">
+          <span className="mt-1 block text-[10px] font-medium leading-none text-slate-500 group-hover:text-slate-800 dark:text-slate-400 dark:group-hover:text-slate-200">
             Profile
           </span>
         </button>
@@ -291,17 +299,17 @@ export const Sidebar: React.FC = () => {
       <div
         aria-hidden="true"
         onClick={closeSidebar}
-        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/28 backdrop-blur-[3px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/55 ${
+        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/24 backdrop-blur-[2px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/55 ${
           isSidebarOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
 
-      {/* Desktop collapsed rail — preserves layout without jumping */}
-      <div className="relative z-30 hidden w-[78px] shrink-0 md:block">
+      {/* Desktop collapsed rail — seamless pure surface aligned directly under the 72px navbar toggle cap */}
+      <div className="relative z-30 hidden w-[72px] shrink-0 md:block">
         <aside
           aria-label="Collapsed navigation rail"
           inert={isSidebarOpen}
-          className="flex h-full w-[78px] flex-col border-r border-slate-200/75 bg-gradient-to-b from-white via-[#fbfdff] to-[#f4f7fc] dark:border-white/[0.07] dark:from-[#0a1224] dark:via-[#080f1f] dark:to-[#060c18]"
+          className="flex h-full w-[72px] flex-col border-r border-slate-200/75 bg-white dark:border-white/[0.07] dark:bg-[#090f1d]"
         >
           {renderCollapsedRail()}
         </aside>
@@ -313,7 +321,7 @@ export const Sidebar: React.FC = () => {
         aria-label="Primary navigation drawer"
         aria-hidden={!isSidebarOpen}
         inert={!isSidebarOpen}
-        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200/80 bg-white/98 shadow-[0_24px_64px_-18px_rgba(15,23,42,0.28)] backdrop-blur-xl transition-transform motion-reduce:transition-none dark:border-white/[0.08] dark:bg-[#081020]/98 dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.78)] md:w-[280px] md:max-w-[280px] ${
+        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200/80 bg-white shadow-[0_24px_64px_-18px_rgba(15,23,42,0.22)] transition-transform motion-reduce:transition-none dark:border-white/[0.08] dark:bg-[#090f1d] dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.78)] md:w-[276px] md:max-w-[276px] ${
           isSidebarOpen ? 'translate-x-0 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]' : 'pointer-events-none -translate-x-full duration-200 ease-[cubic-bezier(0.4,0,0.6,1)]'
         }`}
       >
