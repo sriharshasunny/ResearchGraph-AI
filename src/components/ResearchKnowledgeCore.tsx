@@ -1,9 +1,71 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { useApp } from '../context/AppContext';
+import type { PageType } from '../types';
 import { GLOBE_RAW_BASE64 } from './researchGraphGlobeRaw';
 import { BIRD_CONFIG, BirdBehaviorController, type BirdAnchors } from './birdBehaviorController';
 import { UFO_CONFIG, UfoBehaviorController } from './ufoBehaviorController';
-import { RotateCcw } from 'lucide-react';
+import { Compass, Network, RotateCcw, Search, Sparkles } from 'lucide-react';
+
+interface OrbitLabelDef {
+  id: 'discover' | 'connect' | 'analyze' | 'advance';
+  label: string;
+  page: PageType;
+  color: string;
+  splitColors: [number, number, number];
+  /** Rim angle in radians around the globe (0 = right, -PI/2 = top). */
+  angle: number;
+  side: 'left' | 'right';
+  spinDir: number;
+  icon: typeof Search;
+}
+
+const ORBIT_LABELS: readonly OrbitLabelDef[] = [
+  {
+    id: 'discover',
+    label: 'Discover',
+    page: 'search',
+    color: '#38bdf8',
+    splitColors: [0x38bdf8, 0x6366f1, 0xa5f3fc],
+    angle: -Math.PI * 0.72,
+    side: 'left',
+    spinDir: 0.19,
+    icon: Search,
+  },
+  {
+    id: 'connect',
+    label: 'Connect',
+    page: 'graph',
+    color: '#10b981',
+    splitColors: [0x10b981, 0x14b8a6, 0x38bdf8],
+    angle: -Math.PI * 0.28,
+    side: 'right',
+    spinDir: -0.19,
+    icon: Network,
+  },
+  {
+    id: 'analyze',
+    label: 'Analyze',
+    page: 'chat',
+    color: '#a855f7',
+    splitColors: [0xa855f7, 0xec4899, 0x818cf8],
+    angle: Math.PI * 0.28,
+    side: 'right',
+    spinDir: -0.21,
+    icon: Sparkles,
+  },
+  {
+    id: 'advance',
+    label: 'Advance',
+    page: 'gaps',
+    color: '#f59e0b',
+    splitColors: [0xf59e0b, 0xfb7185, 0xfde68a],
+    angle: Math.PI * 0.72,
+    side: 'left',
+    spinDir: 0.21,
+    icon: Compass,
+  },
+] as const;
 
 interface ResearchKnowledgeCoreProps {
   onNavigate?: (target: string) => void;
@@ -124,12 +186,42 @@ function detectCorePerfProfile(): CorePerfProfile {
   };
 }
 
-export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ searchBarRef, searchButtonRef }) => {
+export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ onNavigate, searchBarRef, searchButtonRef }) => {
+  const { setActivePage } = useApp();
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const globeDragRef = useRef<HTMLDivElement>(null);
+  const ringPulseRef = useRef<{ colors: [number, number, number]; spinDir: number; seq: number }>({
+    colors: [0x38bdf8, 0x6366f1, 0xa5f3fc],
+    spinDir: 0.19,
+    seq: 0,
+  });
+  const orbitLineRefs = useRef<Record<string, {
+    line?: SVGLineElement | null;
+    glow?: SVGLineElement | null;
+    halo?: SVGCircleElement | null;
+    dot?: SVGCircleElement | null;
+  }>>({});
 
+  const [activeLabelId, setActiveLabelId] = useState<OrbitLabelDef['id'] | null>(null);
+  const [orbitLayout, setOrbitLayout] = useState<
+    Record<string, { px: number; py: number; ax: number; ay: number; lineEndX: number }>
+  >({});
   const [perf] = useState<CorePerfProfile>(detectCorePerfProfile);
+
+  const handleOrbitClick = useCallback((def: OrbitLabelDef) => {
+    ringPulseRef.current = {
+      colors: def.splitColors,
+      spinDir: def.spinDir,
+      seq: ringPulseRef.current.seq + 1,
+    };
+    if (activeLabelId === def.id) {
+      if (onNavigate) onNavigate(def.page);
+      else setActivePage(def.page);
+      return;
+    }
+    setActiveLabelId(def.id);
+  }, [activeLabelId, onNavigate, setActivePage]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -1079,6 +1171,59 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
     const impactBeacon = spr(glowT, 0x38bdf8, 0.08, 0, spinGroup);
 
     // ─────────────────────────────────────────────────────────────
+    // 3A. PRISMATIC COLOR-SPLITTING ORBIT RINGS (TRIGGERED BY LABEL CLICKS)
+    // ─────────────────────────────────────────────────────────────
+    const SPLIT_RING_COUNT = 3;
+    const splitRings: Array<{
+      mesh: THREE.Mesh;
+      mat: THREE.MeshBasicMaterial;
+      geo: THREE.TorusGeometry;
+      tiltX: number;
+      tiltZ: number;
+      delay: number;
+      targetScale: number;
+      spinRate: number;
+    }> = [];
+    const ringTilts: Array<[number, number, number, number, number]> = [
+      // [tiltX, tiltZ, delay, targetScale, spinRate]
+      [Math.PI * 0.42, -0.18, 0.0, 1.38, 1.6],
+      [Math.PI * 0.56, 0.46, 0.07, 1.56, -2.1],
+      [Math.PI * 0.34, -0.62, 0.14, 1.72, 2.5],
+    ];
+    for (let ri = 0; ri < SPLIT_RING_COUNT; ri++) {
+      const [tiltX, tiltZ, delay, targetScale, spinRate] = ringTilts[ri];
+      const geo = new THREE.TorusGeometry(GLOBE_R * 1.02, 0.011 - ri * 0.002, 12, 96);
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.rotation.set(tiltX, 0, tiltZ);
+      mesh.visible = false;
+      masterGlobe.add(mesh);
+      splitRings.push({ mesh, mat, geo, tiltX, tiltZ, delay, targetScale, spinRate });
+    }
+    const splitWaveGeo = new THREE.RingGeometry(GLOBE_R * 1.00, GLOBE_R * 1.045, 72);
+    const splitWaveMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const splitWaveMesh = new THREE.Mesh(splitWaveGeo, splitWaveMat);
+    splitWaveMesh.visible = false;
+    masterGlobe.add(splitWaveMesh);
+
+    let lastSeenPulseSeq = ringPulseRef.current.seq;
+    let ringPulseElapsed = 99;
+    const RING_PULSE_DURATION = 2.4;
+
+    // ─────────────────────────────────────────────────────────────
     // 3B. CLASSIC HIGH-FIDELITY HERO UFO (RESTORED FROM 9880fdb)
     // ─────────────────────────────────────────────────────────────
     const ufoPT = (() => {
@@ -1408,6 +1553,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
     dragSurface.addEventListener('pointerup', onPointerUp);
     dragSurface.addEventListener('pointercancel', onPointerUp);
 
+    const orbitBaseAnchorY: Record<string, number> = {};
     const tmpProj = new THREE.Vector3();
     const tmpBaseGlobePos = new THREE.Vector3();
     const tmpTailOffset = new THREE.Vector3(0, -0.01, -0.06);
@@ -1419,9 +1565,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
       const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
       const vw = vh * (W / H);
       if (W >= 1150) {
-        tmpBaseGlobePos.set(0.66 * vw, 0, 0);
-      } else if (W >= 900) {
         tmpBaseGlobePos.set(0.56 * vw, 0, 0);
+      } else if (W >= 900) {
+        tmpBaseGlobePos.set(0.48 * vw, 0, 0);
       } else {
         tmpBaseGlobePos.set(0, -vh * 0.28, 0);
       }
@@ -1438,6 +1584,27 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
         globeDragRef.current.style.width = `${(hitR * 2).toFixed(1)}px`;
         globeDragRef.current.style.height = `${(hitR * 2).toFixed(1)}px`;
       }
+
+      const nextOrbit: Record<string, { px: number; py: number; ax: number; ay: number; lineEndX: number }> = {};
+      const radialOffsetX = screenGlobeR + (W >= 1150 ? 64 : 46);
+      const radialOffsetY = screenGlobeR * 0.88 + 18;
+      ORBIT_LABELS.forEach(def => {
+        const ax = G_X + screenGlobeR * Math.cos(def.angle);
+        const ay = G_Y + screenGlobeR * Math.sin(def.angle);
+        orbitBaseAnchorY[def.id] = ay;
+        const isRight = def.side === 'right';
+        const pxRaw = isRight ? G_X + radialOffsetX : G_X - radialOffsetX;
+        const px = THREE.MathUtils.clamp(pxRaw, 76, Math.max(76, W - 76));
+        const py = THREE.MathUtils.clamp(
+          G_Y + (Math.sin(def.angle) >= 0 ? radialOffsetY : -radialOffsetY),
+          38,
+          Math.max(38, H - 46)
+        );
+        // Connect line cleanly to the inner edge of the pill facing the globe
+        const lineEndX = isRight ? px - 42 : px + 42;
+        nextOrbit[def.id] = { px, py, ax, ay, lineEndX };
+      });
+      setOrbitLayout(nextOrbit);
     };
 
     const handleResize = () => {
@@ -1533,6 +1700,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
     let lastNow = performance.now();
     let fpsWinStart = lastNow;
     let fpsFrames = 0;
+    let lastOrbitDeltaPx = 0;
 
     const applyDpr = (nextDpr: number) => {
       const clamped = Math.max(1.0, Math.min(perf.dprCap, nextDpr));
@@ -1601,14 +1769,63 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
       const vw = vh * (W / H);
       const bobY = Math.sin(elapsed * 0.9) * 0.03;
       if (W >= 1150) {
-        masterGlobe.position.x = 0.66 * vw;
+        masterGlobe.position.x = 0.56 * vw;
         masterGlobe.position.y = bobY;
       } else if (W >= 900) {
-        masterGlobe.position.x = 0.56 * vw;
+        masterGlobe.position.x = 0.48 * vw;
         masterGlobe.position.y = bobY;
       } else {
         masterGlobe.position.x = 0;
         masterGlobe.position.y = -vh * 0.28 + bobY;
+      }
+
+      // Check for label-click spin + color-splitting ring pulse
+      if (ringPulseRef.current.seq !== lastSeenPulseSeq) {
+        lastSeenPulseSeq = ringPulseRef.current.seq;
+        ringPulseElapsed = 0;
+        rotVelY = ringPulseRef.current.spinDir;
+        splitRings.forEach((ring, ri) => {
+          ring.mat.color.setHex(ringPulseRef.current.colors[ri % 3]);
+          ring.mesh.visible = true;
+        });
+        splitWaveMat.color.setHex(ringPulseRef.current.colors[0]);
+        splitWaveMesh.visible = true;
+      }
+
+      // Animate prismatic color-splitting rings expanding around the spinning Earth
+      if (ringPulseElapsed < RING_PULSE_DURATION) {
+        ringPulseElapsed += dt;
+        const globalT = Math.min(1, ringPulseElapsed / RING_PULSE_DURATION);
+        splitRings.forEach((ring, ri) => {
+          const localRaw = (ringPulseElapsed - ring.delay) / (RING_PULSE_DURATION - ring.delay);
+          const localT = Math.max(0, Math.min(1, localRaw));
+          if (localT <= 0 || localT >= 1) {
+            ring.mat.opacity = 0;
+            ring.mesh.visible = false;
+            return;
+          }
+          const expand = easeOutCubic(Math.min(1, localT * 1.4));
+          const fadeIn = Math.min(1, localT / 0.14);
+          const fadeOut = Math.pow(1 - Math.max(0, (localT - 0.30) / 0.70), 1.45);
+          ring.mesh.visible = true;
+          ring.mesh.scale.setScalar(1.0 + (ring.targetScale - 1.0) * expand);
+          ring.mesh.rotation.set(
+            ring.tiltX + Math.sin(localT * Math.PI) * 0.28 * (ri === 1 ? -1 : 1),
+            ringPulseElapsed * ring.spinRate,
+            ring.tiltZ + localT * 0.55 * (ri % 2 === 0 ? 1 : -1)
+          );
+          ring.mat.opacity = fadeIn * fadeOut * (0.86 - ri * 0.10);
+        });
+        splitWaveMesh.quaternion.copy(camera.quaternion);
+        splitWaveMesh.scale.setScalar(1.0 + easeOutCubic(globalT) * 0.85);
+        splitWaveMat.opacity = Math.sin(Math.min(1, globalT) * Math.PI) * 0.52 * (1 - globalT * 0.45);
+      } else if (splitWaveMesh.visible) {
+        splitWaveMesh.visible = false;
+        splitWaveMat.opacity = 0;
+        splitRings.forEach(ring => {
+          ring.mesh.visible = false;
+          ring.mat.opacity = 0;
+        });
       }
 
       // 2. Drag & Natural Earth Rotation (delta-time normalized for 60/90/120Hz+)
@@ -1964,6 +2181,25 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
         rippleMat2.opacity = 0;
       }
 
+      // Keep orbital hairline rim anchors synced to Earth's gentle vertical bob (zero React re-renders)
+      const screenPerWorldY = H / (2 * Math.tan(THREE.MathUtils.degToRad(19)) * 5.2);
+      const orbitDeltaPx = -bobY * screenPerWorldY;
+      if (Math.abs(orbitDeltaPx - lastOrbitDeltaPx) >= 0.45) {
+        lastOrbitDeltaPx = orbitDeltaPx;
+        for (let oi = 0; oi < ORBIT_LABELS.length; oi++) {
+          const def = ORBIT_LABELS[oi];
+          const baseAy = orbitBaseAnchorY[def.id];
+          if (baseAy === undefined) continue;
+          const nextAy = (baseAy + orbitDeltaPx).toFixed(1);
+          const refs = orbitLineRefs.current[def.id];
+          if (!refs) continue;
+          if (refs.glow) refs.glow.setAttribute('y2', nextAy);
+          if (refs.line) refs.line.setAttribute('y2', nextAy);
+          if (refs.halo) refs.halo.setAttribute('cy', nextAy);
+          if (refs.dot) refs.dot.setAttribute('cy', nextAy);
+        }
+      }
+
       renderer.render(scene, camera);
     };
 
@@ -1995,6 +2231,12 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
       ufoMatsToDispose.forEach(m => m.dispose());
       ufoTrailGeo.dispose();
       ufoTrailMat.dispose();
+      splitRings.forEach(r => {
+        r.geo.dispose();
+        r.mat.dispose();
+      });
+      splitWaveGeo.dispose();
+      splitWaveMat.dispose();
       paperHaloMat.dispose();
       renderer.dispose();
     };
@@ -2018,6 +2260,86 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ se
         className="absolute rounded-full cursor-grab active:cursor-grabbing pointer-events-auto z-[5]"
         aria-hidden="true"
       />
+
+      {/* Minimal Hairline SVG Connections for the 4 Theme Labels */}
+      <svg className="absolute inset-0 w-full h-full pointer-events-none z-10 overflow-visible">
+        {ORBIT_LABELS.map(def => {
+          const pos = orbitLayout[def.id];
+          if (!pos) return null;
+          if (!orbitLineRefs.current[def.id]) orbitLineRefs.current[def.id] = {};
+          const slot = orbitLineRefs.current[def.id];
+          const isActive = activeLabelId === def.id;
+          return (
+            <g key={def.id}>
+              <line
+                ref={el => { slot.glow = el; }}
+                x1={pos.lineEndX}
+                y1={pos.py}
+                x2={pos.ax}
+                y2={pos.ay}
+                stroke={def.color}
+                strokeWidth={isActive ? '3' : '2'}
+                opacity={isActive ? '0.35' : '0.16'}
+              />
+              <line
+                ref={el => { slot.line = el; }}
+                x1={pos.lineEndX}
+                y1={pos.py}
+                x2={pos.ax}
+                y2={pos.ay}
+                stroke={def.color}
+                strokeWidth={isActive ? '1.6' : '1.1'}
+                opacity={isActive ? '0.95' : '0.52'}
+              />
+              <circle
+                ref={el => { slot.halo = el; }}
+                cx={pos.ax}
+                cy={pos.ay}
+                r={isActive ? '6' : '4.5'}
+                fill={def.color}
+                opacity={isActive ? '0.55' : '0.32'}
+              />
+              <circle
+                ref={el => { slot.dot = el; }}
+                cx={pos.ax}
+                cy={pos.ay}
+                r="2"
+                fill="#ffffff"
+                opacity={isActive ? '1' : '0.88'}
+              />
+            </g>
+          );
+        })}
+      </svg>
+
+      {/* 4 Clean Interactive Theme Labels Orbiting the Earth */}
+      {ORBIT_LABELS.map(def => {
+        const pos = orbitLayout[def.id];
+        if (!pos) return null;
+        const Icon = def.icon;
+        const isActive = activeLabelId === def.id;
+        return (
+          <button
+            key={def.id}
+            type="button"
+            onClick={() => handleOrbitClick(def)}
+            title={isActive ? `Open ${def.label}` : `Spin Earth & explore ${def.label}`}
+            style={{
+              left: `${pos.px}px`,
+              top: `${pos.py}px`,
+              transform: 'translate(-50%, -50%)',
+              borderColor: isActive ? `${def.color}aa` : 'rgba(255, 255, 255, 0.22)',
+              boxShadow: isActive
+                ? `0 0 22px ${def.color}55, 0 8px 24px rgba(0, 0, 0, 0.36)`
+                : '0 6px 20px rgba(0, 0, 0, 0.26)',
+            }}
+            className="absolute z-20 flex items-center gap-1.5 px-3 py-1.5 rounded-full border bg-slate-900/55 dark:bg-[#071328]/65 hover:bg-slate-900/75 text-white text-[11px] sm:text-xs font-semibold backdrop-blur-xl transition-all duration-200 hover:scale-105 cursor-pointer pointer-events-auto whitespace-nowrap"
+          >
+            <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: def.color }} />
+            <span className="leading-none tracking-tight text-white/95">{def.label}</span>
+          </button>
+        );
+      })}
 
       {/* Drag hint at bottom right */}
       <div className="absolute bottom-2 right-3 flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-900/60 dark:bg-black/60 border border-white/10 text-[9.5px] text-cyan-200/80 pointer-events-none backdrop-blur-sm z-10">

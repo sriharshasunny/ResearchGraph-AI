@@ -21,92 +21,103 @@ import { ProfileModal } from './ProfileModal';
 type NavTone = {
   idle: string;
   activeTile: string;
+  activeIcon: string;
   activeRow: string;
   activeText: string;
   activeBar: string;
   activeBadge: string;
 };
 
-// Soft, low-border blended liquid styling: icons float cleanly without heavy button-like outlines; subtle colored liquid sheen appears on hover/active.
+// Soft, low-border blended liquid styling: icons float cleanly without heavy button-like outlines; active icon glows with its own color beside a thicker glowing indicator bar.
 const TONES: Record<string, NavTone> = {
   dashboard: {
     idle: 'bg-transparent text-blue-600/85 ring-1 ring-inset ring-blue-400/[0.15] group-hover:bg-blue-500/[0.06] group-hover:ring-blue-400/35 dark:text-sky-400/90 dark:ring-sky-400/[0.12] dark:group-hover:bg-sky-400/[0.08] dark:group-hover:ring-sky-400/30',
-    activeTile: 'bg-blue-500/[0.09] text-blue-600 ring-1 ring-inset ring-blue-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-sky-400/[0.12] dark:text-sky-300 dark:ring-sky-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-blue-500/[0.06] ring-1 ring-inset ring-blue-400/20 dark:bg-white/[0.035] dark:ring-sky-400/20',
+    activeTile: 'bg-blue-500/[0.14] text-blue-600 ring-1 ring-inset ring-blue-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(59,130,246,0.52),0_4px_12px_-2px_rgba(59,130,246,0.34)] dark:bg-sky-400/[0.16] dark:text-sky-300 dark:ring-sky-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(56,189,248,0.58),0_4px_14px_-2px_rgba(56,189,248,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(59,130,246,0.68)] dark:drop-shadow-[0_0_8px_rgba(56,189,248,0.82)]',
+    activeRow: 'bg-blue-500/[0.07] ring-1 ring-inset ring-blue-400/25 dark:bg-sky-400/[0.06] dark:ring-sky-400/25',
     activeText: 'text-blue-700 dark:text-sky-300',
-    activeBar: 'bg-gradient-to-b from-blue-500 to-sky-400',
+    activeBar: 'bg-gradient-to-b from-blue-600 via-blue-500 to-sky-400 shadow-[0_0_12px_rgba(59,130,246,0.6)] dark:shadow-[0_0_14px_rgba(56,189,248,0.7)]',
     activeBadge: 'bg-blue-500/10 text-blue-700 dark:bg-sky-400/15 dark:text-sky-300',
   },
   workspace: {
     idle: 'bg-transparent text-indigo-600/85 ring-1 ring-inset ring-indigo-400/[0.15] group-hover:bg-indigo-500/[0.06] group-hover:ring-indigo-400/35 dark:text-indigo-400/90 dark:ring-indigo-400/[0.12] dark:group-hover:bg-indigo-400/[0.08] dark:group-hover:ring-indigo-400/30',
-    activeTile: 'bg-indigo-500/[0.09] text-indigo-600 ring-1 ring-inset ring-indigo-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-indigo-400/[0.12] dark:text-indigo-300 dark:ring-indigo-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-indigo-500/[0.06] ring-1 ring-inset ring-indigo-400/20 dark:bg-white/[0.035] dark:ring-indigo-400/20',
+    activeTile: 'bg-indigo-500/[0.14] text-indigo-600 ring-1 ring-inset ring-indigo-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(99,102,241,0.52),0_4px_12px_-2px_rgba(99,102,241,0.34)] dark:bg-indigo-400/[0.16] dark:text-indigo-300 dark:ring-indigo-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(129,140,248,0.58),0_4px_14px_-2px_rgba(129,140,248,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(99,102,241,0.68)] dark:drop-shadow-[0_0_8px_rgba(129,140,248,0.82)]',
+    activeRow: 'bg-indigo-500/[0.07] ring-1 ring-inset ring-indigo-400/25 dark:bg-indigo-400/[0.06] dark:ring-indigo-400/25',
     activeText: 'text-indigo-700 dark:text-indigo-300',
-    activeBar: 'bg-gradient-to-b from-indigo-500 to-violet-400',
+    activeBar: 'bg-gradient-to-b from-indigo-600 via-indigo-500 to-violet-400 shadow-[0_0_12px_rgba(99,102,241,0.6)] dark:shadow-[0_0_14px_rgba(129,140,248,0.7)]',
     activeBadge: 'bg-indigo-500/10 text-indigo-700 dark:bg-indigo-400/15 dark:text-indigo-300',
   },
   search: {
     idle: 'bg-transparent text-sky-600/85 ring-1 ring-inset ring-sky-400/[0.15] group-hover:bg-sky-500/[0.06] group-hover:ring-sky-400/35 dark:text-cyan-400/90 dark:ring-cyan-400/[0.12] dark:group-hover:bg-cyan-400/[0.08] dark:group-hover:ring-cyan-400/30',
-    activeTile: 'bg-sky-500/[0.09] text-sky-600 ring-1 ring-inset ring-sky-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-cyan-400/[0.12] dark:text-cyan-300 dark:ring-cyan-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-sky-500/[0.06] ring-1 ring-inset ring-sky-400/20 dark:bg-white/[0.035] dark:ring-cyan-400/20',
+    activeTile: 'bg-sky-500/[0.14] text-sky-600 ring-1 ring-inset ring-sky-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(14,165,233,0.52),0_4px_12px_-2px_rgba(14,165,233,0.34)] dark:bg-cyan-400/[0.16] dark:text-cyan-300 dark:ring-cyan-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(34,211,238,0.58),0_4px_14px_-2px_rgba(34,211,238,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(14,165,233,0.68)] dark:drop-shadow-[0_0_8px_rgba(34,211,238,0.82)]',
+    activeRow: 'bg-sky-500/[0.07] ring-1 ring-inset ring-sky-400/25 dark:bg-cyan-400/[0.06] dark:ring-cyan-400/25',
     activeText: 'text-sky-700 dark:text-cyan-300',
-    activeBar: 'bg-gradient-to-b from-sky-500 to-cyan-400',
+    activeBar: 'bg-gradient-to-b from-sky-600 via-sky-500 to-cyan-400 shadow-[0_0_12px_rgba(14,165,233,0.6)] dark:shadow-[0_0_14px_rgba(34,211,238,0.7)]',
     activeBadge: 'bg-sky-500/10 text-sky-700 dark:bg-cyan-400/15 dark:text-cyan-300',
   },
   saved: {
     idle: 'bg-transparent text-amber-600/85 ring-1 ring-inset ring-amber-400/[0.18] group-hover:bg-amber-500/[0.06] group-hover:ring-amber-400/38 dark:text-amber-400/90 dark:ring-amber-400/[0.14] dark:group-hover:bg-amber-400/[0.08] dark:group-hover:ring-amber-400/32',
-    activeTile: 'bg-amber-500/[0.10] text-amber-600 ring-1 ring-inset ring-amber-400/42 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-amber-400/[0.12] dark:text-amber-300 dark:ring-amber-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-amber-500/[0.06] ring-1 ring-inset ring-amber-400/22 dark:bg-white/[0.035] dark:ring-amber-400/20',
+    activeTile: 'bg-amber-500/[0.15] text-amber-600 ring-1 ring-inset ring-amber-400/58 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(245,158,11,0.52),0_4px_12px_-2px_rgba(245,158,11,0.34)] dark:bg-amber-400/[0.16] dark:text-amber-300 dark:ring-amber-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(251,191,36,0.56),0_4px_14px_-2px_rgba(251,191,36,0.34)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(245,158,11,0.68)] dark:drop-shadow-[0_0_8px_rgba(251,191,36,0.8)]',
+    activeRow: 'bg-amber-500/[0.07] ring-1 ring-inset ring-amber-400/25 dark:bg-amber-400/[0.06] dark:ring-amber-400/25',
     activeText: 'text-amber-700 dark:text-amber-300',
-    activeBar: 'bg-gradient-to-b from-amber-500 to-orange-400',
+    activeBar: 'bg-gradient-to-b from-amber-500 via-amber-400 to-orange-400 shadow-[0_0_12px_rgba(245,158,11,0.6)] dark:shadow-[0_0_14px_rgba(251,191,36,0.7)]',
     activeBadge: 'bg-amber-500/10 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300',
   },
   history: {
     idle: 'bg-transparent text-slate-600/85 ring-1 ring-inset ring-slate-400/[0.16] group-hover:bg-slate-500/[0.06] group-hover:ring-slate-400/35 dark:text-slate-300/85 dark:ring-slate-400/[0.12] dark:group-hover:bg-slate-400/[0.08] dark:group-hover:ring-slate-400/30',
-    activeTile: 'bg-slate-500/[0.09] text-slate-700 ring-1 ring-inset ring-slate-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-slate-400/[0.12] dark:text-slate-200 dark:ring-slate-300/35 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-slate-500/[0.06] ring-1 ring-inset ring-slate-400/20 dark:bg-white/[0.035] dark:ring-slate-400/20',
+    activeTile: 'bg-slate-500/[0.14] text-slate-700 ring-1 ring-inset ring-slate-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(100,116,139,0.46),0_4px_12px_-2px_rgba(100,116,139,0.3)] dark:bg-slate-400/[0.16] dark:text-slate-100 dark:ring-slate-300/50 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(148,163,184,0.52),0_4px_14px_-2px_rgba(148,163,184,0.32)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(100,116,139,0.6)] dark:drop-shadow-[0_0_8px_rgba(203,213,225,0.75)]',
+    activeRow: 'bg-slate-500/[0.07] ring-1 ring-inset ring-slate-400/25 dark:bg-slate-400/[0.06] dark:ring-slate-400/25',
     activeText: 'text-slate-800 dark:text-slate-200',
-    activeBar: 'bg-gradient-to-b from-slate-500 to-blue-400',
+    activeBar: 'bg-gradient-to-b from-slate-600 via-slate-500 to-blue-400 shadow-[0_0_12px_rgba(100,116,139,0.55)] dark:shadow-[0_0_14px_rgba(148,163,184,0.65)]',
     activeBadge: 'bg-slate-500/10 text-slate-700 dark:bg-slate-400/15 dark:text-slate-200',
   },
   chat: {
     idle: 'bg-transparent text-purple-600/85 ring-1 ring-inset ring-purple-400/[0.15] group-hover:bg-purple-500/[0.06] group-hover:ring-purple-400/35 dark:text-purple-400/90 dark:ring-purple-400/[0.12] dark:group-hover:bg-purple-400/[0.08] dark:group-hover:ring-purple-400/30',
-    activeTile: 'bg-purple-500/[0.09] text-purple-600 ring-1 ring-inset ring-purple-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-purple-400/[0.12] dark:text-purple-300 dark:ring-purple-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-purple-500/[0.06] ring-1 ring-inset ring-purple-400/20 dark:bg-white/[0.035] dark:ring-purple-400/20',
+    activeTile: 'bg-purple-500/[0.14] text-purple-600 ring-1 ring-inset ring-purple-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(168,85,247,0.52),0_4px_12px_-2px_rgba(168,85,247,0.34)] dark:bg-purple-400/[0.16] dark:text-purple-300 dark:ring-purple-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(192,132,252,0.58),0_4px_14px_-2px_rgba(192,132,252,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(168,85,247,0.68)] dark:drop-shadow-[0_0_8px_rgba(192,132,252,0.82)]',
+    activeRow: 'bg-purple-500/[0.07] ring-1 ring-inset ring-purple-400/25 dark:bg-purple-400/[0.06] dark:ring-purple-400/25',
     activeText: 'text-purple-700 dark:text-purple-300',
-    activeBar: 'bg-gradient-to-b from-purple-500 to-fuchsia-400',
+    activeBar: 'bg-gradient-to-b from-purple-600 via-purple-500 to-fuchsia-400 shadow-[0_0_12px_rgba(168,85,247,0.6)] dark:shadow-[0_0_14px_rgba(192,132,252,0.7)]',
     activeBadge: 'bg-purple-500/10 text-purple-700 dark:bg-purple-400/15 dark:text-purple-300',
   },
   graph: {
     idle: 'bg-transparent text-emerald-600/85 ring-1 ring-inset ring-emerald-400/[0.15] group-hover:bg-emerald-500/[0.06] group-hover:ring-emerald-400/35 dark:text-emerald-400/90 dark:ring-emerald-400/[0.12] dark:group-hover:bg-emerald-400/[0.08] dark:group-hover:ring-emerald-400/30',
-    activeTile: 'bg-emerald-500/[0.09] text-emerald-600 ring-1 ring-inset ring-emerald-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-emerald-400/[0.12] dark:text-emerald-300 dark:ring-emerald-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-emerald-500/[0.06] ring-1 ring-inset ring-emerald-400/20 dark:bg-white/[0.035] dark:ring-emerald-400/20',
+    activeTile: 'bg-emerald-500/[0.14] text-emerald-600 ring-1 ring-inset ring-emerald-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(16,185,129,0.52),0_4px_12px_-2px_rgba(16,185,129,0.34)] dark:bg-emerald-400/[0.16] dark:text-emerald-300 dark:ring-emerald-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(52,211,153,0.58),0_4px_14px_-2px_rgba(52,211,153,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(16,185,129,0.68)] dark:drop-shadow-[0_0_8px_rgba(52,211,153,0.82)]',
+    activeRow: 'bg-emerald-500/[0.07] ring-1 ring-inset ring-emerald-400/25 dark:bg-emerald-400/[0.06] dark:ring-emerald-400/25',
     activeText: 'text-emerald-700 dark:text-emerald-300',
-    activeBar: 'bg-gradient-to-b from-emerald-500 to-teal-400',
+    activeBar: 'bg-gradient-to-b from-emerald-600 via-emerald-500 to-teal-400 shadow-[0_0_12px_rgba(16,185,129,0.6)] dark:shadow-[0_0_14px_rgba(52,211,153,0.7)]',
     activeBadge: 'bg-emerald-500/10 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300',
   },
   compare: {
     idle: 'bg-transparent text-rose-600/85 ring-1 ring-inset ring-rose-400/[0.15] group-hover:bg-rose-500/[0.06] group-hover:ring-rose-400/35 dark:text-rose-400/90 dark:ring-rose-400/[0.12] dark:group-hover:bg-rose-400/[0.08] dark:group-hover:ring-rose-400/30',
-    activeTile: 'bg-rose-500/[0.09] text-rose-600 ring-1 ring-inset ring-rose-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-rose-400/[0.12] dark:text-rose-300 dark:ring-rose-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-rose-500/[0.06] ring-1 ring-inset ring-rose-400/20 dark:bg-white/[0.035] dark:ring-rose-400/20',
+    activeTile: 'bg-rose-500/[0.14] text-rose-600 ring-1 ring-inset ring-rose-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(244,63,94,0.52),0_4px_12px_-2px_rgba(244,63,94,0.34)] dark:bg-rose-400/[0.16] dark:text-rose-300 dark:ring-rose-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(251,113,133,0.58),0_4px_14px_-2px_rgba(251,113,133,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(244,63,94,0.68)] dark:drop-shadow-[0_0_8px_rgba(251,113,133,0.82)]',
+    activeRow: 'bg-rose-500/[0.07] ring-1 ring-inset ring-rose-400/25 dark:bg-rose-400/[0.06] dark:ring-rose-400/25',
     activeText: 'text-rose-700 dark:text-rose-300',
-    activeBar: 'bg-gradient-to-b from-rose-500 to-pink-400',
+    activeBar: 'bg-gradient-to-b from-rose-600 via-rose-500 to-pink-400 shadow-[0_0_12px_rgba(244,63,94,0.6)] dark:shadow-[0_0_14px_rgba(251,113,133,0.7)]',
     activeBadge: 'bg-rose-500/10 text-rose-700 dark:bg-rose-400/15 dark:text-rose-300',
   },
   literature: {
     idle: 'bg-transparent text-teal-600/85 ring-1 ring-inset ring-teal-400/[0.15] group-hover:bg-teal-500/[0.06] group-hover:ring-teal-400/35 dark:text-teal-400/90 dark:ring-teal-400/[0.12] dark:group-hover:bg-teal-400/[0.08] dark:group-hover:ring-teal-400/30',
-    activeTile: 'bg-teal-500/[0.09] text-teal-600 ring-1 ring-inset ring-teal-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-teal-400/[0.12] dark:text-teal-300 dark:ring-teal-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-teal-500/[0.06] ring-1 ring-inset ring-teal-400/20 dark:bg-white/[0.035] dark:ring-teal-400/20',
+    activeTile: 'bg-teal-500/[0.14] text-teal-600 ring-1 ring-inset ring-teal-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(20,184,166,0.52),0_4px_12px_-2px_rgba(20,184,166,0.34)] dark:bg-teal-400/[0.16] dark:text-teal-300 dark:ring-teal-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(45,212,191,0.58),0_4px_14px_-2px_rgba(45,212,191,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(20,184,166,0.68)] dark:drop-shadow-[0_0_8px_rgba(45,212,191,0.82)]',
+    activeRow: 'bg-teal-500/[0.07] ring-1 ring-inset ring-teal-400/25 dark:bg-teal-400/[0.06] dark:ring-teal-400/25',
     activeText: 'text-teal-700 dark:text-teal-300',
-    activeBar: 'bg-gradient-to-b from-teal-500 to-emerald-400',
+    activeBar: 'bg-gradient-to-b from-teal-600 via-teal-500 to-emerald-400 shadow-[0_0_12px_rgba(20,184,166,0.6)] dark:shadow-[0_0_14px_rgba(45,212,191,0.7)]',
     activeBadge: 'bg-teal-500/10 text-teal-700 dark:bg-teal-400/15 dark:text-teal-300',
   },
   gaps: {
     idle: 'bg-transparent text-orange-600/85 ring-1 ring-inset ring-orange-400/[0.15] group-hover:bg-orange-500/[0.06] group-hover:ring-orange-400/35 dark:text-orange-400/90 dark:ring-orange-400/[0.12] dark:group-hover:bg-orange-400/[0.08] dark:group-hover:ring-orange-400/30',
-    activeTile: 'bg-orange-500/[0.09] text-orange-600 ring-1 ring-inset ring-orange-400/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)] dark:bg-orange-400/[0.12] dark:text-orange-300 dark:ring-orange-400/40 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
-    activeRow: 'bg-orange-500/[0.06] ring-1 ring-inset ring-orange-400/20 dark:bg-white/[0.035] dark:ring-orange-400/20',
+    activeTile: 'bg-orange-500/[0.14] text-orange-600 ring-1 ring-inset ring-orange-400/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_0_16px_-1px_rgba(249,115,22,0.52),0_4px_12px_-2px_rgba(249,115,22,0.34)] dark:bg-orange-400/[0.16] dark:text-orange-300 dark:ring-orange-400/55 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_0_20px_-1px_rgba(251,146,60,0.58),0_4px_14px_-2px_rgba(251,146,60,0.36)]',
+    activeIcon: 'drop-shadow-[0_0_6px_rgba(249,115,22,0.68)] dark:drop-shadow-[0_0_8px_rgba(251,146,60,0.82)]',
+    activeRow: 'bg-orange-500/[0.07] ring-1 ring-inset ring-orange-400/25 dark:bg-orange-400/[0.06] dark:ring-orange-400/25',
     activeText: 'text-orange-700 dark:text-orange-300',
-    activeBar: 'bg-gradient-to-b from-orange-500 to-rose-400',
+    activeBar: 'bg-gradient-to-b from-orange-600 via-orange-500 to-rose-400 shadow-[0_0_12px_rgba(249,115,22,0.6)] dark:shadow-[0_0_14px_rgba(251,146,60,0.7)]',
     activeBadge: 'bg-orange-500/10 text-orange-700 dark:bg-orange-400/15 dark:text-orange-300',
   },
 };
@@ -238,7 +249,7 @@ export const Sidebar: React.FC = () => {
                         layoutId={`sidebar-active-bar-${surfaceId}`}
                         aria-hidden="true"
                         transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 450, damping: 36 }}
-                        className={`pointer-events-none absolute inset-y-2.5 left-0 w-[3px] rounded-r-full ${tone.activeBar}`}
+                        className={`pointer-events-none absolute inset-y-1.5 left-0 w-[5px] rounded-r-full ${tone.activeBar}`}
                       />
                     )}
                     <span
@@ -246,7 +257,7 @@ export const Sidebar: React.FC = () => {
                         isActive ? tone.activeTile : tone.idle
                       }`}
                     >
-                      <Icon className="size-[17px] stroke-[1.9]" />
+                      <Icon className={`size-[17px] transition-[filter] duration-150 ${isActive ? `stroke-[2.2] ${tone.activeIcon}` : 'stroke-[1.9]'}`} />
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
@@ -341,7 +352,7 @@ export const Sidebar: React.FC = () => {
                         layoutId="compact-nav-bar"
                         transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 500, damping: 38 }}
                         aria-hidden="true"
-                        className={`pointer-events-none absolute -left-1.5 top-2.5 h-6 w-[3px] rounded-r-full ${tone.activeBar}`}
+                        className={`pointer-events-none absolute -left-1.5 top-2 h-7 w-[5px] rounded-r-full ${tone.activeBar}`}
                       />
                     )}
                     <span
@@ -349,7 +360,7 @@ export const Sidebar: React.FC = () => {
                         isActive ? tone.activeTile : tone.idle
                       }`}
                     >
-                      <Icon className="size-[18px] stroke-[1.9]" />
+                      <Icon className={`size-[18px] transition-[filter] duration-150 ${isActive ? `stroke-[2.2] ${tone.activeIcon}` : 'stroke-[1.9]'}`} />
                     </span>
                     <span
                       className={`mt-1 block max-w-full truncate text-[10px] leading-none tracking-[-0.01em] ${
