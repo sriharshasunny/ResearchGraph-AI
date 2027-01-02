@@ -1,20 +1,9 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { useApp } from '../context/AppContext';
 import { GLOBE_RAW_BASE64 } from './researchGraphGlobeRaw';
-import type { PageType } from '../types';
 import { BIRD_CONFIG, BirdBehaviorController, type BirdAnchors } from './birdBehaviorController';
 import { UFO_CONFIG, UfoBehaviorController } from './ufoBehaviorController';
-import {
-  Network,
-  Sparkles,
-  Layers,
-  Link2,
-  FileText,
-  Users,
-  Database,
-  RotateCcw
-} from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 
 interface ResearchKnowledgeCoreProps {
   onNavigate?: (target: string) => void;
@@ -135,88 +124,11 @@ function detectCorePerfProfile(): CorePerfProfile {
   };
 }
 
-export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ onNavigate, searchBarRef, searchButtonRef }) => {
-  const { setActivePage, setSearchQuery } = useApp();
+export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ searchBarRef, searchButtonRef }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const globeDragRef = useRef<HTMLDivElement>(null);
 
-  const handleAction = useCallback((page: string) => {
-    if (onNavigate) onNavigate(page);
-    else setActivePage(page as PageType);
-  }, [onNavigate, setActivePage]);
-
-  const handleSearch = useCallback((term: string) => {
-    if (onNavigate) onNavigate(term);
-    else {
-      setSearchQuery(term);
-      setActivePage('search');
-    }
-  }, [onNavigate, setSearchQuery, setActivePage]);
-
-  // 7 HUD Navigation Pills — arranged strictly on the RIGHT side of the 3D Earth Globe
-  const pillDefs = [
-    {
-      id: 'papers',
-      name: 'Research Papers',
-      tag: '204M+',
-      color: '#38bdf8',
-      icon: FileText,
-      action: () => handleAction('search')
-    },
-    {
-      id: 'authors',
-      name: 'Authors',
-      tag: '12.4M+',
-      color: '#14b8a6',
-      icon: Users,
-      action: () => handleSearch('Research authors')
-    },
-    {
-      id: 'graph',
-      name: 'Knowledge Graph',
-      tag: 'AI-Core',
-      color: '#10b981',
-      icon: Network,
-      action: () => handleAction('graph')
-    },
-    {
-      id: 'insights',
-      name: 'AI Insights',
-      tag: 'Consensus',
-      color: '#a855f7',
-      icon: Sparkles,
-      action: () => handleAction('chat')
-    },
-    {
-      id: 'concepts',
-      name: 'Concepts',
-      tag: '1.8M+',
-      color: '#818cf8',
-      icon: Layers,
-      action: () => handleSearch('Ontological concepts')
-    },
-    {
-      id: 'datasets',
-      name: 'Datasets',
-      tag: '85K+',
-      color: '#f59e0b',
-      icon: Database,
-      action: () => handleSearch('Empirical datasets')
-    },
-    {
-      id: 'citations',
-      name: 'Citations',
-      tag: '1.24B+',
-      color: '#ec4899',
-      icon: Link2,
-      action: () => handleAction('graph')
-    }
-  ];
-
-  const [pillPositions, setPillPositions] = useState<
-    Record<string, { y: number }>
-  >({});
   const [perf] = useState<CorePerfProfile>(detectCorePerfProfile);
 
   useEffect(() => {
@@ -1503,13 +1415,13 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const tmpCarryOffset = new THREE.Vector3(0, -0.045, 0.02);
     const tmpLocalImpact = new THREE.Vector3();
 
-    const computeAndCommitPillLayout = () => {
+    const computeAndCommitGlobeLayout = () => {
       const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
       const vw = vh * (W / H);
       if (W >= 1150) {
-        tmpBaseGlobePos.set(0.49 * vw, 0, 0);
+        tmpBaseGlobePos.set(0.66 * vw, 0, 0);
       } else if (W >= 900) {
-        tmpBaseGlobePos.set(0.42 * vw, 0, 0);
+        tmpBaseGlobePos.set(0.56 * vw, 0, 0);
       } else {
         tmpBaseGlobePos.set(0, -vh * 0.28, 0);
       }
@@ -1526,16 +1438,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         globeDragRef.current.style.width = `${(hitR * 2).toFixed(1)}px`;
         globeDragRef.current.style.height = `${(hitR * 2).toFixed(1)}px`;
       }
-      const totalPills = pillDefs.length;
-      const nextPos: Record<string, { y: number }> = {};
-
-      pillDefs.forEach((p, index) => {
-        const tSlot = (index - (totalPills - 1) / 2) / ((totalPills - 1) / 2);
-        const stepY = Math.min(48, Math.max(40, (H - 96) / 6));
-        const py = THREE.MathUtils.clamp(G_Y + tSlot * (3 * stepY), 26, H - 30);
-        nextPos[p.id] = { y: py };
-      });
-      setPillPositions(nextPos);
     };
 
     const handleResize = () => {
@@ -1545,10 +1447,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       camera.aspect = W / H;
       camera.updateProjectionMatrix();
       renderer.setSize(W, H);
-      computeAndCommitPillLayout();
+      computeAndCommitGlobeLayout();
     };
 
-    computeAndCommitPillLayout();
+    computeAndCommitGlobeLayout();
 
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(container);
@@ -1699,10 +1601,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const vw = vh * (W / H);
       const bobY = Math.sin(elapsed * 0.9) * 0.03;
       if (W >= 1150) {
-        masterGlobe.position.x = 0.49 * vw;
+        masterGlobe.position.x = 0.66 * vw;
         masterGlobe.position.y = bobY;
       } else if (W >= 900) {
-        masterGlobe.position.x = 0.42 * vw;
+        masterGlobe.position.x = 0.56 * vw;
         masterGlobe.position.y = bobY;
       } else {
         masterGlobe.position.x = 0;
@@ -2116,37 +2018,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         className="absolute rounded-full cursor-grab active:cursor-grabbing pointer-events-auto z-[5]"
         aria-hidden="true"
       />
-
-      {/* 7 Clean, Simple Stacked Frosted-Glass HUD Pills (no radiating lines/dots) */}
-      {pillDefs.map(p => {
-        const pos = pillPositions[p.id];
-        if (!pos) return null;
-        const Icon = p.icon;
-        return (
-          <button
-            key={p.id}
-            type="button"
-            onClick={p.action}
-            style={{
-              right: '18px',
-              top: `${pos.y}px`,
-              transform: 'translateY(-50%)',
-            }}
-            className="absolute z-20 flex items-center gap-2 px-3 py-1.5 rounded-full border border-white/20 bg-slate-900/45 dark:bg-[#071328]/55 hover:bg-slate-800/65 dark:hover:bg-[#0c1f44]/75 text-white text-[11px] sm:text-xs font-medium backdrop-blur-xl shadow-[0_6px_24px_rgba(0,0,0,0.28)] transition-all duration-200 hover:scale-[1.03] hover:border-white/35 cursor-pointer pointer-events-auto whitespace-nowrap group"
-          >
-            <Icon
-              className="w-3.5 h-3.5 flex-shrink-0 transition-transform group-hover:scale-110"
-              style={{ color: p.color }}
-            />
-            <span className="leading-none text-white/95 group-hover:text-white tracking-tight transition-colors">
-              {p.name}
-            </span>
-            <span className="text-[9.5px] sm:text-[10px] font-mono px-1.5 py-0.5 rounded-full font-semibold leading-none bg-white/12 text-white/90 border border-white/15 group-hover:bg-white/20 transition-colors">
-              {p.tag}
-            </span>
-          </button>
-        );
-      })}
 
       {/* Drag hint at bottom right */}
       <div className="absolute bottom-2 right-3 flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-900/60 dark:bg-black/60 border border-white/10 text-[9.5px] text-cyan-200/80 pointer-events-none backdrop-blur-sm z-10">
