@@ -47,7 +47,7 @@ const navGroups = [
       {
         id: 'workspace',
         label: 'Workspace',
-        rail: 'Workspace',
+        rail: 'Space',
         description: 'Projects, upload & chat',
         icon: FolderKanban,
         tone: {
@@ -412,16 +412,16 @@ export const Sidebar: React.FC = () => {
                       animate={reduceMotion ? undefined : { scale: isActive ? 1.12 : 1 }}
                       transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
                       className={`relative grid size-6 place-items-center bg-transparent transition-opacity duration-150 ${tone.iconColor} ${
-                        isActive ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
+                        isActive ? 'opacity-100' : 'opacity-85 group-hover:opacity-100'
                       }`}
                     >
-                      <Icon className={`size-[18px] ${isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'}`} />
+                      <Icon className={`size-[19px] ${isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'}`} />
                     </motion.span>
                     <span
-                      className={`relative mt-1 block max-w-[54px] truncate text-[9px] leading-none tracking-[-0.01em] transition-colors duration-150 ${
+                      className={`relative mt-1 block max-w-full truncate px-1 text-[9.5px] leading-none tracking-[-0.01em] transition-colors duration-150 ${
                         isActive
                           ? `font-bold ${tone.activeText}`
-                          : 'font-medium text-slate-500 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:text-white'
+                          : 'font-medium text-slate-600 group-hover:text-slate-950 dark:text-slate-300 dark:group-hover:text-white'
                       }`}
                     >
                       {rail}
@@ -444,9 +444,9 @@ export const Sidebar: React.FC = () => {
           className="group relative mx-auto flex h-[50px] w-full flex-col items-center justify-center rounded-2xl border border-transparent transition-[background-color,border-color,box-shadow] duration-150 hover:border-[#5E5CE6]/30 hover:bg-white/85 hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_4px_12px_-5px_rgba(94,92,230,0.3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:hover:border-[#8E8CFF]/35 dark:hover:bg-white/10 dark:hover:shadow-none"
         >
           <span className="grid size-6 place-items-center text-[#5E5CE6] opacity-85 transition-opacity duration-150 group-hover:opacity-100 dark:text-[#8E8CFF]">
-            <UserRound className="size-[18px] stroke-[1.95]" />
+            <UserRound className="size-[19px] stroke-[1.95]" />
           </span>
-          <span className="mt-1 block text-[9px] font-medium leading-none text-slate-500 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:text-white">
+          <span className="mt-1 block text-[9.5px] font-medium leading-none tracking-[-0.01em] text-slate-600 group-hover:text-slate-950 dark:text-slate-300 dark:group-hover:text-white">
             Profile
           </span>
         </motion.button>
