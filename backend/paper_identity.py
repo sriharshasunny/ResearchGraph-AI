@@ -1,7 +1,10 @@
 """Transactional Supabase paper identity resolution service."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
+import json
+import logging
 import os
 import re
 from typing import Any, Literal, Sequence
@@ -9,6 +12,8 @@ from urllib.parse import urlparse
 import uuid
 
 import requests
+
+logger = logging.getLogger("researchgraph.paper_identity")
 
 try:
     from .auth import AuthenticatedCaller
@@ -336,17 +341,19 @@ def _postgrest_request(
     *,
     project_url: str,
     publishable_key: str,
-    access_token: str,
+    access_token: str | None = None,
+    api_key: str | None = None,
     resource: str,
     params: dict[str, str] | None = None,
     json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
     prefer: str | None = None,
 ) -> list[dict[str, Any]]:
-    headers = {
-        "apikey": publishable_key,
-        "Authorization": f"Bearer {access_token}",
+    headers: dict[str, str] = {
+        "apikey": api_key if api_key is not None else publishable_key,
         "Accept": "application/json",
     }
+    if access_token is not None:
+        headers["Authorization"] = f"Bearer {access_token}"
     if json_body is not None:
         headers["Content-Type"] = "application/json"
     if prefer:
@@ -733,6 +740,149 @@ def append_research_chat_message(caller: AuthenticatedCaller, session_id: str,
     return rows[0]
 
 
+_ACTIVITY_CATEGORIES = ("workspace", "paper", "search", "chat", "research", "organization")
+_ACTIVITY_FORBIDDEN_META_KEYS = frozenset({
+    "access_token", "refresh_token", "token", "password", "secret", "api_key",
+    "apikey", "authorization", "cookie", "session_token", "jwt", "service_role_key",
+    "content", "raw_text", "pdf_bytes", "signed_url",
+})
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _resolve_server_activity_credentials(publishable_key: str) -> tuple[str, str | None]:
+    """Return ``(api_key, bearer_token)`` for trusted server-side activity writes.
+
+    Supports both modern Supabase secret API keys (``sb_secret_...``, sent only via
+    the ``apikey`` header and never as ``Authorization: Bearer``) and legacy
+    service-role JWTs (validated to contain ``role == 'service_role'`` without ever
+    logging or exposing the secret value).
+    """
+    raw_secret = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+    source_name = "SUPABASE_SECRET_KEY"
+    if not raw_secret:
+        raw_secret = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+        source_name = "SUPABASE_SERVICE_ROLE_KEY"
+    if not raw_secret:
+        raise IdentityConfigurationError(
+            "SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY is required for trusted activity writes."
+        )
+    if raw_secret.startswith("sb_secret_"):
+        return raw_secret, None
+
+    parts = raw_secret.split(".")
+    if len(parts) != 3 or not all(parts):
+        raise IdentityConfigurationError(
+            f"{source_name} is not a supported Supabase secret key or service-role JWT."
+        )
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise IdentityConfigurationError(
+            f"{source_name} contains a malformed JWT payload."
+        ) from exc
+    if not isinstance(payload, dict) or payload.get("role") != "service_role":
+        raise IdentityConfigurationError(
+            f"{source_name} must carry the 'service_role' claim for trusted activity writes."
+        )
+    return publishable_key, raw_secret
+
+
+def _sanitize_activity_metadata(raw_metadata: Any) -> dict[str, Any]:
+    if not isinstance(raw_metadata, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_metadata.items():
+        if not isinstance(key, str):
+            continue
+        low = key.strip().lower()
+        if not low or low in _ACTIVITY_FORBIDDEN_META_KEYS:
+            continue
+        if isinstance(value, bool) or value is None:
+            cleaned[key] = value
+        elif isinstance(value, (int, float)):
+            cleaned[key] = value
+        elif isinstance(value, str):
+            cleaned[key] = value.strip()[:300]
+    return cleaned
+
+
+def _build_activity_filter_params(
+    caller_uuid: str,
+    *,
+    category: str | None = None,
+    event_type: str | None = None,
+    workspace_id: str | None = None,
+    paper_id: str | None = None,
+    search: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    cursor_created_at: str | None = None,
+    cursor_id: str | None = None,
+) -> dict[str, str]:
+    params: dict[str, str] = {"owner_id": f"eq.{caller_uuid}"}
+    if category:
+        params["category"] = f"eq.{category}"
+    if event_type:
+        params["event_type"] = f"eq.{event_type}"
+    if workspace_id:
+        params["workspace_id"] = f"eq.{normalize_uuid(workspace_id)}"
+    if paper_id:
+        params["paper_id"] = f"eq.{normalize_uuid(paper_id)}"
+    filters: list[str] = []
+    if date_from and _ISO_DATE_RE.fullmatch(date_from.strip()):
+        filters.append(f"created_at.gte.{date_from.strip()}T00:00:00Z")
+    if date_to and _ISO_DATE_RE.fullmatch(date_to.strip()):
+        filters.append(f"created_at.lte.{date_to.strip()}T23:59:59.999999Z")
+    if cursor_created_at and cursor_id:
+        filters.append(
+            f"or(created_at.lt.{cursor_created_at},and(created_at.eq.{cursor_created_at},id.lt.{normalize_uuid(cursor_id)}))"
+        )
+    if search:
+        safe_search = re.sub(r"[^\w\s.-]", "", search, flags=re.UNICODE)[:100].strip()
+        if safe_search:
+            filters.append(f"or(title.ilike.*{safe_search}*,description.ilike.*{safe_search}*)")
+    if filters:
+        params["and"] = f"({','.join(filters)})"
+    return params
+
+
+def _postgrest_count(
+    *,
+    project_url: str,
+    publishable_key: str,
+    access_token: str,
+    resource: str,
+    params: dict[str, str],
+) -> int:
+    headers = {
+        "apikey": publishable_key,
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+        "Prefer": "count=exact",
+    }
+    query_params = {**params, "select": "id", "limit": "1"}
+    try:
+        response = requests.head(
+            f"{project_url}/rest/v1/{resource}",
+            params=query_params,
+            headers=headers,
+            timeout=(3, 10),
+        )
+    except requests.RequestException as exc:
+        raise IdentityServiceUnavailable("Could not reach Supabase identity service.") from exc
+    if response.status_code in (401, 403):
+        raise IdentityAuthenticationError("Authenticated Supabase session is required.")
+    if response.status_code >= 400:
+        raise _map_rpc_error(response.status_code, _parse_json_dict(response))
+    content_range = str(response.headers.get("Content-Range") or "")
+    if "/" in content_range:
+        total_part = content_range.rsplit("/", 1)[-1].strip()
+        if total_part.isdigit():
+            return int(total_part)
+    return 0
+
+
 def list_research_activity(caller: AuthenticatedCaller, *, limit: int = 50,
         cursor_created_at: str | None = None, cursor_id: str | None = None,
         category: str | None = None, event_type: str | None = None,
@@ -741,37 +891,215 @@ def list_research_activity(caller: AuthenticatedCaller, *, limit: int = 50,
         date_to: str | None = None) -> list[dict[str, Any]]:
     caller_uuid, token = _validate_caller(caller)
     project_url, key = _supabase_rpc_config()
-    params = {"select": "*", "owner_id": f"eq.{caller_uuid}", "order": "created_at.desc,id.desc",
-        "limit": str(max(1, min(101, int(limit))))}
-    if category: params["category"] = f"eq.{category}"
-    if event_type: params["event_type"] = f"eq.{event_type}"
-    if workspace_id: params["workspace_id"] = f"eq.{normalize_uuid(workspace_id)}"
-    if paper_id: params["paper_id"] = f"eq.{normalize_uuid(paper_id)}"
-    filters: list[str] = []
-    if date_from: filters.append(f"created_at.gte.{date_from}T00:00:00Z")
-    if date_to: filters.append(f"created_at.lte.{date_to}T23:59:59.999999Z")
-    if cursor_created_at and cursor_id:
-        filters.append(f"or(created_at.lt.{cursor_created_at},and(created_at.eq.{cursor_created_at},id.lt.{normalize_uuid(cursor_id)}))")
-    if search:
-        safe_search = re.sub(r"[^\w\s.-]", "", search, flags=re.UNICODE)[:100].strip()
-        if safe_search:
-            filters.append(f"or(title.ilike.*{safe_search}*,description.ilike.*{safe_search}*)")
-    if filters: params["and"] = f"({','.join(filters)})"
+    params = _build_activity_filter_params(
+        caller_uuid,
+        category=category,
+        event_type=event_type,
+        workspace_id=workspace_id,
+        paper_id=paper_id,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        cursor_created_at=cursor_created_at,
+        cursor_id=cursor_id,
+    )
+    params["select"] = "*"
+    params["order"] = "created_at.desc,id.desc"
+    params["limit"] = str(max(1, min(101, int(limit))))
     return _postgrest_get(project_url=project_url, publishable_key=key, access_token=token,
         resource="research_activity_events", params=params)
+
+
+def get_research_activity_summary(
+    caller: AuthenticatedCaller,
+    *,
+    category: str | None = None,
+    event_type: str | None = None,
+    workspace_id: str | None = None,
+    paper_id: str | None = None,
+    search: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    """Return exact owner-scoped aggregated counts across activities, papers, workspaces, and sessions."""
+    caller_uuid, token = _validate_caller(caller)
+    project_url, key = _supabase_rpc_config()
+    owner_param = {"owner_id": f"eq.{caller_uuid}"}
+
+    total_activities = _postgrest_count(
+        project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_activity_events", params=owner_param,
+    )
+    has_filters = any([category, event_type, workspace_id, paper_id, (search or "").strip(), date_from, date_to])
+    if has_filters:
+        filtered_params = _build_activity_filter_params(
+            caller_uuid,
+            category=category,
+            event_type=event_type,
+            workspace_id=workspace_id,
+            paper_id=paper_id,
+            search=search,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        filtered_activities = _postgrest_count(
+            project_url=project_url, publishable_key=key, access_token=token,
+            resource="research_activity_events", params=filtered_params,
+        )
+    else:
+        filtered_activities = total_activities
+
+    paper_count = _postgrest_count(
+        project_url=project_url, publishable_key=key, access_token=token,
+        resource="papers", params=owner_param,
+    )
+    workspace_count = _postgrest_count(
+        project_url=project_url, publishable_key=key, access_token=token,
+        resource="workspaces", params=owner_param,
+    )
+    session_count = _postgrest_count(
+        project_url=project_url, publishable_key=key, access_token=token,
+        resource="research_chat_sessions", params=owner_param,
+    )
+    by_category = {
+        cat: _postgrest_count(
+            project_url=project_url, publishable_key=key, access_token=token,
+            resource="research_activity_events",
+            params={"owner_id": f"eq.{caller_uuid}", "category": f"eq.{cat}"},
+        )
+        for cat in _ACTIVITY_CATEGORIES
+    }
+    return {
+        "total_activities": total_activities,
+        "filtered_activities": filtered_activities,
+        "paper_count": paper_count,
+        "workspace_count": workspace_count,
+        "session_count": session_count,
+        "by_category": by_category,
+    }
 
 
 def record_research_activity(caller: AuthenticatedCaller, values: dict[str, Any]) -> dict[str, Any] | None:
     caller_uuid, _caller_token = _validate_caller(caller)
     project_url, key = _supabase_rpc_config()
-    server_token = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    if not server_token:
-        raise IdentityConfigurationError("SUPABASE_SERVICE_ROLE_KEY is required for trusted activity writes.")
-    payload = {**values, "owner_id": caller_uuid}
-    rows = _postgrest_request("POST", project_url=project_url, publishable_key=key, access_token=server_token,
-        resource="research_activity_events", params={"select": "*"}, json_body=payload,
-        prefer="return=representation,resolution=ignore-duplicates")
-    return rows[0] if rows else None
+    api_key, bearer_token = _resolve_server_activity_credentials(key)
+    payload = dict(values)
+    payload["owner_id"] = caller_uuid
+    if "metadata" in payload:
+        payload["metadata"] = _sanitize_activity_metadata(payload.get("metadata"))
+    try:
+        rows = _postgrest_request(
+            "POST",
+            project_url=project_url,
+            publishable_key=key,
+            api_key=api_key,
+            access_token=bearer_token,
+            resource="research_activity_events",
+            params={"select": "*"},
+            json_body=payload,
+            prefer="return=representation",
+        )
+        return rows[0] if rows else None
+    except (WorkspaceConflictError, AliasConflictError):
+        # Idempotent duplicate on partial unique index (owner_id, idempotency_key) -> ignore cleanly.
+        if payload.get("idempotency_key"):
+            return None
+        raise
+    except PaperIdentityError as exc:
+        logger.warning(
+            "event=research_activity_write_failed event_type=%s category=%s exc=%s",
+            str(payload.get("event_type") or "unknown"),
+            str(payload.get("category") or "unknown"),
+            type(exc).__name__,
+        )
+        raise
+
+
+def backfill_research_activity_snapshots(caller: AuthenticatedCaller) -> dict[str, int]:
+    """Create clearly-labeled, idempotent creation-timestamp snapshots for existing entities.
+
+    Only records verifiable entity creation times from ``workspaces``, ``papers``, and
+    ``research_chat_sessions``. Never fabricates searches, reads, uploads, or answers.
+    """
+    caller_uuid, _token = _validate_caller(caller)
+    counts = {"workspaces": 0, "papers": 0, "sessions": 0}
+
+    for ws in list_owned_workspaces(caller):
+        if not ws.created_at:
+            continue
+        created = record_research_activity(
+            caller,
+            {
+                "event_type": "workspace_created",
+                "category": "workspace",
+                "title": "Created workspace",
+                "description": (ws.description or ws.name or "")[:1000] or None,
+                "entity_type": "workspace",
+                "entity_id": str(ws.workspace_id),
+                "workspace_id": str(ws.workspace_id),
+                "status": "completed",
+                "metadata": {"source": "backfill", "snapshot": True, "workspace_name": (ws.name or "")[:120]},
+                "idempotency_key": f"backfill:workspace:{ws.workspace_id}",
+                "created_at": ws.created_at,
+            },
+        )
+        if created is not None:
+            counts["workspaces"] += 1
+
+    offset = 0
+    while True:
+        batch = list_owned_papers(caller, limit=500, offset=offset)
+        for paper in batch:
+            if not paper.created_at:
+                continue
+            created = record_research_activity(
+                caller,
+                {
+                    "event_type": "paper_imported",
+                    "category": "paper",
+                    "title": "Paper added to library",
+                    "description": (paper.title or "")[:1000] or None,
+                    "entity_type": "paper",
+                    "entity_id": str(paper.paper_id),
+                    "paper_id": str(paper.paper_id),
+                    "status": "completed",
+                    "metadata": {"source": "backfill", "snapshot": True, "provider": (paper.source_provider or "")[:80]},
+                    "idempotency_key": f"backfill:paper:{paper.paper_id}",
+                    "created_at": paper.created_at,
+                },
+            )
+            if created is not None:
+                counts["papers"] += 1
+        if len(batch) < 500:
+            break
+        offset += len(batch)
+
+    for session in list_research_chat_sessions(caller):
+        sess_id = str(session.get("id") or "")
+        created_at = session.get("created_at")
+        if not sess_id or not created_at:
+            continue
+        created = record_research_activity(
+            caller,
+            {
+                "event_type": "research_session_created",
+                "category": "chat",
+                "title": "Started research session",
+                "description": str(session.get("title") or "")[:1000] or None,
+                "entity_type": "session",
+                "entity_id": sess_id,
+                "session_id": sess_id,
+                "workspace_id": session.get("workspace_id"),
+                "status": "completed",
+                "metadata": {"source": "backfill", "snapshot": True},
+                "idempotency_key": f"backfill:session:{sess_id}",
+                "created_at": created_at,
+            },
+        )
+        if created is not None:
+            counts["sessions"] += 1
+
+    return counts
 
 
 def delete_research_activity(caller: AuthenticatedCaller, event_id: str | None = None) -> int:

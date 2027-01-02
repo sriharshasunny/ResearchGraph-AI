@@ -668,14 +668,38 @@ export const saveResearcherProfile = (input: {
     body: JSON.stringify(input),
   });
 
+export interface ResearchActivitySummary {
+  total_activities: number;
+  filtered_activities: number;
+  paper_count: number;
+  workspace_count: number;
+  session_count: number;
+  by_category: Record<string, number>;
+}
+
 export const listActivityEvents = (params: { limit?: number; cursor?: string; category?: string; search?: string; from?: string; to?: string } = {}, signal?: AbortSignal) => {
   const query = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => { if (value) query.set(key, String(value)); });
   return backendRequest<{ events: ResearchActivityEvent[]; next_cursor: string | null; has_more: boolean }>(`/api/activity/events?${query}`, { signal });
 };
+export const getActivitySummary = (params: { category?: string; search?: string; from?: string; to?: string } = {}, signal?: AbortSignal) => {
+  const query = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => { if (value) query.set(key, String(value)); });
+  return backendRequest<ResearchActivitySummary>(`/api/activity/summary?${query}`, { signal });
+};
+export const backfillActivityHistory = () => backendRequest<{ created: Record<string, number>; total_created: number }>('/api/activity/backfill', { method: 'POST' });
 export const deleteActivityEvent = (id: string) => backendRequest<void>(`/api/activity/events/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const clearActivityEvents = () => backendRequest<void>('/api/activity/events', { method: 'DELETE' });
-export const recordActivityEvent = (input: { event_type: 'paper_opened' | 'paper_search_performed' | 'graph_search_performed' | 'graph_exploration_performed'; title: string; description?: string; paper_id?: string; workspace_id?: string; session_id?: string; metadata?: Record<string, unknown>; idempotency_key?: string }) => backendRequest<{ id?: string }>('/api/activity/events', { method: 'POST', body: JSON.stringify(input) });
+export const recordActivityEvent = (input: {
+  event_type: 'paper_opened' | 'paper_search_performed' | 'graph_opened' | 'graph_search_performed' | 'graph_exploration_performed' | 'literature_review_exported';
+  title: string;
+  description?: string;
+  paper_id?: string;
+  workspace_id?: string;
+  session_id?: string;
+  metadata?: Record<string, unknown>;
+  idempotency_key?: string;
+}) => backendRequest<{ id?: string }>('/api/activity/events', { method: 'POST', body: JSON.stringify(input) });
 
 export const comparePapers = (
   paperIds: string[],

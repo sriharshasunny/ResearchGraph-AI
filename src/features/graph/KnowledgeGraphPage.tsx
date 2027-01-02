@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   Network, Search,
@@ -28,6 +28,7 @@ import {
   discoverGraphInsights,
   getPaperGraph,
   getResearchGraph,
+  recordActivityEvent,
   searchGraph,
   type GraphDiscoveryResponse,
   type ResearchGraph,
@@ -171,6 +172,20 @@ const GraphCanvas = () => {
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id);
   const backendWsId = activeWorkspace.isBackendSynced && isUuid ? activeWorkspace.id : undefined;
   const workspacePapers = activeWorkspacePapers;
+
+  const graphOpenedRecordedRef = useRef(false);
+  useEffect(() => {
+    if (graphOpenedRecordedRef.current) return;
+    graphOpenedRecordedRef.current = true;
+    const key = `graph-opened-${crypto.randomUUID()}`;
+    void recordActivityEvent({
+      event_type: 'graph_opened',
+      title: 'Opened knowledge graph',
+      workspace_id: backendWsId,
+      metadata: { view: scopeMode },
+      idempotency_key: key,
+    }).catch(() => undefined);
+  }, [backendWsId, scopeMode]);
 
   useEffect(() => {
     let cancelled = false;

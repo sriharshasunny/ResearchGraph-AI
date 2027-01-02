@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
+import { recordActivityEvent } from '../../services/api';
 import {
   createEmptyLiteratureDraft,
   loadLiteratureDraftForUser,
@@ -430,6 +431,13 @@ export const LiteratureReviewPage: React.FC = () => {
     a.download = `Literature-Review-${(topic || 'synthesis').slice(0, 32).replace(/[^a-zA-Z0-9]/g, '-')}.md`;
     a.click();
     URL.revokeObjectURL(url);
+    void recordActivityEvent({
+      event_type: 'literature_review_exported',
+      title: 'Exported literature review',
+      description: (topic || 'Synthesis review').slice(0, 200),
+      workspace_id: activeWorkspace?.isBackendSynced && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeWorkspace.id) ? activeWorkspace.id : undefined,
+      metadata: { format: 'markdown' },
+    }).catch(() => undefined);
   };
 
   const handleSaveToWorkspaceNotes = () => {
