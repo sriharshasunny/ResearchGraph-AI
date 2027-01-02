@@ -15,6 +15,10 @@ on:
         description: "Opt-in: run isolated external AI provider diagnostics (embeddings + LLM smoke only)"
         type: boolean
         default: false
+      run_researcher_profile_staging:
+        description: "Opt-in: run live staging Researcher Profiles CRUD, RLS isolation, and validation tests"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -297,3 +301,71 @@ jobs:
         run: |
           python -m pytest backend/tests/integration/test_staging_validation.py -k "test_live_staging_external_ai_provider_smoke" --strict-markers --junitxml=/tmp/ai-diagnostics-junit.xml -q -rs
           python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/ai-diagnostics-junit.xml'))"
+
+  staging-researcher-profiles:
+    name: Opt-In Staging Researcher Profiles Verification
+    if: github.event_name == 'workflow_dispatch' && inputs.run_researcher_profile_staging == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install backend and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest
+      - name: Verify dependency integrity
+        run: python -m pip check
+      - name: Mint staging test user JWTs at runtime
+        env:
+          APP_ENV: staging
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_USER_A_EMAIL: ${{ secrets.TEST_SUPABASE_USER_A_EMAIL }}
+          TEST_SUPABASE_USER_A_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_A_PASSWORD }}
+          TEST_SUPABASE_USER_B_EMAIL: ${{ secrets.TEST_SUPABASE_USER_B_EMAIL }}
+          TEST_SUPABASE_USER_B_PASSWORD: ${{ secrets.TEST_SUPABASE_USER_B_PASSWORD }}
+        run: |
+          if [ -z "${RG_STAGING_PROJECT_ALLOWLIST:-}" ]; then
+            echo "::error::RG_STAGING_PROJECT_ALLOWLIST secret must be set and non-empty for live staging tests."
+            exit 1
+          fi
+          python -m backend.staging_auth
+      - name: Verify non-production staging target (no DSN/Neo4j/Gemini required)
+        env:
+          APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "0"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+        run: |
+          python - <<'PY'
+          from backend.staging_preflight import verify_non_production_staging_target
+
+          result = verify_non_production_staging_target(require_allowlist=True, require_dsn=False)
+          if not result.get("verified_non_production"):
+              raise SystemExit(f"Staging target verification failed: {result.get('reason')}")
+          print("Verified dedicated non-production staging Supabase target.")
+          PY
+      - name: Run live staging researcher profiles integration test
+        env:
+          APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "0"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          RG_RUN_RESEARCHER_PROFILE_STAGING: "1"
+          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+          RATE_LIMIT_ENABLED: "false"
+        run: |
+          python -m pytest backend/tests/integration/test_staging_researcher_profiles.py --strict-markers --junitxml=/tmp/researcher-profiles-staging-junit.xml -v -rs
+          python -c "import sys; from backend.staging_gate import assert_no_junit_skips; sys.exit(assert_no_junit_skips('/tmp/researcher-profiles-staging-junit.xml'))"

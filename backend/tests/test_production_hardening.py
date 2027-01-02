@@ -738,10 +738,18 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "secrets.CHROMA_DATABASE" not in ci_yml
     assert "if: github.event_name == 'workflow_dispatch' && inputs.run_live_staging_tests == true" in ci_yml
     assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
-    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 4
-    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 4
-    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 6
-    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 5
+    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 6
+    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 5
+    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 9
+    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 7
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.run_researcher_profile_staging == true" in ci_yml
+    profile_job_block = ci_yml.split("staging-researcher-profiles:", 1)[1]
+    assert "TEST_SUPABASE_SECRET_KEY" not in profile_job_block
+    assert "TEST_POSTGRES_DSN" not in profile_job_block
+    assert "TEST_NEO4J_" not in profile_job_block
+    assert "GEMINI_API_KEY" not in profile_job_block
+    assert "python -m backend.staging_auth" in profile_job_block
+    assert "assert_no_junit_skips('/tmp/researcher-profiles-staging-junit.xml')" in profile_job_block
     assert ci_yml.count("          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}") == 3
     assert '          TEST_POSTGRES_HARNESS_DSN: ""' in ci_yml
     assert ci_yml.count("          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}") == 2
