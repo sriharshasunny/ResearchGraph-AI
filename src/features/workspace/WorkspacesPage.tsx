@@ -2720,8 +2720,8 @@ export const WorkspacesPage: React.FC = () => {
 
           {/* PAPERS ORGANIZATION CONTAINER (CARDS / BOARD / MATRIX) */}
           <section className="rg-glass-elevated flex min-h-0 flex-1 flex-col overflow-hidden lg:col-span-2">
-            <div className="flex flex-col gap-3 border-b border-slate-100 dark:border-slate-800 p-3 2xl:flex-row 2xl:flex-wrap 2xl:items-center 2xl:justify-between">
-              <div className="flex flex-wrap items-center gap-1">
+            <div className="flex flex-col gap-2 border-b border-slate-100 dark:border-slate-800 p-2.5 2xl:flex-row 2xl:items-center 2xl:justify-between">
+              <div className="scrollbar-thin flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto pb-0.5">
                 {([
                   { id: 'all', label: `All (${folderFilteredPapers.length})` },
                   { id: 'to_read', label: 'To Read' },
@@ -2733,7 +2733,7 @@ export const WorkspacesPage: React.FC = () => {
                     key={tab.id}
                     type="button"
                     onClick={() => setStatusFilter(tab.id)}
-                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
                       statusFilter === tab.id
                         ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
                         : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200'
@@ -2744,38 +2744,39 @@ export const WorkspacesPage: React.FC = () => {
                 ))}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative min-w-[140px] flex-1">
+              <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+                <div className="relative min-w-0 flex-1 2xl:w-52 2xl:flex-none">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     value={paperFilter}
                     onChange={e => setPaperFilter(e.target.value)}
                     placeholder="Filter title, author, folder..."
-                    className="h-8 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 pl-8 pr-3 text-xs text-slate-900 dark:text-white outline-none focus:border-blue-500"
+                    className="h-7 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 pl-8 pr-2.5 text-[11px] text-slate-900 dark:text-white outline-none focus:border-blue-500"
                   />
                 </div>
 
-                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5">
+                <div className="inline-flex shrink-0 flex-nowrap rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5">
                   {([
-                    { id: 'cards', label: 'Cards', icon: LayoutGrid },
-                    { id: 'board', label: 'Stage Board', icon: Columns3 },
-                    { id: 'table', label: 'Matrix', icon: Table2 },
-                  ] as Array<{ id: PaperViewMode; label: string; icon: typeof LayoutGrid }>).map(mode => {
+                    { id: 'cards', label: 'Cards', title: 'Cards', icon: LayoutGrid },
+                    { id: 'board', label: 'Board', title: 'Stage Board', icon: Columns3 },
+                    { id: 'table', label: 'Matrix', title: 'Matrix', icon: Table2 },
+                  ] as Array<{ id: PaperViewMode; label: string; title: string; icon: typeof LayoutGrid }>).map(mode => {
                     const Icon = mode.icon;
                     return (
                       <button
                         key={mode.id}
                         type="button"
                         onClick={() => handleChangeViewMode(mode.id)}
-                        title={mode.label}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                        title={mode.title}
+                        aria-label={mode.title}
+                        className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-semibold transition ${
                           localViewMode === mode.id
                             ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs'
                             : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                         }`}
                       >
-                        <Icon className="h-3.5 w-3.5" />
+                        <Icon className="h-3 w-3 shrink-0" />
                         <span className="hidden sm:inline">{mode.label}</span>
                       </button>
                     );
