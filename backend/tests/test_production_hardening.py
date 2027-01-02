@@ -740,8 +740,17 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
     assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 4
     assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 4
-    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 5
+    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 6
     assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 5
+    assert ci_yml.count("          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}") == 3
+    assert '          TEST_POSTGRES_HARNESS_DSN: ""' in ci_yml
+    assert "SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}" not in ci_yml
+    assert ci_yml.count("          SUPABASE_DB_URL: ${{ secrets.TEST_POSTGRES_DSN }}") == 4
+    assert "verify_dedicated_staging_harness_postgres_target" in ci_yml
+    assert "verify_staging_harness_role_safety" in ci_yml
+    assert ci_yml.index("Verify dedicated staging harness role safety") < ci_yml.index(
+        "Phase B — Run strict live staging integration suite"
+    )
     assert "secrets.TEST_SUPABASE_USER_A_JWT" not in ci_yml
     assert "secrets.TEST_SUPABASE_USER_B_JWT" not in ci_yml
     for secret_name in (
