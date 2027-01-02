@@ -510,7 +510,13 @@ class _LeaseHeartbeat:
         self._thread: threading.Thread | None = None
 
     def _run(self) -> None:
-        while not self._stop.wait(self._interval_seconds):
+        hb_logger = logging.getLogger("researchgraph.ingestion")
+        retry_delay = min(0.05, max(0.01, self._interval_seconds * 0.5))
+        first_tick = True
+        while not self._stop.is_set():
+            if not first_tick and self._stop.wait(self._interval_seconds):
+                return
+            first_tick = False
             try:
                 _renew_lease(
                     self._owner_id,
@@ -518,9 +524,25 @@ class _LeaseHeartbeat:
                     expected_job_id=self._job_id,
                     lease_seconds=self._lease_seconds,
                 )
-            except Exception:
+            except LeaseLostError as exc:
+                hb_logger.warning(
+                    "event=lease_heartbeat_lost paper_id=%s job_id=%s reason=%s",
+                    self._paper_id,
+                    self._job_id,
+                    exc,
+                )
                 self._lost.set()
                 return
+            except Exception as exc:
+                hb_logger.warning(
+                    "event=lease_heartbeat_transient_error paper_id=%s job_id=%s exc=%s",
+                    self._paper_id,
+                    self._job_id,
+                    exc.__class__.__name__,
+                )
+                if self._stop.wait(retry_delay):
+                    return
+                first_tick = True
 
     def ensure_valid(self) -> None:
         if self._lost.is_set():
@@ -1549,12 +1571,20 @@ def _arxiv_metadata(value: str) -> dict[str, Any] | None:
     if not arxiv_id:
         return None
     _, input_arxiv_doi = _arxiv_doi_from_value(value)
+    response = None
     try:
         response = _session().get(ARXIV_API, params={"id_list": arxiv_id}, timeout=(5, 30))
         response.raise_for_status()
         root = ET.fromstring(response.text)
     except (requests.RequestException, ET.ParseError) as exc:
         raise PipelineError("arXiv metadata could not be retrieved.") from exc
+    finally:
+        close_fn = getattr(response, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
     ns = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
     entry = root.find("a:entry", ns)
     if entry is None or entry.findtext("a:id", default="", namespaces=ns).endswith("/api/errors"):

@@ -31,6 +31,10 @@ def _pool():
                 conninfo=dsn,
                 min_size=1,
                 max_size=max(1, int(os.getenv("RG_STATUS_DB_POOL_SIZE", "8"))),
+                timeout=float(os.getenv("RG_STATUS_DB_POOL_TIMEOUT_SECONDS", "10")),
+                max_lifetime=1800.0,
+                max_idle=300.0,
+                check=ConnectionPool.check_connection,
                 kwargs={"prepare_threshold": None, "row_factory": dict_row},
                 open=True,
             )

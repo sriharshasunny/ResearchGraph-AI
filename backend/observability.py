@@ -19,6 +19,8 @@ _REQUEST_ID_VAR: ContextVar[str] = ContextVar("researchgraph_request_id", defaul
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.I), r"\1[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_GEMINI_KEY]"),
+    (re.compile(r"(postgres(?:ql)?://[^:\s/]+:)[^@\s]+(@)", re.I), r"\1[REDACTED]\2"),
     (re.compile(r"([?&](?:token|apikey|api_key|sig|signature|password)=)[^&\s\"']+", re.I), r"\1[REDACTED]"),
     (
         re.compile(r"((?:apikey|api_key|access_token|refresh_token|password|secret)\s*[:=]\s*['\"]?)[^\s,'\";}]+", re.I),
