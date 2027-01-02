@@ -10,13 +10,14 @@ import { useFeedback } from '../context/feedbackStore';
 import { supabase } from '../lib/supabase';
 import { getResearcherProfile, saveResearcherProfile, type ResearcherProfile } from '../services/api';
 import { clearUserWorkspaceStorage, normalizeAuthenticatedUserId } from '../lib/userStorage';
+import { AiSettingsPanel } from '../features/ai/AiSettingsPanel';
 
 export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isOpen, onClose }) => {
   const { uiMode, resetPrivateState, allPapers, savedPaperIds, workspaces } = useApp();
   const { user } = useAuth();
   const { confirm, notify } = useFeedback();
   const authenticatedUserId = normalizeAuthenticatedUserId(user?.id);
-  const [activeTab, setActiveTab] = useState<'preferences' | 'integrations' | 'account' | 'privacy' | 'shortcuts'>('preferences');
+  const [activeTab, setActiveTab] = useState<'preferences' | 'ai' | 'integrations' | 'account' | 'privacy' | 'shortcuts'>('preferences');
   const [workspaceClearedMessage, setWorkspaceClearedMessage] = useState<string | null>(null);
 
   // Preferences states
@@ -103,6 +104,7 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
 
   const tabs = [
     { id: 'preferences', label: 'Research Preferences', icon: <Sliders className="w-4 h-4" /> },
+    { id: 'ai', label: 'AI Settings', icon: <Sliders className="w-4 h-4" /> },
     { id: 'integrations', label: 'Integrations & API', icon: <Key className="w-4 h-4" /> },
     { id: 'account', label: 'Account', icon: <User className="w-4 h-4" /> },
     { id: 'privacy', label: 'Privacy & Data', icon: <Shield className="w-4 h-4" /> },
@@ -158,10 +160,10 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
         {/* Content Area */}
         <div className="flex-1 flex flex-col min-w-0">
           <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-white/[0.04] dark:border-gray-800">
-            <h3 className="font-bold text-base capitalize">{activeTab}</h3>
+            <h3 className="font-bold text-base capitalize">{activeTab === 'ai' ? 'AI Settings' : activeTab}</h3>
             <div className="flex items-center gap-4">
               {/* Auto-save toast indicator */}
-              <span className={`text-xs font-semibold flex items-center gap-1 transition-opacity duration-300 ${saveStatus === 'idle' ? 'opacity-0' : 'opacity-100'} ${saveStatus === 'saved' ? 'text-emerald-600' : 'text-gray-400'}`}>
+              <span className={`${activeTab === 'ai' ? 'hidden' : 'flex'} text-xs font-semibold items-center gap-1 transition-opacity duration-300 ${saveStatus === 'idle' ? 'opacity-0' : 'opacity-100'} ${saveStatus === 'saved' ? 'text-emerald-600' : 'text-gray-400'}`}>
                 {saveStatus === 'saved' && <Check className="w-3.5 h-3.5" />}
                 {saveStatus === 'saving' ? 'Autosaving...' : `${lastChangedSetting || 'Settings'} saved`}
               </span>
@@ -175,6 +177,11 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
           </div>
           
           <div className="p-6 overflow-y-auto flex-1 space-y-6 scrollbar-thin">
+            {activeTab === 'ai' && (
+              authenticatedUserId
+                ? <AiSettingsPanel key={authenticatedUserId} />
+                : <p className="text-sm text-gray-600 dark:text-gray-300">Sign in to manage AI settings.</p>
+            )}
             
 
 

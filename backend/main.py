@@ -19,6 +19,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 try:
+    from . import ai_models
+except ImportError:
+    import ai_models
+
+try:
     from .auth import (
         AuthenticatedCaller,
         AuthConfigurationError,
@@ -3881,6 +3886,37 @@ def _structured_paper_information_response(
             "intent": "structured_paper_information", "authorized_paper_count": 1,
             "citations_count": len(citations), "evidence_level": "abstract_and_full_text" if research.get("citations") and abstract else "abstract" if abstract else "full_text" if research.get("citations") else "metadata"},
     }
+
+
+def _ai_settings_response(caller: AuthenticatedCaller, preference: ai_models.ModelPreference):
+    return {
+        "models": list(ai_models.models()),
+        "preference": preference.model_dump(),
+        "configured": _has_gemini_api_key(),
+        "health": ai_models.health(caller.user_id),
+    }
+
+
+@app.get("/api/ai/settings")
+def get_ai_settings(response: Response, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return _ai_settings_response(caller, ai_models.preferences(caller))
+
+
+@app.patch("/api/ai/settings")
+def update_ai_settings(
+    preference: ai_models.ModelPreference,
+    response: Response,
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return _ai_settings_response(caller, ai_models.preferences(caller, preference))
+
+
+@app.get("/api/ai/health")
+def ai_health(response: Response, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"health": ai_models.health(caller.user_id)}
 
 
 @app.post("/api/rag/query")

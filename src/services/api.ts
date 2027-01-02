@@ -636,6 +636,26 @@ export const appendResearchMessage = (id: string, input: Partial<ResearchChatMes
 export const askResearchSession = (id: string, question: string, signal?: AbortSignal) => backendRequest<{
   session: ResearchChatSession; user_message: ResearchChatMessage; assistant_message: ResearchChatMessage; response: RagResponse;
 }>(`/api/research/sessions/${encodeURIComponent(id)}/ask`, { method: 'POST', body: JSON.stringify({ question }), signal });
+export interface AiSettings {
+  models: string[];
+  preference: import('../features/ai/modelSettings').AiPreference;
+  configured: boolean;
+  health: import('../features/ai/modelSettings').AiHealth | null;
+}
+
+export const getAiSettings = (signal?: AbortSignal) =>
+  backendRequest<AiSettings>('/api/ai/settings', { signal, cache: 'no-store' });
+
+export const patchAiSettings = (preference: AiSettings['preference'], signal?: AbortSignal) =>
+  backendRequest<AiSettings>('/api/ai/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(preference),
+    signal,
+  });
+
+export const getAiHealth = (signal?: AbortSignal) =>
+  backendRequest<Pick<AiSettings, 'health'>>('/api/ai/health', { signal, cache: 'no-store' });
+
 export interface ResearcherProfile {
   owner_id: string;
   full_name: string;
