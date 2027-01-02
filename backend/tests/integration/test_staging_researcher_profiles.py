@@ -117,6 +117,7 @@ def test_live_staging_researcher_profiles_crud_rls_and_validation(monkeypatch: p
     postgrest_anon = {"apikey": publishable_key, "Accept": "application/json"}
 
     marker = f"staging-profile-smoke-{uuid.uuid4().hex[:10]}"
+    synthetic_full_name = f"Staging Smoke {marker}"
     updated_marker = f"{marker}-updated"
     created_by_test = False
     client = TestClient(main.app)
@@ -139,7 +140,7 @@ def test_live_staging_researcher_profiles_crud_rls_and_validation(monkeypatch: p
 
         # Create synthetic profile for User A with visibility="public" to confirm RLS still isolates rows.
         create_payload = {
-            "full_name": f"Staging Smoke {marker}",
+            "full_name": synthetic_full_name,
             "role_title": "Automated Staging Verifier",
             "affiliation": "ResearchGraph Staging",
             "bio": f"Synthetic smoke-test profile {marker}.",
@@ -299,15 +300,23 @@ def test_live_staging_researcher_profiles_crud_rls_and_validation(monkeypatch: p
         if created_by_test:
             cleanup = requests.delete(
                 rest_url,
-                params={"owner_id": f"eq.{owner_a}"},
+                params={
+                    "owner_id": f"eq.{owner_a}",
+                    "full_name": f"eq.{synthetic_full_name}",
+                },
                 headers={**postgrest_a, "Prefer": "return=representation"},
                 timeout=(5, 10),
             )
             try:
                 assert cleanup.status_code == 200, f"Cleanup DELETE failed: HTTP {cleanup.status_code}"
                 deleted_rows = cleanup.json()
-                assert len(deleted_rows) == 1 and deleted_rows[0].get("owner_id") == owner_a, (
-                    "Cleanup did not delete exactly the synthetic User A profile row."
+                assert (
+                    len(deleted_rows) == 1
+                    and deleted_rows[0].get("owner_id") == owner_a
+                    and deleted_rows[0].get("full_name") == synthetic_full_name
+                ), (
+                    "Cleanup aborted safely: expected exactly one row matching both owner_id "
+                    "and the unique synthetic full_name marker (never falling back to owner_id alone)."
                 )
             finally:
                 cleanup.close()

@@ -305,6 +305,9 @@ jobs:
   staging-researcher-profiles:
     name: Opt-In Staging Researcher Profiles Verification
     if: github.event_name == 'workflow_dispatch' && inputs.run_researcher_profile_staging == true
+    concurrency:
+      group: staging-researcher-profiles-eeipjpnxbqjbgmqlxpxp
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

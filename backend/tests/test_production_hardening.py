@@ -750,6 +750,8 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "GEMINI_API_KEY" not in profile_job_block
     assert "python -m backend.staging_auth" in profile_job_block
     assert "assert_no_junit_skips('/tmp/researcher-profiles-staging-junit.xml')" in profile_job_block
+    assert "concurrency:" in profile_job_block
+    assert "cancel-in-progress: false" in profile_job_block
     assert ci_yml.count("          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}") == 3
     assert '          TEST_POSTGRES_HARNESS_DSN: ""' in ci_yml
     assert ci_yml.count("          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}") == 2
