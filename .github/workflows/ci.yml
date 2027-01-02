@@ -118,7 +118,9 @@ jobs:
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -138,11 +140,44 @@ jobs:
           INGESTION_STATUS_BACKEND: sqlite
           SUPABASE_DB_URL: ""
           TEST_POSTGRES_DSN: ""
+          TEST_POSTGRES_HARNESS_DSN: ""
           RG_STRICT_LIVE_TESTS: "0"
           REQUIRE_LIVE_IDENTITY_TESTS: "0"
           RATE_LIMIT_ENABLED: "false"
         run: |
           python -m pytest             backend/tests/integration/test_staging_validation.py             backend/tests/test_paper_identity.py             backend/tests/test_private_assets.py             backend/tests/test_graph_phase9b.py             backend/tests/test_production_hardening.py             -k "not (test_concurrent_missing_row_claim_and_stale_worker_fencing or test_alias_claim_rejects_different_canonical_paper or test_postgres_alias_foreign_key_cascade_removes_only_owned_mapping or test_live_staging_ or test_live_supabase_ or test_live_postgres_ or test_local_neo4j_schema_and_roundtrip_isolation)"             --strict-markers -q -rs
+      - name: Verify dedicated staging harness role safety
+        env:
+          APP_ENV: staging
+          RG_STAGING_CONFIRMED: "1"
+          RG_REQUIRE_STAGING_ALLOWLIST: "1"
+          RG_REQUIRE_STAGING_DSN: "1"
+          RG_STAGING_PROJECT_ALLOWLIST: ${{ secrets.RG_STAGING_PROJECT_ALLOWLIST }}
+          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
+          TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+          from backend.staging_preflight import (
+              verify_dedicated_staging_harness_postgres_target,
+              verify_dedicated_staging_postgres_target,
+              verify_staging_harness_role_safety,
+          )
+
+          if not verify_dedicated_staging_postgres_target():
+              raise SystemExit("TEST_POSTGRES_DSN does not identify the dedicated staging project.")
+          if not verify_dedicated_staging_harness_postgres_target():
+              raise SystemExit("TEST_POSTGRES_HARNESS_DSN does not identify the dedicated staging project.")
+          harness_dsn = os.environ["TEST_POSTGRES_HARNESS_DSN"].strip()
+          with psycopg.connect(harness_dsn, autocommit=False) as conn:
+              result = verify_staging_harness_role_safety(conn)
+              conn.rollback()
+          if not result.get("ok"):
+              raise SystemExit(f"Staging harness role safety check failed: {result.get('reason')}")
+          print("Staging harness role verified: NOSUPERUSER, NOBYPASSRLS, NOINHERIT, member of authenticated.")
+          PY
       - name: Phase B — Run strict live staging integration suite
         env:
           APP_ENV: staging
@@ -161,6 +196,7 @@ jobs:
           TEST_POSTGRES_DSN: ${{ secrets.TEST_POSTGRES_DSN }}
           TEST_POSTGRES_HARNESS_DSN: ${{ secrets.TEST_POSTGRES_HARNESS_DSN }}
           TEST_NEO4J_URI: ${{ secrets.TEST_NEO4J_URI }}
+          TEST_NEO4J_EXPECTED_HOST: ${{ secrets.TEST_NEO4J_EXPECTED_HOST }}
           TEST_NEO4J_USER: ${{ secrets.TEST_NEO4J_USER }}
           TEST_NEO4J_PASSWORD: ${{ secrets.TEST_NEO4J_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

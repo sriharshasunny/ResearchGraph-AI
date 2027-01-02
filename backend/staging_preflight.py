@@ -22,6 +22,8 @@ STATE_BLOCKED = "BLOCKED"
 STATE_NOT_TESTED = "NOT_TESTED"
 
 _DEFAULT_PRODUCTION_SUPABASE_REFS = frozenset({"uhwsbovuzmwvbgrynfiy"})
+_PRODUCTION_NEO4J_HOST = "0caf03ef.databases.neo4j.io"
+_STAGING_SUPABASE_REF = "eeipjpnxbqjbgmqlxpxp"
 
 
 def _is_set(name: str) -> bool:
@@ -44,12 +46,104 @@ def _safe_http_or_https_ok(name: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def _safe_neo4j_uri_ok(name: str) -> bool:
-    raw = os.getenv(name, "").strip()
-    if not raw:
+def verify_staging_neo4j_target() -> bool:
+    """Verify the configured Neo4j endpoint without connecting or returning secret values."""
+    raw = os.getenv("TEST_NEO4J_URI", "").strip()
+    expected = os.getenv("TEST_NEO4J_EXPECTED_HOST", "").strip().lower()
+    if config.normalize_app_env() == "production" or expected == _PRODUCTION_NEO4J_HOST:
         return False
-    parsed = urlparse(raw)
-    return parsed.scheme in {"bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"} and bool(parsed.netloc)
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", expected):
+        return False
+    if not raw or any(c.isspace() or c == "\\" for c in raw):
+        return False
+    try:
+        parsed = urlparse(raw)
+        return (
+            parsed.scheme in {"bolt+s", "neo4j+s"}
+            and parsed.hostname == expected
+            and parsed.port in {None, 7687}
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path in {"", "/"}
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        return False
+
+
+def _verify_dedicated_staging_postgres_dsn(dsn_env_name: str) -> bool:
+    """Check the fixed staging project for a DSN env var and reject libpq connection redirection."""
+    from psycopg import Error
+    from psycopg.conninfo import conninfo_to_dict
+
+    ref = _STAGING_SUPABASE_REF
+    if os.getenv("TEST_SUPABASE_URL", "").strip().rstrip("/") != f"https://{ref}.supabase.co":
+        return False
+    allowlist = {part.strip().lower() for part in os.getenv("RG_STAGING_PROJECT_ALLOWLIST", "").split(",") if part.strip()}
+    if allowlist != {ref} or any(_is_set(name) for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")):
+        return False
+    if not verify_non_production_staging_target(require_allowlist=True, require_dsn=True)["verified_non_production"]:
+        return False
+    raw_dsn = os.getenv(dsn_env_name, "").strip()
+    if not raw_dsn:
+        return False
+    try:
+        params = conninfo_to_dict(raw_dsn)
+    except (Error, ValueError):
+        return False
+    if {"hostaddr", "service", "servicefile"} & params.keys():
+        return False
+    host = params.get("host", "").lower()
+    user = params.get("user", "").lower()
+    if any(prod_ref in host or prod_ref in user for prod_ref in _DEFAULT_PRODUCTION_SUPABASE_REFS):
+        return False
+    return host == f"db.{ref}.supabase.co" or (
+        bool(re.fullmatch(r"[a-z0-9-]+\.pooler\.supabase\.com", host))
+        and user.endswith(f".{ref}")
+    )
+
+
+def verify_dedicated_staging_postgres_target() -> bool:
+    """Check the restricted runtime staging DSN and reject libpq connection redirection."""
+    return _verify_dedicated_staging_postgres_dsn("TEST_POSTGRES_DSN")
+
+
+def verify_dedicated_staging_harness_postgres_target() -> bool:
+    """Check the staging-only harness DSN and reject libpq connection redirection."""
+    return _verify_dedicated_staging_postgres_dsn("TEST_POSTGRES_HARNESS_DSN")
+
+
+def verify_staging_harness_role_safety(conn: Any) -> dict[str, Any]:
+    """Verify the staging harness role is NOSUPERUSER, NOBYPASSRLS, NOINHERIT, and a member of authenticated."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "select "
+            "  r.rolsuper, "
+            "  r.rolbypassrls, "
+            "  r.rolinherit, "
+            "  pg_has_role(current_user, 'authenticated', 'MEMBER') "
+            "from pg_roles r where r.rolname = current_user"
+        )
+        row = cur.fetchone()
+    if row is None:
+        return {"ok": False, "reason": "Could not inspect current PostgreSQL harness role in pg_roles."}
+    is_super, bypass_rls, is_inherit, is_auth_member = row
+    if is_super:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be NOSUPERUSER."}
+    if bypass_rls:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be NOBYPASSRLS."}
+    if is_inherit:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be NOINHERIT."}
+    if not is_auth_member:
+        return {"ok": False, "reason": "TEST_POSTGRES_HARNESS_DSN role must be a member of 'authenticated'."}
+    return {
+        "ok": True,
+        "nosuperuser": True,
+        "nobypassrls": True,
+        "noinherit": True,
+        "member_authenticated": True,
+    }
 
 
 def _extract_supabase_project_ref(url: str) -> str | None:
@@ -233,9 +327,11 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
         "TEST_SUPABASE_USER_A_JWT": _is_set("TEST_SUPABASE_USER_A_JWT"),
         "TEST_SUPABASE_USER_B_JWT": _is_set("TEST_SUPABASE_USER_B_JWT"),
         "TEST_POSTGRES_DSN": _is_set("TEST_POSTGRES_DSN"),
+        "TEST_POSTGRES_HARNESS_DSN": _is_set("TEST_POSTGRES_HARNESS_DSN"),
         "TEST_NEO4J_URI": _is_set("TEST_NEO4J_URI"),
         "TEST_NEO4J_USER": _is_set("TEST_NEO4J_USER"),
         "TEST_NEO4J_PASSWORD": _is_set("TEST_NEO4J_PASSWORD"),
+        "TEST_NEO4J_EXPECTED_HOST": _is_set("TEST_NEO4J_EXPECTED_HOST"),
         "RG_STAGING_CONFIRMED": os.getenv("RG_STAGING_CONFIRMED", "").strip().lower() in {"1", "true", "yes"},
         "RG_STAGING_PROJECT_ALLOWLIST": _is_set("RG_STAGING_PROJECT_ALLOWLIST"),
         "APP_ENV": _is_set("APP_ENV") or _is_set("ENVIRONMENT"),
@@ -292,15 +388,17 @@ def run_staging_preflight(*, require_allowlist: bool | None = None, require_dsn:
     if postgres_state == STATE_NOT_CONFIGURED:
         blockers.append("Missing TEST_POSTGRES_DSN for live SQL migration / concurrent RPC verification.")
 
-    neo4j_vars_ready = all(env_presence[k] for k in ("TEST_NEO4J_URI", "TEST_NEO4J_USER", "TEST_NEO4J_PASSWORD"))
+    neo4j_vars_ready = all(env_presence[k] for k in (
+        "TEST_NEO4J_URI", "TEST_NEO4J_USER", "TEST_NEO4J_PASSWORD", "TEST_NEO4J_EXPECTED_HOST",
+    ))
     if app_env == "production":
         neo4j_state = STATE_BLOCKED
     elif not neo4j_vars_ready:
         neo4j_state = STATE_NOT_CONFIGURED
-        blockers.append("Missing TEST_NEO4J_URI, TEST_NEO4J_USER, or TEST_NEO4J_PASSWORD.")
-    elif not _safe_neo4j_uri_ok("TEST_NEO4J_URI"):
+        blockers.append("Missing TEST_NEO4J_URI, TEST_NEO4J_USER, TEST_NEO4J_PASSWORD or TEST_NEO4J_EXPECTED_HOST.")
+    elif not verify_staging_neo4j_target():
         neo4j_state = STATE_INVALID
-        blockers.append("TEST_NEO4J_URI has an invalid Neo4j scheme.")
+        blockers.append("TEST_NEO4J_URI does not identify the expected non-production Neo4j endpoint.")
     else:
         neo4j_state = STATE_READY
 
