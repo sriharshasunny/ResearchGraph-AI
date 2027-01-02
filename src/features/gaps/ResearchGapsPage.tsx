@@ -9,11 +9,11 @@ import {
   listWorkflowDeliverables,
   runResearchWorkflow,
   saveWorkflowDeliverable,
-  type RagCitation,
   type ResearchWorkflowResponse,
   type WorkflowDeliverableItem,
   type WorkflowGapCandidate,
 } from '../../services/api';
+import { gapCitations } from './gapCitations';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -26,6 +26,10 @@ const STATUS_BADGE_MAP: Record<WorkflowGapCandidate['gap_status'], { label: stri
     label: 'Corpus-Observed Underexplored Combination',
     badgeClass: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
   },
+  cross_domain_research_hypothesis: {
+    label: 'Cross-Domain Research Hypothesis',
+    badgeClass: 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800/60',
+  },
   requires_external_literature_validation: {
     label: 'Requires External Literature Validation',
     badgeClass: 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/50 dark:text-purple-300 dark:border-purple-800/60',
@@ -37,6 +41,11 @@ const STATUS_BADGE_MAP: Record<WorkflowGapCandidate['gap_status'], { label: stri
 };
 
 export const ResearchGapsPage: React.FC = () => {
+  const { activeWorkspace } = useApp();
+  return <WorkspaceGaps key={activeWorkspace.id} />;
+};
+
+const WorkspaceGaps: React.FC = () => {
   const {
     activeWorkspace,
     activeWorkspacePapers,
@@ -49,7 +58,7 @@ export const ResearchGapsPage: React.FC = () => {
 
   const [topicInput, setTopicInput] = useState('Open research problems, empirical limitations, and dataset coverage asymmetries');
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
-  const [filterStrength, setFilterStrength] = useState<'all' | 'strong' | 'moderate' | 'limited'>('all');
+  const [filterStrength, setFilterStrength] = useState<'all' | WorkflowGapCandidate['evidence_strength']>('all');
   const [filterStatus, setFilterStatus] = useState<'all' | WorkflowGapCandidate['gap_status']>('all');
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -101,13 +110,7 @@ export const ResearchGapsPage: React.FC = () => {
       .catch(() => setSavedDeliverables([]));
   }, [backendWsId]);
 
-  const citationsById = useMemo(() => {
-    const map = new Map<string, RagCitation>();
-    for (const c of workflowResult?.citations || []) {
-      map.set(`S${c.index}`, c);
-    }
-    return map;
-  }, [workflowResult]);
+  const citationsById = useMemo(() => gapCitations(workflowResult), [workflowResult]);
 
   const visibleCandidates = useMemo(() => {
     return (workflowResult?.gap_candidates || []).filter(c => {
@@ -123,11 +126,11 @@ export const ResearchGapsPage: React.FC = () => {
     try {
       const created = await saveWorkflowDeliverable({
         workflow_type: 'research_gap_analysis',
-        title: `Gap Analysis: ${topicInput.slice(0, 80)}`,
-        question: topicInput,
+        title: `Gap Analysis: ${workflowResult.question.slice(0, 80)}`,
+        question: workflowResult.question,
         status: workflowResult.status,
         workspace_id: backendWsId,
-        paper_ids: targetPaperIds,
+        paper_ids: workflowResult.authorized_scope.paper_ids,
         output_payload: workflowResult as unknown as Record<string, unknown>,
         citations: workflowResult.citations,
       });
@@ -219,7 +222,10 @@ export const ResearchGapsPage: React.FC = () => {
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
             <div>
               <span className="font-bold">Epistemic Boundary (Global Novelty Not Verified): </span>
-              Absence of an entity or dataset link in the selected workspace ({targetPaperIds.length} paper(s)) does not prove a research problem has never been studied globally. Every candidate below requires external literature verification.
+              Absence of an entity or dataset link in the selected corpus ({workflowResult?.authorized_scope.paper_ids.length ?? targetPaperIds.length} paper(s)) does not prove a research problem has never been studied globally. Every candidate below requires external literature verification.
+              {workflowResult && workflowResult.model_metadata?.prompt_version !== 'gap-extractive.v2' && (
+                <p className="mt-1 font-semibold">This result predates passage verification. Rerun the analysis before relying on its citations or confidence ratings.</p>
+              )}
             </div>
           </div>
 
@@ -234,7 +240,9 @@ export const ResearchGapsPage: React.FC = () => {
                     type="button"
                     onClick={() => {
                       const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
-                      if (restored && Array.isArray(restored.gap_candidates)) {
+                      if (restored && Array.isArray(restored.gap_candidates)
+                        && Array.isArray(restored.authorized_scope?.paper_ids)
+                        && restored.authorized_scope.workspace_id === backendWsId) {
                         setWorkflowResult(restored);
                         setTopicInput(deliv.question || deliv.title);
                         setShowDeliverables(false);
@@ -334,6 +342,7 @@ export const ResearchGapsPage: React.FC = () => {
                 <option value="author_reported_open_problem">Author-Reported Open Problem</option>
                 <option value="corpus_observed_underexplored_combination">Corpus-Observed Asymmetry</option>
                 <option value="requires_external_literature_validation">Requires External Validation</option>
+                <option value="cross_domain_research_hypothesis">Cross-Domain Research Hypothesis</option>
                 <option value="insufficient_corpus_evidence">Insufficient Evidence</option>
               </select>
 
@@ -347,6 +356,7 @@ export const ResearchGapsPage: React.FC = () => {
                 <option value="strong">Strong evidence</option>
                 <option value="moderate">Moderate evidence</option>
                 <option value="limited">Limited evidence</option>
+                <option value="insufficient">Insufficient evidence</option>
               </select>
             </div>
           </div>
@@ -436,9 +446,12 @@ export const ResearchGapsPage: React.FC = () => {
                       {gap.citation_ids.length > 0 && (
                         <div className="space-y-2">
                           <span className="block text-[10px] font-bold uppercase text-slate-400">Supporting Citations &amp; Passages</span>
-                          {gap.citation_ids.map(cid => {
+                          {gap.citation_ids.map((cid, index) => {
                             const cit = citationsById.get(cid);
-                            if (!cit) return null;
+                            if (!cit || !gap.supporting_papers?.includes(cit.paper_id)
+                              || gap.supporting_passages?.[index] !== cit.supporting_passage) {
+                              return <p key={cid}>[{cid}] Evidence could not be verified. Rerun the analysis.</p>;
+                            }
                             return (
                               <div key={cid} className="rounded-xl border border-blue-100 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/30 p-3 space-y-1">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -461,7 +474,10 @@ export const ResearchGapsPage: React.FC = () => {
                                     )}
                                   </div>
                                 </div>
-                                <p className="text-slate-700 dark:text-slate-200 leading-relaxed">&ldquo;{cit.supporting_passage}&rdquo;</p>
+                                <p className="break-all text-xs text-slate-500 dark:text-slate-400">
+                                  {cit.page != null && `Page ${cit.page} · `}{cit.section && `${cit.section} · `}Passage {cit.chunk_id}
+                                </p>
+                                <p className="whitespace-pre-wrap break-words text-slate-700 dark:text-slate-200 leading-relaxed">&ldquo;{cit.supporting_passage}&rdquo;</p>
                               </div>
                             );
                           })}
