@@ -50,7 +50,7 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
     }
   ];
 
-  // Bridge postMessage events from the 3D Citadel iframe
+  // Bridge postMessage events from the research journey iframe
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       if (!event.data || typeof event.data !== 'object') return;
@@ -76,9 +76,9 @@ export const LandingView: React.FC<LandingViewProps> = ({ onNavigateAuth }) => {
 
   return (
     <div className="w-full h-full min-h-screen relative bg-[#04061a] overflow-hidden">
-      {/* ─── 3D HANGING CITADEL & KNOWLEDGE UNIVERSE (WEBGL THREE.JS ENGINE) ─── */}
+      {/* ─── SCROLL-DRIVEN RESEARCH JOURNEY ─── */}
       <iframe
-        src="/researchgraph_citadel_3d.html"
+        src="/journey/research-journey.html"
         className="w-full h-full border-0 block fixed inset-0 z-10"
         title="ResearchGraph AI 3D Knowledge Universe"
         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"

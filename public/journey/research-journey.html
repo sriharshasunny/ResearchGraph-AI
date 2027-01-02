@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ResearchGraph AI · Research journey</title>
+<link rel="preload" href="/earth_atmos_2048.jpg" as="image">
+<link rel="preload" href="/earth_clouds_1024.png" as="image">
+<link rel="stylesheet" href="./story.css">
+<script src="/three.min.js" defer></script>
+<script type="module" src="./index.js"></script>
+</head>
+<body>
+<canvas aria-hidden="true"></canvas>
+<div class="frame" aria-hidden="true"></div>
+<header>
+  <a class="brand" href="#top" aria-label="ResearchGraph AI home">
+    <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true">
+      <ellipse cx="20" cy="20" rx="18" ry="7"/><ellipse cx="20" cy="20" rx="18" ry="7" transform="rotate(60 20 20)"/>
+      <ellipse cx="20" cy="20" rx="18" ry="7" transform="rotate(-60 20 20)"/><circle cx="20" cy="20" r="2" fill="white"/>
+    </svg>ResearchGraph <span>AI</span>
+  </a>
+  <nav aria-label="Journey"><a href="#discover">Discover</a><a href="#connect">Connect</a><a href="#overview">Review</a><a href="#compare">Compare</a><a href="#evidence">Evidence</a><a href="#research">Ask AI</a></nav>
+  <div class="account"><button type="button" data-login>Log in</button><button class="light" data-register>Get started <span>↗</span></button></div>
+</header>
+<main>
+  <section id="top" aria-label="Introduction">
+    <div class="copy intro">
+      <h1>Explore the universe<br>of <i>research.</i></h1>
+      <p>Start with a question. Gather the papers that matter.<br> Follow the evidence from one idea to the next.</p>
+      <div class="actions"><a class="light" href="#discover">Explore research <span>↓</span></a><button data-launch>Launch workspace <span>↗</span></button></div>
+    </div>
+  </section>
+  <section id="discover" aria-label="Discovery">
+    <div class="copy">
+      <small>Paper discovery</small>
+      <h2>Gather your<br><i>papers.</i></h2>
+      <p>Save papers from OpenAlex and arXiv alongside your own PDFs in one private workspace.</p>
+      <button class="textlink" data-panel="workspace">See the workspace <span>↗</span></button>
+    </div>
+  </section>
+  <section id="connect" aria-label="Connections">
+    <div class="copy">
+      <small>Knowledge graph</small>
+      <h2>Trace the<br><i>connections.</i></h2>
+      <p>Which papers use the same method? Follow a link in the graph to see the passage behind it.</p>
+      <button class="textlink" data-panel="graph">Explore a sample graph <span>↗</span></button>
+    </div>
+  </section>
+  <section id="overview" aria-label="Literature review">
+    <div class="copy">
+      <small>Literature review</small>
+      <h2>See the<br><i>bigger picture.</i></h2>
+      <p>Group papers by theme. See where the findings agree and which questions are still open.</p>
+      <button class="textlink" data-panel="review">Explore literature reviews <span>↗</span></button>
+    </div>
+  </section>
+  <section id="compare" aria-label="Compare papers">
+    <div class="copy">
+      <small>Paper comparison</small>
+      <h2>One idea.<br><i>Two directions.</i></h2>
+      <div class="switch" role="group" aria-label="Compare by">
+        <button data-lens="aim" aria-pressed="true">Purpose</button>
+        <button data-lens="method" aria-pressed="false">Method</button>
+        <button data-lens="task" aria-pressed="false">Application</button>
+      </div>
+      <div class="pair" aria-live="polite">
+        <div><strong>Transformer</strong><p>Turn one sequence into another.</p></div>
+        <div><strong>BERT</strong><p>Learn what a word means in context.</p></div>
+      </div>
+      <a class="textlink" href="#evidence">Check the sources <span>↓</span></a>
+    </div>
+  </section>
+  <section id="evidence" aria-label="Source verification">
+    <div class="copy">
+      <small>Citation explorer</small>
+      <h2>Read the<br><i>original words.</i></h2>
+      <div class="switch" role="group" aria-label="Choose a paper">
+        <button data-source="0" aria-pressed="true">Transformer</button>
+        <button data-source="1" aria-pressed="false">BERT</button>
+      </div>
+      <figure aria-live="polite">
+        <blockquote>“based solely on attention mechanisms, dispensing with recurrence and convolutions entirely”</blockquote>
+        <figcaption>Vaswani et al. · 2017 · Abstract</figcaption>
+        <a class="textlink" href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener noreferrer">Read on arXiv <span>↗</span></a>
+      </figure>
+    </div>
+  </section>
+  <section id="research" aria-label="Research assistant">
+    <div class="copy">
+      <small>Research assistant</small>
+      <h2>What are you<br><i>curious about?</i></h2>
+      <p>Ask your papers a question. Check the answer against the cited passages.</p>
+      <form role="search">
+        <svg viewBox="0 0 24 24" width="22" stroke="currentColor" stroke-width="1.6" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input type="search" id="askInput" placeholder="Ask a research question…" aria-label="Ask a research question" maxlength="1000">
+        <button class="light" aria-label="Ask AI">Ask AI <span>→</span></button>
+      </form>
+      <button class="textlink" data-register>Create your workspace <span>↗</span></button>
+    </div>
+  </section>
+</main>
+<footer>
+  <div class="steps" aria-label="Chapter navigation">
+    <a href="#top" aria-label="Introduction"></a><a href="#discover" aria-label="Discover"></a><a href="#connect" aria-label="Connect"></a><a href="#overview" aria-label="Overview"></a><a href="#compare" aria-label="Compare"></a><a href="#evidence" aria-label="Evidence"></a><a href="#research" aria-label="Ask AI"></a>
+  </div>
+  <a id="next" href="#discover">Scroll to explore ↓</a>
+  <button data-panel="guide">How it works</button>
+</footer>
+<dialog aria-label="Platform guide">
+  <div class="bar"><small>ResearchGraph AI</small><button id="close" aria-label="Close guide">×</button></div>
+  <div class="tabs" aria-label="Platform previews"></div>
+  <h3></h3><p id="description"></p>
+  <div id="example"></div>
+  <button data-launch class="light">Launch workspace <span>↗</span></button>
+</dialog>
+</body>
+</html>

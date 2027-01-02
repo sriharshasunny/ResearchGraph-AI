@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="kgInteractiveSvg" class="diag-svg" viewBox="0 0 640 310" role="group" aria-label="Interactive research knowledge graph showing Paper, Author, Method, Dataset, Concept, Evidence, and Chunk nodes">
+      <g id="kgEdges" font-size="9" font-family="ui-monospace, monospace" fill="#94a3b8" text-anchor="middle">
+        <line class="kg-edge" data-from="paper" data-to="author" x1="320" y1="155" x2="120" y2="75" stroke="#38bdf8" stroke-opacity=".55" stroke-width="1.8"/><text x="215" y="106">WRITTEN BY</text>
+        <line class="kg-edge" data-from="paper" data-to="method" x1="320" y1="155" x2="520" y2="75" stroke="#a78bfa" stroke-opacity=".55" stroke-width="1.8"/><text x="425" y="106">USES</text>
+        <line class="kg-edge" data-from="paper" data-to="dataset" x1="320" y1="155" x2="535" y2="215" stroke="#34d399" stroke-opacity=".55" stroke-width="1.8"/><text x="435" y="198">EVALUATED ON</text>
+        <line class="kg-edge" data-from="paper" data-to="concept" x1="320" y1="155" x2="115" y2="220" stroke="#f59e0b" stroke-opacity=".55" stroke-width="1.8"/><text x="212" y="200">EXPLORES</text>
+        <line class="kg-edge" data-from="paper" data-to="evidence" x1="320" y1="155" x2="320" y2="262" stroke="#f472b6" stroke-opacity=".6" stroke-width="1.8"/><text x="366" y="218">SUPPORTS</text>
+        <line class="kg-edge" data-from="evidence" data-to="chunk" x1="320" y1="262" x2="195" y2="275" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.6" stroke-dasharray="4 4"/>
+        <line class="kg-edge" data-from="method" data-to="concept" x1="520" y1="75" x2="320" y2="48" stroke="#60a5fa" stroke-opacity=".45" stroke-width="1.4"/>
+      </g>
+      <g class="kg-node sel" data-node="paper" transform="translate(320,155)"><circle r="34" fill="rgba(14,165,233,.22)" stroke="#38bdf8" stroke-width="2.4"/><text y="4" text-anchor="middle" fill="#fff" font-size="11.5" font-weight="700">Paper</text></g>
+      <g class="kg-node" data-node="author" transform="translate(120,75)"><circle r="26" fill="rgba(59,130,246,.2)" stroke="#60a5fa" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#e0f2fe" font-size="11" font-weight="600">Author</text></g>
+      <g class="kg-node" data-node="method" transform="translate(520,75)"><circle r="26" fill="rgba(139,92,246,.22)" stroke="#a78bfa" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#ede9fe" font-size="11" font-weight="600">Method</text></g>
+      <g class="kg-node" data-node="dataset" transform="translate(535,215)"><circle r="26" fill="rgba(16,185,129,.2)" stroke="#34d399" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#d1fae5" font-size="10.5" font-weight="600">Dataset</text></g>
+      <g class="kg-node" data-node="concept" transform="translate(115,220)"><circle r="26" fill="rgba(245,158,11,.18)" stroke="#fbbf24" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#fef3c7" font-size="10.5" font-weight="600">Concept</text></g>
+      <g class="kg-node" data-node="evidence" transform="translate(320,262)"><circle r="26" fill="rgba(244,114,182,.18)" stroke="#f472b6" stroke-width="1.8"/><text y="4" text-anchor="middle" fill="#fce7f3" font-size="10" font-weight="600">Evidence</text></g>
+      <g class="kg-node" data-node="chunk" transform="translate(195,275)"><circle r="21" fill="rgba(148,163,184,.18)" stroke="#94a3b8" stroke-width="1.6"/><text y="4" text-anchor="middle" fill="#f1f5f9" font-size="9.5" font-weight="600">Chunk</text></g>
+      <g class="kg-node" data-node="concept" transform="translate(320,48)"><circle r="19" fill="rgba(96,165,250,.18)" stroke="#60a5fa" stroke-width="1.4"/><text y="4" text-anchor="middle" fill="#dbeafe" font-size="8.5" font-weight="600">Domain</text></g>
+    </svg>
