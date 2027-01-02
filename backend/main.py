@@ -4226,6 +4226,7 @@ class DeliverableSaveRequest(BaseModel):
     paper_ids: list[str] = Field(default_factory=list, max_length=50)
     output_payload: dict[str, Any] = Field(default_factory=dict)
     citations: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    workflow_execution_id: str | None = Field(default=None, max_length=120)
 
 
 @app.post("/api/workflows/run")
@@ -4256,21 +4257,33 @@ def workflows_run(
                 status=result.status,
                 workspace_id=request.workspace_id,
                 scoped_paper_ids=authorized_ids,
-                output_payload=result.model_dump(mode="json", exclude={"evidence_ledger"}),
+                output_payload=result.model_dump(mode="json"),
                 citations=result.citations,
+                workflow_execution_id=result.workflow_execution_id,
             )
             result.deliverable_id = saved["id"]
         except PaperIdentityError as exc:
             result.limitations.append(f"Deliverable could not be persisted to cloud storage ({exc}); transient result returned.")
     wf_event_type = "research_gap_analysis_completed" if result.workflow_type == "research_gap_analysis" else "workflow_completed"
+    wf_meta: dict[str, Any] = {
+        "paper_count": len(authorized_ids),
+        "workflow_type": result.workflow_type,
+        "workflow_execution_id": result.workflow_execution_id,
+        "deliverable_saved": bool(result.deliverable_id),
+        "evidence_item_count": int(result.scope_coverage.get("evidence_item_count", 0)) if isinstance(result.scope_coverage, dict) else 0,
+    }
+    if result.deliverable_id:
+        wf_meta["deliverable_id"] = result.deliverable_id
     _record_activity_after_success(caller, {
         "event_type": wf_event_type,
         "category": "research",
         "title": "Completed research gap analysis" if result.workflow_type == "research_gap_analysis" else f"Completed {result.workflow_type.replace('_', ' ')}",
         "description": (result.question or "")[:200] or None,
+        "entity_type": "deliverable" if result.deliverable_id else None,
+        "entity_id": result.deliverable_id or None,
         "workspace_id": request.workspace_id,
         "status": "completed" if result.status in {"completed", "partial"} else "failed",
-        "metadata": {"paper_count": len(authorized_ids), "workflow_type": result.workflow_type},
+        "metadata": wf_meta,
     })
     return result.model_dump(mode="json")
 
@@ -4285,6 +4298,11 @@ def workflows_save_deliverable(
         workspace_id=request.workspace_id,
         paper_ids=request.paper_ids,
     )
+    exec_id = request.workflow_execution_id or (
+        request.output_payload.get("workflow_execution_id")
+        if isinstance(request.output_payload, dict)
+        else None
+    )
     try:
         saved = create_workflow_deliverable(
             caller,
@@ -4296,20 +4314,31 @@ def workflows_save_deliverable(
             scoped_paper_ids=authorized_ids,
             output_payload=request.output_payload,
             citations=request.citations,
+            workflow_execution_id=exec_id if isinstance(exec_id, str) else None,
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
-    _record_activity_after_success(caller, {
+    saved_id = str(saved.get("id") or "")
+    saved_exec_id = saved.get("workflow_execution_id")
+    activity_payload: dict[str, Any] = {
         "event_type": "deliverable_saved",
         "category": "research",
         "title": "Saved research deliverable",
         "description": request.title[:200],
         "entity_type": "deliverable",
-        "entity_id": str(saved.get("id") or ""),
+        "entity_id": saved_id,
         "workspace_id": request.workspace_id,
         "status": "completed",
-        "metadata": {"workflow_type": request.workflow_type, "paper_count": len(authorized_ids)},
-    })
+        "metadata": {
+            "workflow_type": request.workflow_type,
+            "paper_count": len(authorized_ids),
+            "deliverable_id": saved_id,
+            "workflow_execution_id": saved_exec_id if isinstance(saved_exec_id, str) else None,
+        },
+    }
+    if saved_id:
+        activity_payload["idempotency_key"] = f"deliverable_saved:{saved_id}"
+    _record_activity_after_success(caller, activity_payload)
     return saved
 
 

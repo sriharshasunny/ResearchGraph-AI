@@ -6,6 +6,7 @@ import {
   ChevronDown, ChevronUp, LoaderCircle, FileText, FolderKanban, RefreshCw
 } from 'lucide-react';
 import {
+  getWorkflowDeliverable,
   listWorkflowDeliverables,
   runResearchWorkflow,
   saveWorkflowDeliverable,
@@ -14,6 +15,8 @@ import {
   type WorkflowDeliverableItem,
   type WorkflowGapCandidate,
 } from '../../services/api';
+
+const OPEN_DELIVERABLE_STORAGE_KEY = 'researchgraph.openDeliverableId';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -57,6 +60,9 @@ export const ResearchGapsPage: React.FC = () => {
   const [workflowResult, setWorkflowResult] = useState<ResearchWorkflowResponse | null>(null);
   const [expandedGapId, setExpandedGapId] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [isSavingDeliverable, setIsSavingDeliverable] = useState(false);
+  const [deliverablesError, setDeliverablesError] = useState<string | null>(null);
   const [savedDeliverables, setSavedDeliverables] = useState<WorkflowDeliverableItem[]>([]);
   const [showDeliverables, setShowDeliverables] = useState(false);
 
@@ -74,6 +80,7 @@ export const ResearchGapsPage: React.FC = () => {
     setIsAnalyzing(true);
     setAnalysisError(null);
     setSavedNotice(null);
+    setSaveError(null);
     try {
       const response = await runResearchWorkflow({
         workflow_type: 'research_gap_analysis',
@@ -81,10 +88,27 @@ export const ResearchGapsPage: React.FC = () => {
         workspace_id: backendWsId,
         paper_ids: targetPaperIds,
         detail_level: 'standard',
+        save_deliverable: Boolean(backendWsId),
+        deliverable_title: `Gap Analysis: ${query.slice(0, 80)}`,
       });
       setWorkflowResult(response);
       if (response.gap_candidates.length > 0) {
         setExpandedGapId(response.gap_candidates[0].gap_id);
+      }
+      if (response.deliverable_id) {
+        setSavedNotice('Automatically saved to History and workspace deliverables.');
+        if (backendWsId) {
+          listWorkflowDeliverables(backendWsId, 'research_gap_analysis')
+            .then(res => {
+              setSavedDeliverables(res.deliverables || []);
+              setDeliverablesError(null);
+            })
+            .catch(() => {
+              // Saved deliverable succeeded; keep notice intact.
+            });
+        }
+      } else if (backendWsId && (response.status === 'completed' || response.status === 'partial')) {
+        setSaveError('Analysis completed, but cloud deliverable persistence did not finish. Click Save Deliverable to retry.');
       }
     } catch (error) {
       setWorkflowResult(null);
@@ -96,10 +120,67 @@ export const ResearchGapsPage: React.FC = () => {
 
   useEffect(() => {
     if (!backendWsId) return;
+    let cancelled = false;
     listWorkflowDeliverables(backendWsId, 'research_gap_analysis')
-      .then(res => setSavedDeliverables(res.deliverables || []))
-      .catch(() => setSavedDeliverables([]));
+      .then(res => {
+        if (!cancelled) {
+          setSavedDeliverables(res.deliverables || []);
+          setDeliverablesError(null);
+        }
+      })
+      .catch(cause => {
+        if (!cancelled) {
+          setSavedDeliverables([]);
+          setDeliverablesError(cause instanceof Error ? cause.message : 'Could not load saved deliverables.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [backendWsId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const pendingId = window.sessionStorage.getItem(OPEN_DELIVERABLE_STORAGE_KEY);
+    if (!pendingId) return;
+    window.sessionStorage.removeItem(OPEN_DELIVERABLE_STORAGE_KEY);
+    let cancelled = false;
+    getWorkflowDeliverable(pendingId)
+      .then(deliv => {
+        if (cancelled) return;
+        const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
+        if (restored && Array.isArray(restored.gap_candidates)) {
+          setWorkflowResult({
+            ...restored,
+            citations: Array.isArray(restored.citations) && restored.citations.length > 0 ? restored.citations : deliv.citations,
+            deliverable_id: deliv.id,
+            workflow_execution_id: deliv.workflow_execution_id || restored.workflow_execution_id,
+          });
+          setTopicInput(deliv.question || deliv.title);
+          if (restored.gap_candidates.length > 0) {
+            setExpandedGapId(restored.gap_candidates[0].gap_id);
+          }
+          if (deliv.workspace_id) {
+            setActiveWorkspaceId(deliv.workspace_id);
+          }
+          if (Array.isArray(deliv.scoped_paper_ids) && deliv.scoped_paper_ids.length > 0) {
+            setSelectedPaperIds(deliv.scoped_paper_ids);
+          }
+          setSavedNotice(`Reopened saved deliverable: ${deliv.title}`);
+          setSaveError(null);
+        } else {
+          setAnalysisError('The saved deliverable does not contain structured gap analysis results.');
+        }
+      })
+      .catch(cause => {
+        if (!cancelled) {
+          setAnalysisError(cause instanceof Error ? cause.message : 'Could not reopen saved gap analysis deliverable.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setActiveWorkspaceId]);
 
   const citationsById = useMemo(() => {
     const map = new Map<string, RagCitation>();
@@ -118,8 +199,15 @@ export const ResearchGapsPage: React.FC = () => {
   }, [filterStatus, filterStrength, workflowResult]);
 
   const handleSaveDeliverable = async () => {
-    if (!workflowResult) return;
+    if (!workflowResult || isSavingDeliverable) return;
+    if (workflowResult.deliverable_id) {
+      setSavedNotice('Already saved to History and workspace deliverables.');
+      setSaveError(null);
+      return;
+    }
+    setIsSavingDeliverable(true);
     setSavedNotice(null);
+    setSaveError(null);
     try {
       const created = await saveWorkflowDeliverable({
         workflow_type: 'research_gap_analysis',
@@ -130,11 +218,15 @@ export const ResearchGapsPage: React.FC = () => {
         paper_ids: targetPaperIds,
         output_payload: workflowResult as unknown as Record<string, unknown>,
         citations: workflowResult.citations,
+        workflow_execution_id: workflowResult.workflow_execution_id || undefined,
       });
+      setWorkflowResult(prev => (prev ? { ...prev, deliverable_id: created.id, workflow_execution_id: created.workflow_execution_id || prev.workflow_execution_id } : prev));
       setSavedDeliverables(prev => [created, ...prev.filter(d => d.id !== created.id)]);
-      setSavedNotice('Saved research gap analysis deliverable to cloud workspace.');
+      setSavedNotice('Saved research gap analysis deliverable to History and cloud workspace.');
     } catch (error) {
-      setSavedNotice(error instanceof Error ? error.message : 'Could not save deliverable.');
+      setSaveError(error instanceof Error ? error.message : 'Could not save deliverable.');
+    } finally {
+      setIsSavingDeliverable(false);
     }
   };
 
@@ -200,11 +292,21 @@ export const ResearchGapsPage: React.FC = () => {
               {workflowResult && (
                 <button
                   type="button"
+                  disabled={isSavingDeliverable || Boolean(workflowResult.deliverable_id)}
                   onClick={() => void handleSaveDeliverable()}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 disabled:opacity-70"
                 >
-                  <Bookmark className="w-3.5 h-3.5" />
-                  Save Deliverable
+                  {isSavingDeliverable ? <LoaderCircle className="w-3.5 h-3.5 animate-spin" /> : workflowResult.deliverable_id ? <Check className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
+                  {isSavingDeliverable ? 'Saving...' : workflowResult.deliverable_id ? 'Saved' : 'Save Deliverable'}
+                </button>
+              )}
+              {workflowResult?.deliverable_id && (
+                <button
+                  type="button"
+                  onClick={() => setActivePage('history')}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/60 bg-blue-50 dark:bg-blue-950/40 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/60"
+                >
+                  View in History
                 </button>
               )}
             </div>
@@ -212,6 +314,12 @@ export const ResearchGapsPage: React.FC = () => {
 
           {savedNotice && (
             <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300">{savedNotice}</p>
+          )}
+          {saveError && (
+            <p role="alert" className="text-xs font-medium text-rose-700 dark:text-rose-300">{saveError}</p>
+          )}
+          {deliverablesError && (
+            <p role="alert" className="text-xs font-medium text-amber-700 dark:text-amber-300">Saved deliverables unavailable: {deliverablesError}</p>
           )}
 
           {/* EPISTEMIC SCOPE NOTICE */}
@@ -235,8 +343,18 @@ export const ResearchGapsPage: React.FC = () => {
                     onClick={() => {
                       const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
                       if (restored && Array.isArray(restored.gap_candidates)) {
-                        setWorkflowResult(restored);
+                        setWorkflowResult({
+                          ...restored,
+                          citations: Array.isArray(restored.citations) && restored.citations.length > 0 ? restored.citations : deliv.citations,
+                          deliverable_id: deliv.id,
+                          workflow_execution_id: deliv.workflow_execution_id || restored.workflow_execution_id,
+                        });
                         setTopicInput(deliv.question || deliv.title);
+                        if (restored.gap_candidates.length > 0) {
+                          setExpandedGapId(restored.gap_candidates[0].gap_id);
+                        }
+                        setSavedNotice(`Reopened saved deliverable: ${deliv.title}`);
+                        setSaveError(null);
                         setShowDeliverables(false);
                       }
                     }}

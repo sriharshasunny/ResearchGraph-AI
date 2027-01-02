@@ -1229,10 +1229,12 @@ export interface ResearchWorkflowResponse {
     insufficiently_supported_areas: string[];
   } | null;
   follow_up_questions: string[];
+  evidence_ledger?: Array<Record<string, unknown>>;
   citations: RagCitation[];
   limitations: string[];
   retrieval_metadata: Record<string, unknown>;
   model_metadata: Record<string, unknown>;
+  workflow_execution_id?: string | null;
   deliverable_id?: string | null;
 }
 
@@ -1247,6 +1249,7 @@ export interface WorkflowDeliverableItem {
   scoped_paper_ids: string[];
   output_payload: Record<string, unknown>;
   citations: RagCitation[];
+  workflow_execution_id?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -1279,6 +1282,7 @@ export const saveWorkflowDeliverable = (payload: {
   paper_ids?: string[];
   output_payload: Record<string, unknown>;
   citations?: RagCitation[];
+  workflow_execution_id?: string | null;
 }) =>
   backendRequest<WorkflowDeliverableItem>('/api/workflows/deliverables', {
     method: 'POST',

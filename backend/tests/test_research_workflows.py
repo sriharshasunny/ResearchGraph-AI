@@ -294,3 +294,161 @@ def test_research_workflow_eval_benchmark_runs_cleanly():
     assert report["research_gap_analysis"]["unsupported_global_novelty_claim_rate"] == 0.0
     assert report["research_gap_analysis"]["insufficient_evidence_classification_ok"] is True
     assert report["general_quality"]["owner_isolation_verified"] is True
+
+
+def test_deliverable_auto_save_includes_execution_id_and_evidence_ledger(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    client = TestClient(main.app, raise_server_exceptions=False)
+    eval_owner = research_workflow_eval.WF_EVAL_OWNER
+    caller_a = main.AuthenticatedCaller(user_id=eval_owner, access_token="tok-a")
+    deliv_id = str(uuid.uuid4())
+    saved_calls: list[dict] = []
+    activity_calls: list[dict] = []
+
+    def _fake_save(*_args, **kwargs):
+        saved_calls.append(dict(kwargs))
+        return {
+            "id": deliv_id,
+            "owner_id": eval_owner,
+            "workspace_id": kwargs.get("workspace_id"),
+            "workflow_type": kwargs.get("workflow_type"),
+            "title": kwargs.get("title"),
+            "question": kwargs.get("question"),
+            "status": kwargs.get("status"),
+            "scoped_paper_ids": list(kwargs.get("scoped_paper_ids") or []),
+            "output_payload": dict(kwargs.get("output_payload") or {}),
+            "citations": list(kwargs.get("citations") or []),
+            "workflow_execution_id": kwargs.get("workflow_execution_id"),
+        }
+
+    main.app.dependency_overrides[main.get_authenticated_caller] = lambda: caller_a
+    try:
+        with (
+            research_workflow_eval._workflow_eval_env(),
+            patch.object(main, "_resolve_scope_paper_ids_for_caller", return_value=[research_workflow_eval.WF_PAPER_1, research_workflow_eval.WF_PAPER_2]),
+            patch.object(main, "create_workflow_deliverable", side_effect=_fake_save),
+            patch.object(main, "_record_activity_after_success", side_effect=lambda _c, payload: activity_calls.append(dict(payload))),
+            patch.object(pipeline.GeminiProvider, "complete", side_effect=pipeline.PipelineError("deterministic fallback")),
+        ):
+            resp = client.post("/api/workflows/run", json={
+                "workflow_type": "research_gap_analysis",
+                "workspace_id": WS_A,
+                "question": "Open gaps in Clinical QA",
+                "save_deliverable": True,
+                "deliverable_title": "Gap Analysis: Clinical QA",
+            })
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["deliverable_id"] == deliv_id
+        assert body["workflow_execution_id"]
+        assert len(saved_calls) == 1
+        assert saved_calls[0]["workflow_execution_id"] == body["workflow_execution_id"]
+        assert "evidence_ledger" in saved_calls[0]["output_payload"]
+        assert saved_calls[0]["output_payload"]["workflow_execution_id"] == body["workflow_execution_id"]
+        assert len(activity_calls) == 1
+        meta = activity_calls[0]["metadata"]
+        assert meta["deliverable_id"] == deliv_id
+        assert meta["deliverable_saved"] is True
+        assert meta["workflow_execution_id"] == body["workflow_execution_id"]
+
+        # Without save_deliverable, activity event records summary-only metadata honestly.
+        activity_calls.clear()
+        saved_calls.clear()
+        with (
+            research_workflow_eval._workflow_eval_env(),
+            patch.object(main, "_resolve_scope_paper_ids_for_caller", return_value=[research_workflow_eval.WF_PAPER_1]),
+            patch.object(main, "create_workflow_deliverable", side_effect=_fake_save),
+            patch.object(main, "_record_activity_after_success", side_effect=lambda _c, payload: activity_calls.append(dict(payload))),
+            patch.object(pipeline.GeminiProvider, "complete", side_effect=pipeline.PipelineError("deterministic fallback")),
+        ):
+            resp2 = client.post("/api/workflows/run", json={
+                "workflow_type": "research_gap_analysis",
+                "workspace_id": WS_A,
+                "question": "Transient run",
+            })
+        assert resp2.status_code == 200
+        assert saved_calls == []
+        assert activity_calls[0]["metadata"]["deliverable_saved"] is False
+        assert "deliverable_id" not in activity_calls[0]["metadata"]
+        assert activity_calls[0]["metadata"]["workflow_execution_id"] == resp2.json()["workflow_execution_id"]
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_deliverable_deduplication_and_owner_isolation_in_paper_identity(monkeypatch):
+    caller_a = main.AuthenticatedCaller(user_id=USER_A, access_token="tok-a")
+    caller_b = main.AuthenticatedCaller(user_id=USER_B, access_token="tok-b")
+    exec_id = str(uuid.uuid4())
+    stored_rows: list[dict] = []
+    post_calls: list[dict] = []
+
+    monkeypatch.setattr(paper_identity, "_supabase_rpc_config", lambda: ("https://example.supabase.co", "sb_publishable_test"))
+    monkeypatch.setattr(paper_identity, "_normalize_scoped_paper_uuids", lambda _caller, ids: tuple(ids))
+
+    def _fake_ws(caller, ws_id):
+        return caller.user_id, caller.access_token, type("WS", (), {"workspace_id": uuid.UUID(str(ws_id))})()
+
+    def _fake_get(**kwargs):
+        params = kwargs.get("params") or {}
+        owner_filter = str(params.get("owner_id") or "").removeprefix("eq.")
+        exec_filter = str(params.get("output_payload->>workflow_execution_id") or "").removeprefix("eq.")
+        return [
+            row for row in stored_rows
+            if row["owner_id"] == owner_filter
+            and row["output_payload"].get("workflow_execution_id") == exec_filter
+        ]
+
+    def _fake_post(_method, **kwargs):
+        body = dict(kwargs.get("json_body") or {})
+        row = {
+            "id": str(uuid.uuid4()),
+            **body,
+            "created_at": "2027-01-02T14:30:00Z",
+            "updated_at": "2027-01-02T14:30:00Z",
+        }
+        stored_rows.append(row)
+        post_calls.append(body)
+        return [row]
+
+    monkeypatch.setattr(paper_identity, "_require_owned_workspace", _fake_ws)
+    monkeypatch.setattr(paper_identity, "_postgrest_get", _fake_get)
+    monkeypatch.setattr(paper_identity, "_postgrest_request", _fake_post)
+
+    first = paper_identity.create_workflow_deliverable(
+        caller_a,
+        workflow_type="research_gap_analysis",
+        title="Gap Study A",
+        question="Q?",
+        workspace_id=WS_A,
+        scoped_paper_ids=[P1],
+        output_payload={"status": "completed", "gap_candidates": []},
+        workflow_execution_id=exec_id,
+    )
+    second = paper_identity.create_workflow_deliverable(
+        caller_a,
+        workflow_type="research_gap_analysis",
+        title="Gap Study A",
+        question="Q?",
+        workspace_id=WS_A,
+        scoped_paper_ids=[P1],
+        output_payload={"status": "completed", "gap_candidates": []},
+        workflow_execution_id=exec_id,
+    )
+    assert first["id"] == second["id"]
+    assert first["workflow_execution_id"] == exec_id
+    assert len(post_calls) == 1
+
+    # User B with same execution ID gets their own isolated record and cannot see User A's row.
+    other = paper_identity.create_workflow_deliverable(
+        caller_b,
+        workflow_type="research_gap_analysis",
+        title="Gap Study B",
+        question="Q?",
+        workspace_id=WS_B,
+        scoped_paper_ids=[P2],
+        output_payload={"status": "completed", "gap_candidates": []},
+        workflow_execution_id=exec_id,
+    )
+    assert other["id"] != first["id"]
+    assert other["owner_id"] == USER_B
+    assert len(post_calls) == 2
