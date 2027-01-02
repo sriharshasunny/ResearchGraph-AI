@@ -1,16 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { 
   X, Key, Sliders, Check, User, 
-  Keyboard, Shield, Database, Eye, EyeOff, 
+  Keyboard, Shield, Database,
   Download, Trash2
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { useFeedback } from '../context/feedbackStore';
+import { supabase } from '../lib/supabase';
+import { getResearcherProfile, saveResearcherProfile, type ResearcherProfile } from '../services/api';
 import { clearUserWorkspaceStorage, normalizeAuthenticatedUserId } from '../lib/userStorage';
 
 export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isOpen, onClose }) => {
-  const { uiMode, resetPrivateState } = useApp();
+  const { uiMode, resetPrivateState, allPapers, savedPaperIds, workspaces } = useApp();
   const { user } = useAuth();
   const { confirm, notify } = useFeedback();
   const authenticatedUserId = normalizeAuthenticatedUserId(user?.id);
@@ -22,32 +24,80 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
   const [groundingStrictness, setGroundingStrictness] = useState<'strict' | 'exploratory'>('strict');
   const [autoSyncLibrary, setAutoSyncLibrary] = useState(true);
 
-  // Integrations states
-  const [openAlexKey, setOpenAlexKey] = useState('sk-alex-••••••••••••••••');
-  const [semanticScholarKey, setSemanticScholarKey] = useState('sk-sem-••••••••••••••••');
-  const [showAlexKey, setShowAlexKey] = useState(false);
-  const [showSemanticKey, setShowSemanticKey] = useState(false);
-  const [zoteroConnected, setZoteroConnected] = useState(true);
-  const [mendeleyConnected, setMendeleyConnected] = useState(false);
+  // Real Account states synced with Supabase Auth + public.researcher_profiles
+  const email = user?.email || '';
+  const fallbackName =
+    (typeof user?.user_metadata?.full_name === 'string' && user.user_metadata.full_name.trim()) ||
+    email.split('@')[0] ||
+    'Researcher';
+  const [name, setName] = useState(fallbackName);
+  const [profileSnapshot, setProfileSnapshot] = useState<ResearcherProfile | null>(null);
+  const [accountSaving, setAccountSaving] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
 
-  // Account states
-  const [email] = useState('jane.doe@stanford.edu');
-  const [name, setName] = useState('Dr. Jane Doe');
-
-  // Auto-save toast & Undo State
+  // Save status indicator
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [lastChangedSetting] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen || !user?.id) return;
+    const controller = new AbortController();
+    setAccountError(null);
+    getResearcherProfile(controller.signal)
+      .then(remote => {
+        setProfileSnapshot(remote);
+        setName(remote.full_name.trim() || fallbackName);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setName(fallbackName);
+        }
+      });
+    return () => controller.abort();
+  }, [isOpen, user?.id, fallbackName]);
+
+  useEffect(() => {
     if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  const handleSaveAccountName = async () => {
+    const cleaned = name.trim().slice(0, 120);
+    if (!cleaned) {
+      setAccountError('Account name cannot be empty.');
+      return;
+    }
+    setAccountSaving(true);
+    setAccountError(null);
     setSaveStatus('saving');
-    const timer = setTimeout(() => {
+    try {
+      const updated = await saveResearcherProfile({
+        full_name: cleaned,
+        role_title: profileSnapshot?.role_title || '',
+        affiliation: profileSnapshot?.affiliation || '',
+        bio: profileSnapshot?.bio || '',
+        orcid: profileSnapshot?.orcid || '',
+        scholar_url: profileSnapshot?.scholar_url || '',
+        visibility: profileSnapshot?.visibility || 'private',
+        research_fields: profileSnapshot?.research_fields || [],
+      });
+      setProfileSnapshot(updated);
+      setName(updated.full_name || cleaned);
+      await supabase.auth.updateUser({ data: { full_name: cleaned } }).catch(() => undefined);
       setSaveStatus('saved');
-      const reset = setTimeout(() => setSaveStatus('idle'), 2000);
-      return () => clearTimeout(reset);
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [uiMode, exportFormat, groundingStrictness, autoSyncLibrary, openAlexKey, semanticScholarKey, name, isOpen]);
+      notify({ type: 'success', title: 'Account updated', description: 'Your name has been saved to your database profile.' });
+      window.setTimeout(() => setSaveStatus('idle'), 2000);
+    } catch (cause) {
+      setSaveStatus('idle');
+      setAccountError(cause instanceof Error ? cause.message : 'Could not save account name.');
+    } finally {
+      setAccountSaving(false);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -191,42 +241,18 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
             {/* ── INTEGRATIONS TAB ── */}
             {activeTab === 'integrations' && (
               <div className="space-y-6">
-                <div className="space-y-4">
-                  <div>
-                    <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 block mb-1">OpenAlex Academic API Key</label>
-                    <div className="relative">
-                      <input
-                        type={showAlexKey ? 'text' : 'password'}
-                        value={openAlexKey}
-                        onChange={(e) => setOpenAlexKey(e.target.value)}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 bg-gray-50 dark:bg-white/[0.04] dark:bg-gray-800 font-mono text-xs pr-10 focus:outline-none focus:border-blue-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowAlexKey(!showAlexKey)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:text-gray-300"
-                      >
-                        {showAlexKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
+                <div className="space-y-3">
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Academic metadata, AI embeddings, vector storage, and knowledge graph credentials are managed securely server-side.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="p-3 rounded-xl border border-gray-200 dark:border-white/[0.06] flex items-center justify-between">
+                      <span className="font-bold">OpenAlex &amp; arXiv</span>
+                      <span className="px-2 py-0.5 rounded-lg font-semibold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">Managed</span>
                     </div>
-                  </div>
-
-                  <div>
-                    <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 block mb-1">Semantic Scholar API Key</label>
-                    <div className="relative">
-                      <input
-                        type={showSemanticKey ? 'text' : 'password'}
-                        value={semanticScholarKey}
-                        onChange={(e) => setSemanticScholarKey(e.target.value)}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 bg-gray-50 dark:bg-white/[0.04] dark:bg-gray-800 font-mono text-xs pr-10 focus:outline-none focus:border-blue-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowSemanticKey(!showSemanticKey)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:text-gray-300"
-                      >
-                        {showSemanticKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
+                    <div className="p-3 rounded-xl border border-gray-200 dark:border-white/[0.06] flex items-center justify-between">
+                      <span className="font-bold">Gemini AI &amp; Graph</span>
+                      <span className="px-2 py-0.5 rounded-lg font-semibold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">Managed</span>
                     </div>
                   </div>
                 </div>
@@ -236,22 +262,16 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="p-3 rounded-xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 flex items-center justify-between text-xs">
                       <span className="font-bold">Zotero Web API</span>
-                      <button
-                        onClick={() => setZoteroConnected(!zoteroConnected)}
-                        className={`px-3 py-1 rounded-lg font-semibold ${zoteroConnected ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-600 dark:text-gray-300'}`}
-                      >
-                        {zoteroConnected ? 'Connected' : 'Connect'}
-                      </button>
+                      <span className="px-2.5 py-1 rounded-lg font-semibold bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-300">
+                        Coming soon
+                      </span>
                     </div>
 
                     <div className="p-3 rounded-xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 flex items-center justify-between text-xs">
                       <span className="font-bold">Mendeley</span>
-                      <button
-                        onClick={() => setMendeleyConnected(!mendeleyConnected)}
-                        className={`px-3 py-1 rounded-lg font-semibold ${mendeleyConnected ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-600 dark:text-gray-300'}`}
-                      >
-                        {mendeleyConnected ? 'Connected' : 'Connect'}
-                      </button>
+                      <span className="px-2.5 py-1 rounded-lg font-semibold bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-300">
+                        Coming soon
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -261,29 +281,44 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
             {/* ── ACCOUNT TAB ── */}
             {activeTab === 'account' && (
               <div className="space-y-6">
-                <div className="p-4 rounded-2xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 bg-gray-50 dark:bg-white/[0.04] dark:bg-gray-800/40 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h4 className="font-bold text-sm text-gray-900 dark:text-white dark:text-white">{name}</h4>
-                      <p className="text-xs text-gray-500 dark:text-gray-400 font-mono">{email}</p>
+                <div className="p-4 rounded-2xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 bg-gray-50 dark:bg-white/[0.04] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="font-bold text-sm text-gray-900 dark:text-white truncate">{name}</h4>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 font-mono truncate">{email || 'No email available'}</p>
                     </div>
-                    <span className="text-[10px] font-bold font-mono px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
-                      PRO RESEARCHER TIER
+                    <span className="shrink-0 text-[10px] font-bold font-mono px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
+                      AUTHENTICATED
                     </span>
                   </div>
                   <div className="text-[11px] text-gray-500 dark:text-gray-400 pt-1">
-                    Indexed citations: 14,200 · Workspace storage: 12.4 MB / 5 GB used
+                    {allPapers.length} corpus papers · {savedPaperIds.length} saved · {workspaces.length} {workspaces.length === 1 ? 'workspace' : 'workspaces'}
                   </div>
                 </div>
 
+                {accountError && (
+                  <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">{accountError}</p>
+                )}
+
                 <div className="space-y-2">
                   <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider block">Account Name</label>
-                  <input
-                    type="text"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 bg-white dark:bg-[#111D35] dark:bg-gray-800 text-sm focus:outline-none focus:border-blue-500"
-                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      className="flex-1 px-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-white/[0.06] dark:border-gray-700 bg-white dark:bg-[#111D35] text-sm focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={accountSaving}
+                      onClick={() => void handleSaveAccountName()}
+                      className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
+                    >
+                      {accountSaving ? 'Saving…' : 'Save'}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

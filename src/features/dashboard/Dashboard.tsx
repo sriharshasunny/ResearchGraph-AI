@@ -216,7 +216,7 @@ export const Dashboard: React.FC = () => {
           <div className="rg-glass-elevated flex flex-col overflow-hidden rounded-2xl">
             <div className="flex items-center justify-between gap-3 border-b border-slate-200/70 px-4 py-3.5 dark:border-slate-700/60 sm:px-5">
               <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-sky-300">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-500/10 text-blue-600 dark:bg-blue-500/20 dark:text-sky-300">
                   <Clock3 aria-hidden="true" className="h-4 w-4" />
                 </span>
                 <div>
@@ -243,7 +243,7 @@ export const Dashboard: React.FC = () => {
                           {paper.authors.slice(0, 2).join(', ')}{paper.authors.length > 2 ? ' et al.' : ''} · {paper.year || 'Year unavailable'}{paper.venue ? ` · ${paper.venue}` : ''}
                         </span>
                         <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                          {paper.field && <span className="rounded-full bg-blue-500/12 px-2 py-0.5 text-[9.5px] font-semibold text-blue-700 dark:text-sky-300">{paper.field}</span>}
+                          {paper.field && <span className="rounded-full bg-blue-500/10 px-2 py-0.5 text-[9.5px] font-semibold text-blue-700 dark:text-sky-300">{paper.field}</span>}
                           {readingStatus && <span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-[9.5px] font-medium capitalize text-slate-700 dark:bg-slate-700/70 dark:text-slate-300">{readingStatus.replace('_', ' ')}</span>}
                         </span>
                       </button>
@@ -262,7 +262,7 @@ export const Dashboard: React.FC = () => {
               </div>
             ) : (
               <div className="flex min-h-[240px] flex-1 flex-col items-center justify-center px-6 py-8 text-center">
-                <span className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/70 bg-blue-500/12 text-blue-600 shadow-xs dark:border-blue-400/20 dark:bg-blue-500/20 dark:text-sky-300"><FileSearch className="h-6 w-6" /></span>
+                <span className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/70 bg-blue-500/10 text-blue-600 shadow-xs dark:border-blue-400/20 dark:bg-blue-500/20 dark:text-sky-300"><FileSearch className="h-6 w-6" /></span>
                 <p className="text-sm font-bold text-slate-900 dark:text-white">Your research queue is ready</p>
                 <p className="mt-1 max-w-[380px] text-xs leading-relaxed text-slate-600 dark:text-slate-300">Search open-access literature or upload private PDFs into your active workspace to start indexing.</p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -276,7 +276,7 @@ export const Dashboard: React.FC = () => {
           <div className="rg-glass-elevated flex flex-col overflow-hidden rounded-2xl">
             <div className="flex items-center justify-between border-b border-slate-200/70 px-4 py-3.5 dark:border-slate-700/60 sm:px-5">
               <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/12 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300">
                   <Layers3 aria-hidden="true" className="h-4 w-4" />
                 </span>
                 <div>
