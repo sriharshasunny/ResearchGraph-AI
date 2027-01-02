@@ -78,14 +78,15 @@ const WorkspaceGaps: React.FC = () => {
     return (valid.length > 0 ? valid : activeWorkspacePapers.map(p => p.id)).filter(id => !id.startsWith('upload-'));
   }, [activeWorkspacePapers, selectedPaperIds]);
 
-  const executeGapAnalysis = useCallback(async (overrideTopic?: string) => {
-    const query = (overrideTopic ?? topicInput).trim() || 'Identify author-reported limitations and corpus-observed open research directions';
+  const executeGapAnalysis = useCallback(async (allowExternalRanking = false) => {
+    const query = topicInput.trim() || 'Identify author-reported limitations and corpus-observed open research directions';
     setIsAnalyzing(true);
     setAnalysisError(null);
     setSavedNotice(null);
     try {
       const response = await runResearchWorkflow({
         workflow_type: 'research_gap_analysis',
+        allow_external_gap_ranking: allowExternalRanking,
         question: query,
         workspace_id: backendWsId,
         paper_ids: targetPaperIds,
@@ -262,9 +263,12 @@ const WorkspaceGaps: React.FC = () => {
           <form
             onSubmit={e => {
               e.preventDefault();
-              void executeGapAnalysis();
+              const consent = e.currentTarget.elements.namedItem('externalRanking') as HTMLInputElement;
+              const approved = consent.checked;
+              consent.checked = false;
+              void executeGapAnalysis(approved);
             }}
-            className="flex flex-col sm:flex-row gap-2.5"
+            className="flex flex-col sm:flex-row sm:flex-wrap gap-2.5"
           >
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -284,6 +288,12 @@ const WorkspaceGaps: React.FC = () => {
               {isAnalyzing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
               <span>{isAnalyzing ? 'Analyzing Corpus...' : `Analyze ${targetPaperIds.length} Paper(s)`}</span>
             </button>
+            <label className="flex w-full items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <input key={JSON.stringify([backendWsId, targetPaperIds, topicInput])}
+                type="checkbox" name="externalRanking" autoComplete="off" disabled={isAnalyzing} />
+              Allow Gemini to receive my question and findings, including private paper excerpts, for this run only.
+              Leave unchecked for local ranking.
+            </label>
           </form>
 
           {activeWorkspacePapers.length > 0 && (

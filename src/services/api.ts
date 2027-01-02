@@ -1259,6 +1259,7 @@ export const runResearchWorkflow = (
     workspace_id?: string;
     paper_ids?: string[];
     focus_areas?: string[];
+    allow_external_gap_ranking?: boolean;
     detail_level?: 'concise' | 'standard' | 'comprehensive';
     save_deliverable?: boolean;
     deliverable_title?: string;

@@ -94,6 +94,8 @@ class WorkflowRequest(BaseModel):
     citation_style: Literal["apa", "ieee", "nature", "chicago"] = "apa"
     follow_up_context: str | None = Field(default=None, max_length=1200)
     save_deliverable: bool = False
+    # One analysis only. Neither provider configuration nor paper metadata grants consent.
+    allow_external_gap_ranking: bool = Field(default=False, strict=True, exclude=True)
     deliverable_title: str | None = Field(default=None, max_length=240)
 
     @field_validator("question")
@@ -482,23 +484,35 @@ def _collect_corpus_scope_and_evidence(
 
     profiles = pipeline._load_paper_profiles(owner_id, paper_ids)
     vector_unavailable = False
-    try:
-        chunks = pipeline._gather_rag_chunks_for_papers(
-            owner_id,
-            paper_ids,
-            plan.research_question,
-            per_paper_limit=plan.max_chunks_per_paper,
-        )
-    except pipeline.PipelineError:
-        chunks = []
-        vector_unavailable = True
-
     is_gap = plan.workflow_type == "research_gap_analysis"
+    if is_gap:
+        # Even the query may contain pasted private text. Read the published
+        # generation locally without query embeddings or third-party reranking.
+        chunks = []
+        for pid in paper_ids:
+            try:
+                rows = pipeline.get_paper_chunks(owner_id, pid, limit=100)
+            except pipeline.PipelineError:
+                vector_unavailable = True
+                continue
+            chunks.extend(row for row in rows if (
+                (row["metadata"].get("paper_uuid") or row["metadata"].get("paper_id")) == pid
+                and row["metadata"].get("owner_id") == owner_id
+                and row["metadata"].get("generation_id") == profiles[pid].get("vector_generation_id")
+            ))
+    else:
+        try:
+            chunks = pipeline._gather_rag_chunks_for_papers(
+                owner_id, paper_ids, plan.research_question, per_paper_limit=plan.max_chunks_per_paper,
+            )
+        except pipeline.PipelineError:
+            chunks = []
+            vector_unavailable = True
     retrieved = [c["text"] for c in chunks if isinstance(c.get("text"), str)] if is_gap else []
     if is_gap:
         chunks = gap_evidence.select_sources(
             chunks, profiles, owner_id, plan.research_question, min(50, max(1, plan.max_context_chars // 400)),
-            plan.max_context_chars,
+            plan.max_context_chars, plan.max_chunks_per_paper,
         )
     citations = pipeline._format_rag_citations(chunks, profiles)
     if is_gap:
@@ -637,13 +651,13 @@ def _run_research_gap_analysis(
             evidence_strength=strength,
             recommended_searches=[f"{title} benchmark survey"],
         ))
-        if len(candidates) >= 8:
-            break
+    candidates.sort(key=lambda c: gap_evidence.rank_key(c, plan.research_question))
+    candidates = candidates[:8]
 
     # The provider may prioritize existing findings, never write claims or remap citations.
     llm_used = False
     llm_error_note = None
-    if candidates and os.getenv("GEMINI_API_KEY", "").strip():
+    if request.allow_external_gap_ranking is True and candidates and os.getenv("GEMINI_API_KEY", "").strip():
         by_id = {c.gap_id: c for c in candidates}
         try:
             result = json.loads(pipeline.GeminiProvider().complete([
@@ -663,7 +677,7 @@ def _run_research_gap_analysis(
             candidates = [by_id[k] for k in order]
             llm_used = True
         except (pipeline.PipelineError, ValueError, TypeError):
-            llm_error_note = "Model ranking unavailable. Showing verified excerpts in retrieval order."
+            llm_error_note = "Model ranking unavailable. Showing locally ranked findings."
 
     for candidate in candidates:
         claims.append(GroundedClaim(
@@ -739,7 +753,8 @@ def _run_research_gap_analysis(
         limitations=base_limitations,
         retrieval_plan=plan,
         retrieval_metadata={"vector_unavailable": bundle["vector_unavailable"], "graph_unavailable": bundle["graph_unavailable"]},
-        model_metadata={"prompt_version": "gap-extractive.v2", "llm_used": llm_used},
+        model_metadata={"prompt_version": "gap-extractive.v2", "llm_used": llm_used,
+                        "ranking": "gemini" if llm_used else "local"},
     )
 
 

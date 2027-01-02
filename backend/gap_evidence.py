@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from itertools import permutations
+from itertools import permutations, zip_longest
 
 AUTHOR = "author_reported_open_problem"
 CORPUS = "corpus_observed_underexplored_combination"
@@ -18,6 +18,12 @@ _LIMIT = re.compile(
     r"limitation of [^.;]{1,80} in this study is|"
     r"we (?:did not|could not|were unable to|have yet to) (?:test|evaluate|investigate|assess|study)\b|"
     r"our (?:study|model|method|approach|evaluation|analysis) (?:is limited to|fails to|cannot|was limited to)|"
+    r"our (?:experiments|analyses|tests) (?:were|are) (?:restricted|limited) to|"
+    r"(?:limits?|constrains?) the generalizability of our (?:findings|results)|"
+    r"our (?:findings|results|model) (?:may not|might not|cannot) generalize to|"
+    r"we have not (?:yet )?(?:evaluated|tested|assessed|investigated)|"
+    r"it remains unclear whether our (?:results|findings|conclusions) (?:extend|generalize|apply) to|"
+    r"further (?:research|work) is needed to (?:validate|evaluate|test) our (?:method|model|approach)|"
     r"(?:we (?:plan|intend) to .{1,100} in future work|future (?:work|research) (?:will|should) (?:evaluate|test|investigate|explore|address)))\b",
     re.I,
 )
@@ -77,9 +83,15 @@ def _author(sentence, section):
     )
 
 
-def select_sources(chunks, profiles, owner, question, limit, char_budget):
+def rank_key(candidate, question):
+    """Order verified findings without a provider, keeping retrieval order on ties."""
+    matches = len(_terms(question) & _terms(candidate.description))
+    return (-matches, candidate.gap_status != AUTHOR, candidate.evidence_strength != "moderate")
+
+
+def select_sources(chunks, profiles, owner, question, limit, char_budget, per_paper):
     """Return original source slices, never text reconstructed by the provider."""
-    selected = []
+    by_paper = {}
     seen = set()
     for chunk in chunks:
         meta = chunk.get("metadata") or {}
@@ -117,11 +129,25 @@ def select_sources(chunks, profiles, owner, question, limit, char_budget):
             if key in seen:
                 continue
             seen.add(key)
-            selected.append({**chunk, "text": sentence})
-            char_budget -= len(sentence)
+            by_paper.setdefault(pid, []).append({**chunk, "text": sentence})
             break
-        if len(selected) >= limit:
-            break
+
+    # Prefer explicit statements and relevant trials, then distribute the
+    # bounded evidence budget across papers before taking a second passage.
+    terms = _terms(question)
+    for rows in by_paper.values():
+        rows.sort(key=lambda row: (
+            not _author(row["text"], row["metadata"].get("section")),
+            -len(terms & _terms(row["text"])),
+        ))
+    selected = []
+    for batch in zip_longest(*(rows[:per_paper] for rows in by_paper.values())):
+        for row in batch:
+            if row and len(row["text"]) <= char_budget:
+                selected.append(row)
+                char_budget -= len(row["text"])
+                if len(selected) >= limit:
+                    return selected
     return selected
 
 

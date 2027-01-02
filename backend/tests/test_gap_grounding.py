@@ -1,10 +1,12 @@
 """Exercise the workflow from retrieved rows to the public response, offline."""
 
 import json
+from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
-from backend import pipeline, research_workflows as workflows
+from backend import pipeline, research_workflow_eval as fixtures, research_workflows as workflows
 
 AUTHOR = "Our study is limited to daylight images of urban road traffic."
 TRIAL = "We evaluated RetinaNet on UrbanSet for object detection."
@@ -32,11 +34,12 @@ def analyze(monkeypatch):
     def run(*rows, question="Research gaps", model=None, duplicate=False):
         if duplicate:
             profiles["b"]["doi"] = "https://doi.org/10.1234/A"
-        monkeypatch.setattr(pipeline, "_gather_rag_chunks_for_papers", lambda *_, **kw: list(rows))
+        monkeypatch.setattr(pipeline, "get_paper_chunks", lambda *_, **kw: list(rows))
         monkeypatch.setenv("GEMINI_API_KEY", "test" if model else "")
         monkeypatch.setattr(pipeline.GeminiProvider, "complete", lambda *_, **kw: json.dumps(model))
         return workflows.run_research_workflow(
-            "owner", workflows.WorkflowRequest(workflow_type="research_gap_analysis", question=question), ["a", "b"]
+            "owner", workflows.WorkflowRequest(workflow_type="research_gap_analysis", question=question,
+                                               allow_external_gap_ranking=model is not None), ["a", "b"]
         )
 
     return run
@@ -49,6 +52,9 @@ def analyze(monkeypatch):
     "Previous studies suggest future work should investigate optical systems.",
     "This paper surveys limitations of other published approaches to detection.",
     "Our study is not limited to daylight images of urban traffic.",
+    "The small sample size limits the generalizability of their findings.",
+    "Previous studies argued that our results may not generalize to other regions.",
+    "Their experiments were restricted to a single benchmark dataset.",
     "We did not evaluate the consequences of the.",
 ])
 def test_insufficient_or_malformed(analyze, text):
@@ -129,3 +135,74 @@ def test_graph_only_and_empty_scope_have_no_quotes(analyze):
     result = analyze()
     assert result.status == "insufficient_evidence" and not result.evidence_ledger
     assert not result.citations and not result.claims
+
+
+@pytest.mark.parametrize("statement", [
+    "Our study is limited to daytime measurements from a single city.",
+    "We did not evaluate our approach on independent datasets.",
+    "A limitation of our study is the absence of long-term follow-up.",
+    "Future work should investigate the impact of sensor noise.",
+    "We leave robustness testing under distribution shift for future work.",
+    "We were unable to assess performance on unseen patient groups.",
+    "Our experiments were restricted to a single benchmark dataset.",
+    "The small sample size limits the generalizability of our findings.",
+    "Our results may not generalize to other geographic regions.",
+    "We have not yet evaluated performance under severe occlusion.",
+    "It remains unclear whether our results extend to younger patients.",
+    "Further research is needed to validate our model in rural hospitals.",
+])
+def test_explicit_author_statements_retain_exact_wording(analyze, statement):
+    result = analyze(row(statement))
+    assert result.gap_candidates[0].gap_status == "author_reported_open_problem"
+    assert result.citations[0]["supporting_passage"] == statement
+
+
+@pytest.mark.parametrize("invalid", ["true", "yes", 1, None])
+def test_external_ranking_requires_literal_boolean(invalid):
+    with pytest.raises(ValidationError):
+        workflows.WorkflowRequest(workflow_type="research_gap_analysis", allow_external_gap_ranking=invalid)
+
+
+def test_private_workflow_consent_is_per_request(monkeypatch):
+    """Use the real workflow and fixture vector adapter, including private_upload rows."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    private = "Dense indexing fails to preserve exact rare biomedical gene identifiers"
+    with fixtures._workflow_eval_env(), patch.object(pipeline, "GeminiProvider") as provider:
+        def run(**options):
+            request = workflows.WorkflowRequest(workflow_type="research_gap_analysis", **options)
+            assert "allow_external_gap_ranking" not in request.model_dump()
+            return workflows.run_research_workflow(fixtures.WF_EVAL_OWNER, request, [fixtures.WF_PAPER_2])
+
+        local = run()
+        assert local.citations[0]["access_type"] == "private_upload"
+        assert private in local.citations[0]["supporting_passage"]
+        assert local.model_metadata["ranking"] == "local"
+        run(question=private, allow_external_gap_ranking=False)
+        provider.assert_not_called()
+
+        provider.return_value.complete.return_value = '{"ranked_ids":["gap-1"]}'
+        approved = run(allow_external_gap_ranking=True)
+        assert approved.model_metadata["ranking"] == "gemini"
+        provider.return_value.complete.assert_called_once()
+        sent = json.loads(provider.return_value.complete.call_args.args[0][1]["content"])
+        assert private in sent["findings"]["gap-1"]
+        assert fixtures.WF_EVAL_OWNER not in str(sent)
+        assert fixtures.WF_PAPER_2 not in str(sent)
+        assert "GraphRAG" not in str(sent)
+        provider.return_value.embed.assert_not_called()
+        provider.reset_mock()
+        assert run().gap_candidates == local.gap_candidates
+        provider.assert_not_called()
+
+
+def test_no_external_fallback_when_local_retrieval_fails(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    with fixtures._workflow_eval_env(), patch.object(pipeline, "GeminiProvider") as provider, patch.object(
+        pipeline, "get_paper_chunks", side_effect=pipeline.PipelineError("unavailable")
+    ):
+        result = workflows.run_research_workflow(
+            fixtures.WF_EVAL_OWNER, workflows.WorkflowRequest(workflow_type="research_gap_analysis"),
+            [fixtures.WF_PAPER_2],
+        )
+        assert result.status == "insufficient_evidence"
+        provider.assert_not_called()
