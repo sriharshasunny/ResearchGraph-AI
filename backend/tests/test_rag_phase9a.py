@@ -618,6 +618,7 @@ def test_rag_api_rejects_blank_question_and_preserves_scope():
 
         with (
             patch.object(main, "_resolve_scope_paper_ids_for_caller", return_value=["99999999-9999-4999-8999-999999999999"]),
+            patch.object(main, "get_owned_paper", return_value=SimpleNamespace(access_type="private_upload")),
             patch.object(main, "query_research", return_value={
                 "answer": "Grounded finding [S1].",
                 "answer_type": "grounded_generation",
@@ -625,12 +626,12 @@ def test_rag_api_rejects_blank_question_and_preserves_scope():
                 "graph_evidence": [],
                 "graph_partial": False,
                 "rag_metadata": {"retrieval_mode": "hybrid", "retrieved_count": 1, "distinct_papers": 1, "graph_partial": False, "invalid_citations_rejected": []},
-            }),
+            }) as query_research,
         ):
-            resp_ok = client.post(
-                "/api/rag/query",
-                json={"question": "Summarize methods", "paper_ids": ["99999999-9999-4999-8999-999999999999"]},
-            )
+            request = {"question": "Summarize methods", "paper_ids": ["99999999-9999-4999-8999-999999999999"]}
+            assert client.post("/api/rag/query", json=request).status_code == 403
+            query_research.assert_not_called()
+            resp_ok = client.post("/api/rag/query", json={**request, "allow_private_ai": True})
             assert resp_ok.status_code == 200
             payload = resp_ok.json()
             assert payload["answer_type"] == "grounded_generation"

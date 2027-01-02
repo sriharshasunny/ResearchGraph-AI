@@ -249,6 +249,9 @@ def test_api_activity_endpoints_instrumentation_and_failure_resilience(monkeypat
     monkeypatch.setattr(main, "get_graph_search", lambda *_a, **_kw: [{"id": "n1", "label": "BERT"}])
     monkeypatch.setattr(main, "_resolve_scope_paper_ids_for_caller", lambda *_a, **_kw: [PAPER_A])
     monkeypatch.setattr(main, "_resolve_compare_paper_ids_for_caller", lambda *_a, **_kw: [PAPER_A])
+    monkeypatch.setattr(main, "get_owned_paper", lambda _caller, pid: (
+        SimpleNamespace(access_type="open_access_pdf") if pid == PAPER_A else None
+    ))
     monkeypatch.setattr(main, "run_compare_papers", lambda *_a, **_kw: {"rows": [], "columns": []})
     monkeypatch.setattr(main, "generate_literature_review", lambda *_a, **_kw: {"sections": []})
     monkeypatch.setattr(
