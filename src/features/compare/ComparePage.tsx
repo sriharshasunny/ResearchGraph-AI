@@ -1,3 +1,4 @@
+import { useGeminiConsent } from '../../context/feedbackStore';
 import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
@@ -18,8 +19,9 @@ const comparisonCache = new Map<string, CompareResponse>();
 export const ComparePage: React.FC = () => {
   const {
     comparisonPaperIds, setComparisonPaperIds, allPapers, activeWorkspace, activeWorkspacePapers,
-    setActivePage, setSearchQuery, setSelectedPaperId,
+    setActivePage, openPaperChat, setSelectedPaperId,
   } = useApp();
+  const allowGemini = useGeminiConsent();
   const { user } = useAuth();
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [addSearchQuery, setAddSearchQuery] = useState('');
@@ -198,6 +200,8 @@ export const ComparePage: React.FC = () => {
 
   const synthesize = async () => {
     if (selectedPapers.length < 2 || synthesisLoading) return;
+    const hasPrivatePapers = selectedPapers.some(p => p.accessType === 'private_upload' || p.assetId);
+    if (hasPrivatePapers && !(await allowGemini('Send private paper excerpts to Gemini for this request?'))) return;
     synthesisAbort.current?.abort();
     const controller = new AbortController();
     synthesisAbort.current = controller;
@@ -209,6 +213,7 @@ export const ComparePage: React.FC = () => {
         workspaceId: activeWorkspaceId,
         focusQuestion: appliedFocus || undefined,
         includeSynthesis: true,
+        allowPrivateAi: hasPrivatePapers,
       }, controller.signal);
       if (!controller.signal.aborted && requestKey === cacheKey) {
         comparisonCache.set(requestKey, result);
@@ -225,8 +230,7 @@ export const ComparePage: React.FC = () => {
 
   const handleAskAIAboutComparison = () => {
     const paperTitles = selectedPapers.map(paper => `"${paper.title}"`).join(' vs ');
-    setSearchQuery(`Generate a structured comparative synthesis between ${paperTitles}. Analyze their architectural differences, empirical trade-offs, shared Knowledge Graph concepts, and which to use for specific research workflows.`);
-    setActivePage('chat');
+    void openPaperChat(`Generate a structured comparative synthesis between ${paperTitles}. Analyze their architectural differences, empirical trade-offs, shared Knowledge Graph concepts, and which to use for specific research workflows.`, selectedPapers.map(paper => paper.id));
   };
 
   const handleExportComparison = () => {

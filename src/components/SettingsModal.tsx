@@ -8,7 +8,7 @@ import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { useFeedback } from '../context/feedbackStore';
 import { supabase } from '../lib/supabase';
-import { getResearcherProfile, saveResearcherProfile, type ResearcherProfile } from '../services/api';
+import { getResearcherProfile, saveResearcherProfile } from '../services/api';
 import { clearUserWorkspaceStorage, normalizeAuthenticatedUserId } from '../lib/userStorage';
 import { AiSettingsPanel } from '../features/ai/AiSettingsPanel';
 
@@ -32,7 +32,6 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
     email.split('@')[0] ||
     'Researcher';
   const [name, setName] = useState(fallbackName);
-  const [profileSnapshot, setProfileSnapshot] = useState<ResearcherProfile | null>(null);
   const [accountSaving, setAccountSaving] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
 
@@ -46,12 +45,13 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
     setAccountError(null);
     getResearcherProfile(controller.signal)
       .then(remote => {
-        setProfileSnapshot(remote);
+        if (controller.signal.aborted) return;
         setName(remote.full_name.trim() || fallbackName);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setName(fallbackName);
+          setAccountError('Profile unavailable. Saving requires a fresh profile read.');
         }
       });
     return () => controller.abort();
@@ -76,6 +76,7 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
     setAccountError(null);
     setSaveStatus('saving');
     try {
+      const profileSnapshot = await getResearcherProfile();
       const updated = await saveResearcherProfile({
         full_name: cleaned,
         role_title: profileSnapshot?.role_title || '',
@@ -86,9 +87,9 @@ export const SettingsModal: React.FC<{ isOpen: boolean; onClose: () => void }> =
         visibility: profileSnapshot?.visibility || 'private',
         research_fields: profileSnapshot?.research_fields || [],
       });
-      setProfileSnapshot(updated);
       setName(updated.full_name || cleaned);
-      await supabase.auth.updateUser({ data: { full_name: cleaned } }).catch(() => undefined);
+      const sync = await supabase.auth.updateUser({ data: { full_name: cleaned } }).catch(() => null);
+      if (!sync || sync.error) throw new Error('Profile saved, but the sign-in display name could not be synced.');
       setSaveStatus('saved');
       notify({ type: 'success', title: 'Account updated', description: 'Your name has been saved to your database profile.' });
       window.setTimeout(() => setSaveStatus('idle'), 2000);

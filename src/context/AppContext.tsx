@@ -1,3 +1,4 @@
+import { createResearchSession, type ResearchChatSession } from '../services/api';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
@@ -77,6 +78,8 @@ interface InternalWorkspaceState extends WorkspaceState {
 interface AppContextType {
   activePage: PageType;
   setActivePage: (page: PageType) => void;
+  chatLaunch: { session: ResearchChatSession; question: string } | null;
+  openPaperChat: (question: string, ids: string[]) => Promise<void>;
   searchQuery: string;
   setSearchQuery: (query: string) => void;
   chatMessages: ChatMessage[];
@@ -324,6 +327,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const { notify } = useFeedback();
   const activeUserId = authLoading ? null : normalizeAuthenticatedUserId(user?.id);
 
+  const [launch, setLaunch] = useState<{ owner: string; session: ResearchChatSession; question: string } | null>(null);
+  const pendingLaunch = useRef(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [workspaceVersion, setWorkspaceVersion] = useState(0);
   const [workspaceSyncLoading, setWorkspaceSyncLoading] = useState(false);
@@ -465,8 +470,29 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, [activeUserId]);
 
   const setActivePage = useCallback((activePage: PageType) => {
+    setLaunch(null);
     updateWorkspace((prev) => ({ ...prev, activePage }));
   }, [updateWorkspace]);
+
+  const openPaperChat = useCallback(async (question: string, ids: string[]) => {
+    if (!activeUserId || pendingLaunch.current) return;
+    if (!ids.length || ids.some(id => !id.trim() || id.startsWith('upload-'))) {
+      notify({ type: 'error', title: 'Attach these papers to a cloud workspace before starting a scoped chat.' });
+      return;
+    }
+    pendingLaunch.current = true;
+    try {
+      const session = await createResearchSession({
+        title: question.slice(0, 80), scope_mode: 'selected', scoped_paper_ids: [...new Set(ids)],
+      });
+      setLaunch({ owner: activeUserId, session, question });
+      updateWorkspace(prev => ({ ...prev, activePage: 'chat' }));
+    } catch (cause) {
+      notify({ type: 'error', title: 'Could not start research chat', description: cause instanceof Error ? cause.message : 'Try again.' });
+    } finally {
+      pendingLaunch.current = false;
+    }
+  }, [activeUserId, notify, updateWorkspace]);
 
   const setSearchQuery = useCallback((searchQuery: string) => {
     updateWorkspace((prev) => ({ ...prev, searchQuery }));
@@ -1496,6 +1522,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       value={{
         activePage: effectiveWorkspace.activePage,
         setActivePage,
+        chatLaunch: launch?.owner === activeUserId ? launch : null,
+        openPaperChat,
         searchQuery: effectiveWorkspace.searchQuery,
         setSearchQuery,
         chatMessages: effectiveWorkspace.chatMessages,

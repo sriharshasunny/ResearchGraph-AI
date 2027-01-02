@@ -212,7 +212,7 @@ def test_rag_ambiguous_isolation_provenance_and_followup_history(monkeypatch):
         # Ambiguous singular title question with 2 papers asks which paper
         ambig = client.post(
             "/api/rag/query",
-            json={"question": "What is the title of the paper?", "workspace_id": WS_ID, "scope_mode": "workspace"},
+            json={"question": "What is the title of the paper?", "workspace_id": WS_ID, "scope_mode": "workspace", "allow_private_ai": True},
         )
         assert ambig.status_code == 200
         assert "which paper" in ambig.json()["answer"].lower()
@@ -246,6 +246,7 @@ def test_rag_ambiguous_isolation_provenance_and_followup_history(monkeypatch):
             "/api/rag/query",
             json={
                 "question": "What are its limitations?",
+                "allow_private_ai": True,
                 "workspace_id": WS_ID,
                 "scope_mode": "workspace",
                 "conversation_history": [
@@ -394,9 +395,18 @@ def test_research_session_ask_fetches_newest_6_messages_descending_and_restores_
 
         monkeypatch.setattr(main, "rag", _fake_rag)
 
-        res = client.post(
+        without_consent = client.post(
             f"/api/research/sessions/{session_id}/ask",
             json={"question": "What about its limitations?"},
+        )
+        assert without_consent.status_code == 200
+        assert captured_history == [[]]
+        assert captured_query_kwargs == []
+        captured_history.clear()
+
+        res = client.post(
+            f"/api/research/sessions/{session_id}/ask",
+            json={"question": "What about its limitations?", "allow_private_ai": True},
         )
         assert res.status_code == 200
         # Requested ONLY the newest 6 messages in descending order

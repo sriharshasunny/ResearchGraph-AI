@@ -3172,6 +3172,14 @@ def create_workflow_deliverable(
         workflow_execution_id or clean_payload.get("workflow_execution_id")
     )
 
+    if not exec_id and workflow_type in {"literature_review", "paper_comparison"}:
+        # Manual saves have no workflow run ID. Deduplicate identical versions only.
+        version = json.dumps(
+            [clean_title, question, status, verified_papers, clean_payload, clean_citations],
+            sort_keys=True, separators=(",", ":"),
+        )
+        exec_id = str(uuid.uuid5(uuid.NAMESPACE_URL, version))
+
     project_url, publishable_key = _supabase_rpc_config()
     if exec_id:
         clean_payload["workflow_execution_id"] = exec_id
@@ -3182,8 +3190,7 @@ def create_workflow_deliverable(
             "output_payload->>workflow_execution_id": f"eq.{exec_id}",
             "limit": "1",
         }
-        if ws_uuid:
-            dup_params["workspace_id"] = f"eq.{ws_uuid}"
+        dup_params["workspace_id"] = f"eq.{ws_uuid}" if ws_uuid else "is.null"
         existing_rows = _postgrest_get(
             project_url=project_url,
             publishable_key=publishable_key,
@@ -3196,25 +3203,38 @@ def create_workflow_deliverable(
             if existing_parsed is not None:
                 return existing_parsed
 
-    rows = _postgrest_request(
-        "POST",
-        project_url=project_url,
-        publishable_key=publishable_key,
-        access_token=token,
-        resource="research_workflow_deliverables",
-        json_body={
-            "owner_id": caller_uuid,
-            "workspace_id": ws_uuid,
-            "workflow_type": workflow_type,
-            "title": clean_title,
-            "question": str(question or "")[:2000],
-            "status": status,
-            "scoped_paper_ids": verified_papers,
-            "output_payload": clean_payload,
-            "citations": clean_citations,
-        },
-        prefer="return=representation",
-    )
+    # A stable primary key closes the race between the legacy lookup and insert.
+    execution_key = uuid.uuid5(uuid.NAMESPACE_URL, f"researchgraph/deliverables/{caller_uuid}/{ws_uuid}/{workflow_type}/{exec_id}")
+    try:
+        rows = _postgrest_request(
+            "POST",
+            project_url=project_url,
+            publishable_key=publishable_key,
+            access_token=token,
+            resource="research_workflow_deliverables",
+            json_body={
+                **({"id": str(execution_key)} if exec_id else {}),
+                "owner_id": caller_uuid,
+                "workspace_id": ws_uuid,
+                "workflow_type": workflow_type,
+                "title": clean_title,
+                "question": str(question or "")[:2000],
+                "status": status,
+                "scoped_paper_ids": verified_papers,
+                "output_payload": clean_payload,
+                "citations": clean_citations,
+            },
+            prefer="return=representation",
+        )
+    except AliasConflictError:
+        if not exec_id:
+            raise
+        rows = _postgrest_get(
+            project_url=project_url, publishable_key=publishable_key, access_token=token,
+            resource="research_workflow_deliverables", params={**dup_params, "id": f"eq.{execution_key}"},
+        )
+        if not rows:
+            raise
     if not rows:
         raise PaperIdentityError("Supabase failed to return saved deliverable record.")
     parsed = _parse_workflow_deliverable_row(rows[0], caller_uuid=caller_uuid)

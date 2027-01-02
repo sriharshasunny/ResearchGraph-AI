@@ -56,6 +56,8 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
   const [draft, setDraft] = useState<ProfileDraft>(makeEmptyDraft);
   const [fieldInput, setFieldInput] = useState('');
   const [isEditing, setIsEditing] = useState(false);
+  const [loadedOwner, setLoadedOwner] = useState<string | null>(null);
+  const profileLoaded = Boolean(user?.id && user.id === loadedOwner);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -74,12 +76,15 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
   useEffect(() => {
     if (!isOpen || !user?.id) return;
     const controller = new AbortController();
+    setLoadedOwner(null);
     setLoading(true);
     setError(null);
     setSaveToast(false);
 
     getResearcherProfile(controller.signal)
       .then(remote => {
+        if (controller.signal.aborted || remote.owner_id !== user.id) return;
+        setLoadedOwner(user.id);
         const next: ProfileDraft = {
           full_name: remote.full_name.trim() || authFullName,
           role_title: remote.role_title || '',
@@ -122,6 +127,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
       .join('') || 'RG';
 
   const persistProfile = async (nextDraft: ProfileDraft) => {
+    if (!profileLoaded || loading || saving) return;
     setSaving(true);
     setError(null);
     setSaveToast(false);
@@ -145,7 +151,8 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
 
       // Keep Supabase Auth display name synced so Navbar avatar & menu update immediately.
       if (synced.full_name && synced.full_name !== user?.user_metadata?.full_name) {
-        await supabase.auth.updateUser({ data: { full_name: synced.full_name } }).catch(() => undefined);
+        const sync = await supabase.auth.updateUser({ data: { full_name: synced.full_name } }).catch(() => null);
+        if (!sync || sync.error) throw new Error('Profile saved, but the sign-in display name could not be synced.');
       }
 
       setSaveToast(true);
@@ -222,7 +229,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
               <>
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || !profileLoaded}
                   onClick={handleCancelEdit}
                   className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/10"
                 >
@@ -230,7 +237,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
                 </button>
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || !profileLoaded}
                   onClick={handleSave}
                   className="flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-500 disabled:opacity-60"
                 >
@@ -241,7 +248,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
             ) : (
               <button
                 type="button"
-                disabled={loading}
+                disabled={loading || !profileLoaded}
                 onClick={() => {
                   setDraft(savedProfile);
                   setError(null);
@@ -255,7 +262,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
             )}
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || !profileLoaded}
               onClick={onClose}
               aria-label="Close profile dialog"
               className="rounded-xl p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-white/10 dark:hover:text-white"
@@ -399,7 +406,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              disabled={saving || loading}
+              disabled={saving || loading || !profileLoaded}
               onClick={() => handleVisibilityChange('public')}
               className={`rounded-xl border p-2.5 text-left transition ${
                 display.visibility === 'public'
@@ -416,7 +423,7 @@ export const ProfileModal: React.FC<{ isOpen: boolean; onClose: () => void }> = 
 
             <button
               type="button"
-              disabled={saving || loading}
+              disabled={saving || loading || !profileLoaded}
               onClick={() => handleVisibilityChange('private')}
               className={`rounded-xl border p-2.5 text-left transition ${
                 display.visibility === 'private'

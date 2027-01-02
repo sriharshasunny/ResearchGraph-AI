@@ -383,6 +383,21 @@ class PostgresVectorCollection:
         with database.write_transaction() as connection:
             connection.execute(f"DELETE FROM {_TABLE} WHERE ({filter_sql})", tuple(params))
 
+    def delete_and_verify_absent(self, *, where: dict[str, Any]) -> None:
+        owners = _owner_values(where)
+        owner_id = next(iter(owners)) if len(owners) == 1 else ""
+        if not owner_id or not _owner_is_guaranteed(where, owner_id):
+            raise PgVectorStoreError("Vector deletion must be scoped to the authenticated owner.")
+        filter_sql, params = _compile_where(where)
+        with database.write_transaction() as connection:
+            connection.execute(f"DELETE FROM {_TABLE} WHERE ({filter_sql})", tuple(params))
+            row = connection.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {_TABLE} WHERE ({filter_sql})) AS remaining",
+                tuple(params),
+            ).fetchone()
+            if not row or row["remaining"] is not False:
+                raise PgVectorStoreError("Vector index removal could not be verified.")
+
     def count(self) -> int:
         with database.readonly_connection() as connection:
             row = connection.execute(f"SELECT count(*) AS total FROM {_TABLE}").fetchone()

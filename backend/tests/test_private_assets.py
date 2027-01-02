@@ -492,8 +492,15 @@ def test_private_upload_auth_validation_identity_checksum_and_rollback(monkeypat
         "We evaluate citation accuracy and passage provenance across a representative multi-paper benchmark."
     )
     valid_pdf = _make_valid_pdf_bytes(abstract_fixture)
-    headers_a = {"Authorization": "Bearer token-a"}
-    headers_b = {"Authorization": "Bearer token-b"}
+    headers_a = {"Authorization": "Bearer token-a", "X-ResearchGraph-Private-AI-Consent": "allow-once"}
+    headers_b = {"Authorization": "Bearer token-b", "X-ResearchGraph-Private-AI-Consent": "allow-once"}
+
+    denied = client.post(
+        f"/api/workspaces/{WS_A}/papers/upload", headers={"Authorization": "Bearer token-a"},
+        files={"file": ("paper.pdf", valid_pdf, "application/pdf")},
+    )
+    assert denied.status_code == 403
+    assert not scheduled and not backend.paper_assets
 
     # 1. Unauthenticated rejected (401)
     assert client.post(
@@ -663,9 +670,68 @@ def test_private_upload_auth_validation_identity_checksum_and_rollback(monkeypat
     assert up_b_same_doi.status_code == 202
     assert up_b_same_doi.json()["paper_id"] != doi_pid
 
-    # User A can delete their own asset cleanly
-    del_a = client.delete(f"/api/workspaces/{WS_A}/papers/{p1_id}/assets/{a1_id}", headers=headers_a)
-    assert del_a.status_code == 200 and del_a.json()["deleted"] is True
+    # The stub worker above leaves the job claimed. Never purge an in-flight index.
+    assert client.delete(f"/api/workspaces/{WS_A}/papers/{p1_id}/assets/{a1_id}", headers=headers_a).status_code == 409
+    assert client.get(f"/api/workspaces/{WS_A}/papers/{p1_id}/pdf", headers=headers_a).status_code == 200
+    # An older PDF must remain even though the deleted version's index is purged.
+    older_id = str(uuid.uuid4())
+    backend.paper_assets[older_id] = {
+        **backend.paper_assets[a1_id], "id": older_id, "version_number": 0,
+        "storage_path": f"{USER_A}/{p1_id}/older.pdf", "processing_status": "indexed",
+    }
+    delete_url = f"/api/workspaces/{WS_A}/papers/{p1_id}/assets/{a1_id}"
+    original_purge = main.purge_paper_index_data
+    events = []
+
+    class TestVector:
+        def delete(self, *, where):
+            assert where == {"$and": [{"owner_id": USER_A}, {"paper_uuid": p1_id}]}
+            events.append("vector")
+
+        def get(self, **kwargs):
+            return {"ids": []}
+
+    class TestGraph:
+        def close(self):
+            pass
+
+        def session(self, **kwargs):
+            from contextlib import nullcontext
+            return nullcontext(self)
+
+        def execute_write(self, write):
+            return write(self)
+
+        def run(self, query, **params):
+            assert params == {"owner_id": USER_A, "paper_uuid": p1_id}
+            events.append("graph")
+            return self
+
+        def consume(self):
+            pass
+
+        def single(self):
+            return {"remaining": int(events.count("vector") == 1)}
+
+    def purge(owner, paper, **kwargs):
+        assert a1_id in backend.paper_assets
+        return original_purge(owner, paper, collection=TestVector(), driver=TestGraph(), **kwargs)
+
+    # Keep the existing fake worker's lease semantics. Move its status to a terminal state.
+    with pipeline._status_write_tx() as conn:
+        conn.execute("DELETE FROM paper_statuses WHERE owner_id=? AND paper_id=?", (USER_A, p1_id))
+    monkeypatch.setattr(main, "purge_paper_index_data", purge)
+    assert client.delete(delete_url, headers=headers_a).status_code == 503
+    assert a1_id in backend.paper_assets
+    assert client.get(f"/api/workspaces/{WS_A}/papers/{p1_id}/pdf", headers=headers_a).status_code == 200
+    del_a = client.delete(delete_url, headers=headers_a)
+    assert del_a.status_code == 200 and del_a.json()["index_purged"] is True
+    assert a1_id not in backend.paper_assets
+    assert older_id in backend.paper_assets and del_a.json()["remaining_assets"] == 1
+    assert events.count("vector") == 2
+    assert main._derive_processing_status(
+        main.get_ingestion_status(USER_A, p1_id), backend._to_asset(backend.paper_assets[older_id])
+    ) == "uploaded"
 
 
 def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(monkeypatch, tmp_path):
@@ -802,7 +868,7 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     pdf_bytes = _make_valid_pdf_bytes()
     res_up = client.post(
         f"/api/workspaces/{WS_A}/papers/upload",
-        headers={"Authorization": "Bearer token-a"},
+        headers={"Authorization": "Bearer token-a", "X-ResearchGraph-Private-AI-Consent": "allow-once"},
         data={"title": "GraphRAG Private Synthesis", "folder_id": FOLDER_A},
         files={"file": ("graphrag_private.pdf", pdf_bytes, "application/pdf")},
     )
@@ -823,9 +889,13 @@ def test_private_pdf_end_to_end_ingestion_failure_retry_and_scoped_retrieval(mon
     assert pipeline._consistent_graph_generation_for_status(st_failed.json()) is None
 
     # 23. Retry succeeds end-to-end without duplicating asset or identifiers
-    retry_res = client.post(
+    assert client.post(
         f"/api/workspaces/{WS_A}/papers/{paper_id}/retry",
         headers={"Authorization": "Bearer token-a"},
+    ).status_code == 403
+    retry_res = client.post(
+        f"/api/workspaces/{WS_A}/papers/{paper_id}/retry",
+        headers={"Authorization": "Bearer token-a", "X-ResearchGraph-Private-AI-Consent": "allow-once"},
     )
     assert retry_res.status_code == 202
 
@@ -883,8 +953,8 @@ def test_private_upload_rate_limit_enforces_429_and_isolates_users(monkeypatch, 
     monkeypatch.setattr(main, "ingest_paper", lambda *args, **kwargs: None)
 
     valid_pdf = _make_valid_pdf_bytes()
-    headers_a = {"Authorization": "Bearer token-a"}
-    headers_b = {"Authorization": "Bearer token-b"}
+    headers_a = {"Authorization": "Bearer token-a", "X-ResearchGraph-Private-AI-Consent": "allow-once"}
+    headers_b = {"Authorization": "Bearer token-b", "X-ResearchGraph-Private-AI-Consent": "allow-once"}
 
     r1 = client.post(
         f"/api/workspaces/{WS_A}/papers/upload",

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, BookOpen, FileText, MessageSquare, Pin, Plus, RotateCcw, Search, Send, Trash2 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { useFeedback } from '../../context/feedbackStore';
+import { useFeedback, useGeminiConsent } from '../../context/feedbackStore';
 import { askResearchSession, createResearchSession, deleteResearchSession, listResearchMessages, listResearchSessions, updateResearchSession, type ResearchChatSession } from '../../services/api';
 import {
   createOptimisticExchange,
@@ -16,14 +16,14 @@ type Scope = ResearchChatSession['scope_mode'];
 const scopeLabel: Record<Scope, string> = { workspace: 'Workspace', library: 'All My Library', selected: 'Selected Papers', general: 'General Knowledge' };
 
 export const ChatPage: React.FC = () => {
-  const { allPapers, workspaces, setSelectedPaperId, setActivePage } = useApp();
+  const { allPapers, workspaces, activeWorkspace, chatLaunch, setSelectedPaperId, setActivePage } = useApp();
+  const allowGemini = useGeminiConsent();
   const { confirm, notify } = useFeedback();
   const [sessions, setSessions] = useState<ResearchChatSession[]>([]);
   const [selected, setSelected] = useState<ResearchChatSession | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
-  const [papersInScope, setPapersInScope] = useState<string[]>([]);
   const [filter, setFilter] = useState('');
-  const [question, setQuestion] = useState('');
+  const [question, setQuestion] = useState(chatLaunch?.question ?? '');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
@@ -41,19 +41,22 @@ export const ChatPage: React.FC = () => {
   const loadSessions = useCallback(async (signal?: AbortSignal) => {
     setLoading(true); setError('');
     try {
-      const result = await listResearchSessions(signal); setSessions(result.sessions);
-      const resumeId = sessionStorage.getItem('researchgraph.resumeSessionId');
+      const result = await listResearchSessions(signal);
+      if (signal?.aborted) return;
+      setSessions(result.sessions);
+      const resumeId = chatLaunch?.session.id ?? sessionStorage.getItem('researchgraph.resumeSessionId');
       const resumed = resumeId ? result.sessions.find(item => item.id === resumeId) : undefined;
       if (resumed) sessionStorage.removeItem('researchgraph.resumeSessionId');
       setSelected(current => resumed || (current && result.sessions.some(item => item.id === current.id) ? result.sessions.find(item => item.id === current.id)! : null));
     } catch (cause) { if (!signal?.aborted) setError(cause instanceof Error ? cause.message : 'Could not load sessions.'); }
     finally { if (!signal?.aborted) setLoading(false); }
-  }, []);
+  }, [chatLaunch]);
   useEffect(() => { const abort = new AbortController(); void loadSessions(abort.signal); return () => { abort.abort(); controller.current?.abort(); }; }, [loadSessions]);
   const selectedSessionId = selected?.id;
   useEffect(() => {
     if (!selectedSessionId) { setMessages([]); return; }
     const abort = new AbortController();
+    const initialSequence = requestSeqRef.current;
     controller.current?.abort();
     activeRequestIdRef.current = null;
     setSending(false);
@@ -61,7 +64,7 @@ export const ChatPage: React.FC = () => {
     setActiveMessage(null);
     setError('');
     void listResearchMessages(selectedSessionId, abort.signal).then(result => {
-      if (abort.signal.aborted || selectedIdRef.current !== selectedSessionId) return;
+      if (abort.signal.aborted || selectedIdRef.current !== selectedSessionId || initialSequence !== requestSeqRef.current) return;
       const loaded: ChatMessageItem[] = result.messages.map(m => ({
         ...m,
         failed: m.answer_type === 'error',
@@ -79,16 +82,18 @@ export const ChatPage: React.FC = () => {
     setError('');
     try {
       const created = await createResearchSession({ title: 'New Research Session', scope_mode: 'library', scoped_paper_ids: [], pinned: false });
-      setSessions(list => [created, ...list]); setSelected(created); setTab('chat');
+      setSessions(list => [created, ...list]); setSelected(created); setQuestion(''); setTab('chat');
       notify({ type: 'success', title: 'Research session created', description: 'Your new conversation is ready.' });
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not create a session.'); }
   };
   const changeScope = async (scope_mode: Scope) => {
     if (!selected) return;
     const patch: Partial<ResearchChatSession> = { scope_mode, workspace_id: null, scoped_paper_ids: [] };
-    if (scope_mode === 'workspace') patch.workspace_id = workspaces[0]?.id || null;
-    if (scope_mode === 'selected') patch.scoped_paper_ids = papersInScope;
-    try { const next = await updateResearchSession(selected.id, patch); setSelected(next); setSessions(list => list.map(item => item.id === next.id ? next : item)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The sources for this conversation were updated.' }); }
+    if (scope_mode === 'workspace') {
+      patch.workspace_id = activeWorkspace.isBackendSynced ? activeWorkspace.id : workspaces.find(ws => ws.isBackendSynced)?.id;
+      if (!patch.workspace_id) { setError('Choose a cloud workspace first.'); return; }
+    }
+    try { const next = await updateResearchSession(selected.id, patch); setSelected(next); setSessions(list => list.map(item => item.id === next.id ? next : item)); notify({ type: 'success', title: 'Session scope updated', description: 'The sources for this conversation were updated.' }); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not update session scope.'); }
   };
 
@@ -97,6 +102,11 @@ export const ChatPage: React.FC = () => {
     const targetSession = selected;
     if (!text || !targetSession || sending) return;
 
+    if (targetSession.scope_mode === 'selected' && !targetSession.scoped_paper_ids.length) {
+      setError('Add a paper to the conversation before asking a question.');
+      return;
+    }
+    if (targetSession.scope_mode !== 'general' && !(await allowGemini('Allow Gemini to use this question and retrieved passages, potentially including private PDFs, for this answer?'))) return;
     const sessionId = targetSession.id;
     const requestId = ++requestSeqRef.current;
     activeRequestIdRef.current = requestId;
@@ -122,7 +132,7 @@ export const ChatPage: React.FC = () => {
     controller.current = abort;
 
     try {
-      const result = await askResearchSession(sessionId, text, abort.signal);
+      const result = await askResearchSession(sessionId, text, abort.signal, targetSession.scope_mode !== 'general');
       if (abort.signal.aborted || selectedIdRef.current !== sessionId || activeRequestIdRef.current !== requestId) return;
       setMessages(list => reconcileSuccessExchange(list, tempUserId, tempAssistantId, result.user_message, result.assistant_message));
       setActiveMessage(result.assistant_message.id);
@@ -164,7 +174,7 @@ export const ChatPage: React.FC = () => {
         setSending(false);
       }
     }
-  }, [selected, sending]);
+  }, [selected, sending, allowGemini]);
 
   const submit = async (event?: React.FormEvent) => {
     event?.preventDefault();
@@ -204,12 +214,12 @@ export const ChatPage: React.FC = () => {
     <div className="mx-auto grid h-full max-w-[1700px] min-h-0 grid-cols-1 gap-3 xl:grid-cols-[270px_minmax(0,1fr)_310px]">
       <aside className={`${panel('sessions')} min-h-0 flex-col overflow-hidden rounded-2xl border border-gray-200/80 bg-white/70 dark:border-white/10 dark:bg-[#0d1728]/80`}>
         <div className="border-b border-gray-200/70 p-3 dark:border-white/10"><button onClick={() => void createSession()} className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"><Plus className="h-4 w-4" />New session</button><div className="relative mt-3"><Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-gray-400" /><input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Search sessions" className="w-full rounded-xl border border-gray-200 bg-white py-2 pl-8 pr-3 text-xs outline-none focus:border-blue-500 dark:border-white/10 dark:bg-white/5" /></div></div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-2">{loading ? <p className="p-3 text-xs text-gray-500">Loading sessions…</p> : filteredSessions.length === 0 ? <p className="p-3 text-xs text-gray-500">No research sessions yet.</p> : filteredSessions.map(item => <div key={item.id} className={`group mb-1 rounded-xl p-2.5 transition ${selected?.id === item.id ? 'bg-blue-50 text-blue-900 dark:bg-blue-500/15 dark:text-blue-100' : 'hover:bg-gray-100/80 dark:hover:bg-white/5'}`}><button onClick={() => { setSelected(item); setPapersInScope(item.scoped_paper_ids || []); setTab('chat'); }} className="w-full text-left"><div className="flex items-center gap-1.5">{item.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}<span className="truncate text-sm font-semibold">{item.title}</span></div><div className="mt-1 flex items-center justify-between text-[11px] text-gray-500"><span>{scopeLabel[item.scope_mode]}</span><span>{new Date(item.updated_at).toLocaleDateString()}</span></div></button><div className="mt-1.5 hidden gap-1 group-hover:flex"><button onClick={() => void rename(item)} className="rounded px-2 py-0.5 text-[10px] hover:bg-white dark:hover:bg-white/10">Rename</button><button onClick={() => void togglePin(item)} className="rounded px-2 py-0.5 text-[10px] hover:bg-white dark:hover:bg-white/10">{item.pinned ? 'Unpin' : 'Pin'}</button><button onClick={() => void remove(item)} className="ml-auto rounded px-2 py-0.5 text-[10px] text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10"><Trash2 className="h-3 w-3" /></button></div></div>)}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">{loading ? <p className="p-3 text-xs text-gray-500">Loading sessions…</p> : filteredSessions.length === 0 ? <p className="p-3 text-xs text-gray-500">No research sessions yet.</p> : filteredSessions.map(item => <div key={item.id} className={`group mb-1 rounded-xl p-2.5 transition ${selected?.id === item.id ? 'bg-blue-50 text-blue-900 dark:bg-blue-500/15 dark:text-blue-100' : 'hover:bg-gray-100/80 dark:hover:bg-white/5'}`}><button onClick={() => { if (selected?.id !== item.id) setQuestion(''); setSelected(item); setTab('chat'); }} className="w-full text-left"><div className="flex items-center gap-1.5">{item.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-500" />}<span className="truncate text-sm font-semibold">{item.title}</span></div><div className="mt-1 flex items-center justify-between text-[11px] text-gray-500"><span>{scopeLabel[item.scope_mode]}</span><span>{new Date(item.updated_at).toLocaleDateString()}</span></div></button><div className="mt-1.5 hidden gap-1 group-hover:flex"><button onClick={() => void rename(item)} className="rounded px-2 py-0.5 text-[10px] hover:bg-white dark:hover:bg-white/10">Rename</button><button onClick={() => void togglePin(item)} className="rounded px-2 py-0.5 text-[10px] hover:bg-white dark:hover:bg-white/10">{item.pinned ? 'Unpin' : 'Pin'}</button><button onClick={() => void remove(item)} className="ml-auto rounded px-2 py-0.5 text-[10px] text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/10"><Trash2 className="h-3 w-3" /></button></div></div>)}</div>
       </aside>
 
       <section className={`${panel('chat')} min-h-0 flex-col overflow-hidden rounded-2xl border border-gray-200/80 bg-white/80 dark:border-white/10 dark:bg-[#0d1728]/85`}>
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200/70 px-4 py-3 dark:border-white/10"><div><h1 className="text-sm font-bold text-gray-900 dark:text-white">{selected?.title || 'Research Assistant'}</h1><p className="text-[11px] text-gray-500">{selected ? scopeDescription : 'Create a session to start asking research questions.'}</p></div>{selected && <div className="flex flex-wrap items-center gap-2"><select value={selected.scope_mode} onChange={e => void changeScope(e.target.value as Scope)} aria-label="Research scope" className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs dark:border-white/10 dark:bg-[#142038]"><option value="workspace">Workspace</option><option value="library">All My Library</option><option value="selected">Selected Papers</option><option value="general">General Knowledge</option></select>{selected.scope_mode === 'workspace' && <select value={selected.workspace_id || ''} onChange={e => { const workspace_id = e.target.value || null; void updateResearchSession(selected.id, { workspace_id }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); notify({ type: 'success', title: 'Session scope updated', description: 'The workspace for this conversation was updated.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} aria-label="Active workspace" className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs dark:border-white/10 dark:bg-[#142038]">{workspaces.map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}</select>}{selected.scope_mode === 'selected' && <select defaultValue="" onChange={e => { const id = e.target.value; if (!id || selected.scoped_paper_ids.includes(id)) return; const ids = [...selected.scoped_paper_ids, id]; void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The selected paper was added to this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} aria-label="Add paper to scope" className="max-w-[200px] rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs dark:border-white/10 dark:bg-[#142038]"><option value="">+ Paper</option>{allPapers.map(paper => <option key={paper.id} value={paper.id}>{paper.title}</option>)}</select>}</div>}</header>
-        {selected?.scope_mode === 'selected' && selected.scoped_paper_ids.length > 0 && <div className="flex flex-wrap gap-1.5 border-b border-gray-200/70 px-4 py-2 dark:border-white/10">{selected.scoped_paper_ids.map(id => <button key={id} onClick={() => { const ids = selected.scoped_paper_ids.filter(p => p !== id); void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); setPapersInScope(next.scoped_paper_ids || []); notify({ type: 'success', title: 'Session scope updated', description: 'The selected paper was removed from this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} className="rounded-full bg-blue-50 px-2 py-1 text-[10px] text-blue-700 dark:bg-blue-500/10 dark:text-blue-200">{allPapers.find(p => p.id === id)?.title || 'Paper'} ×</button>)}</div>}
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200/70 px-4 py-3 dark:border-white/10"><div><h1 className="text-sm font-bold text-gray-900 dark:text-white">{selected?.title || 'Research Assistant'}</h1><p className="text-[11px] text-gray-500">{selected ? scopeDescription : 'Create a session to start asking research questions.'}</p></div>{selected && <div className="flex flex-wrap items-center gap-2"><select value={selected.scope_mode} onChange={e => void changeScope(e.target.value as Scope)} aria-label="Research scope" className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs dark:border-white/10 dark:bg-[#142038]"><option value="workspace">Workspace</option><option value="library">All My Library</option><option value="selected">Selected Papers</option><option value="general">General Knowledge</option></select>{selected.scope_mode === 'workspace' && <select value={selected.workspace_id || ''} onChange={e => { const workspace_id = e.target.value || null; void updateResearchSession(selected.id, { workspace_id }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); notify({ type: 'success', title: 'Session scope updated', description: 'The workspace for this conversation was updated.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} aria-label="Active workspace" className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs dark:border-white/10 dark:bg-[#142038]">{workspaces.filter(ws => ws.isBackendSynced).map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}</select>}{selected.scope_mode === 'selected' && <select defaultValue="" onChange={e => { const id = e.target.value; if (!id || selected.scoped_paper_ids.includes(id)) return; const ids = [...selected.scoped_paper_ids, id]; void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); notify({ type: 'success', title: 'Session scope updated', description: 'The selected paper was added to this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} aria-label="Add paper to scope" className="max-w-[200px] rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs dark:border-white/10 dark:bg-[#142038]"><option value="">+ Paper</option>{allPapers.map(paper => <option key={paper.id} value={paper.id}>{paper.title}</option>)}</select>}</div>}</header>
+        {selected?.scope_mode === 'selected' && selected.scoped_paper_ids.length > 0 && <div className="flex flex-wrap gap-1.5 border-b border-gray-200/70 px-4 py-2 dark:border-white/10">{selected.scoped_paper_ids.map(id => <button key={id} onClick={() => { const ids = selected.scoped_paper_ids.filter(p => p !== id); void updateResearchSession(selected.id, { scoped_paper_ids: ids }).then(next => { setSelected(next); setSessions(list => list.map(s => s.id === next.id ? next : s)); notify({ type: 'success', title: 'Session scope updated', description: 'The selected paper was removed from this conversation.' }); }).catch(cause => setError(cause instanceof Error ? cause.message : 'Could not update session scope.')); }} className="rounded-full bg-blue-50 px-2 py-1 text-[10px] text-blue-700 dark:bg-blue-500/10 dark:text-blue-200">{allPapers.find(p => p.id === id)?.title || 'Paper'} ×</button>)}</div>}
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {error && <div role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-200">{error}</div>}
           {!selected ? (

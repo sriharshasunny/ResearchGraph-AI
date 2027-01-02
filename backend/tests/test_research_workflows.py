@@ -443,6 +443,30 @@ def test_deliverable_deduplication_and_owner_isolation_in_paper_identity(monkeyp
     assert first["workflow_execution_id"] == exec_id
     assert len(post_calls) == 1
 
+    # Two requests can both miss the first lookup. Recover only the exact insert winner.
+    with monkeypatch.context() as race:
+        def conflict(_method, **kwargs):
+            assert kwargs["json_body"]["id"] == first["id"]
+            raise paper_identity.AliasConflictError("concurrent insert")
+
+        def lookup(**kwargs):
+            filters = kwargs["params"]
+            if "id" not in filters:
+                return []
+            assert filters["id"] == f"eq.{first['id']}"
+            assert filters["workspace_id"] == f"eq.{WS_A}"
+            return stored_rows[:1]
+
+        race.setattr(paper_identity, "_postgrest_get", lookup)
+        race.setattr(paper_identity, "_postgrest_request", conflict)
+        recovered = paper_identity.create_workflow_deliverable(
+            caller_a, workflow_type="research_gap_analysis", title="Gap Study A",
+            question="Q?", workspace_id=WS_A, scoped_paper_ids=[P1],
+            output_payload={"status": "completed", "gap_candidates": []},
+            workflow_execution_id=exec_id,
+        )
+        assert recovered["id"] == first["id"]
+
     # User B with same execution ID gets their own isolated record and cannot see User A's row.
     other = paper_identity.create_workflow_deliverable(
         caller_b,
@@ -457,3 +481,14 @@ def test_deliverable_deduplication_and_owner_isolation_in_paper_identity(monkeyp
     assert other["id"] != first["id"]
     assert other["owner_id"] == USER_B
     assert len(post_calls) == 2
+
+    def save_version(text):
+        return paper_identity.create_workflow_deliverable(
+            caller_a, workflow_type="literature_review", title="Review", question="Topic",
+            workspace_id=WS_A, scoped_paper_ids=[P1],
+            output_payload={"sections": [{"content": text}]},
+        )["id"]
+
+    original = save_version("first")
+    assert save_version("first") == original
+    assert save_version("edited") != original

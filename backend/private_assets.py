@@ -1279,7 +1279,7 @@ def delete_paper_asset_record(
         object_path=existing.storage_path,
     )
     project_url, publishable_key = _supabase_rpc_config()
-    _postgrest_request(
+    rows = _postgrest_request(
         "DELETE",
         project_url=project_url,
         publishable_key=publishable_key,
@@ -1290,8 +1290,10 @@ def delete_paper_asset_record(
             "owner_id": f"eq.{caller_uuid}",
             "paper_id": f"eq.{existing.paper_id}",
         },
-        prefer="return=minimal",
+        prefer="return=representation",
     )
+    if len(rows) != 1 or str(rows[0].get("id")) != str(existing.asset_id):
+        raise PrivateAssetNotFoundError("Private PDF asset deletion could not be confirmed.")
     return existing
 
 
