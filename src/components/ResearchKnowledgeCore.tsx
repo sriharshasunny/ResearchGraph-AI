@@ -604,7 +604,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           // Ambient daylight baseline so the shaded side is softly lit by alpine mountain sky:
           float lit = smoothstep(-0.25, 0.4, nd);
           float dif = max(nd, 0.0);
-          float ambient = 0.56 + 0.14 * max(0.0, dot(N, vec3(0.0, 1.0, 0.0)));
+          float ambient = 0.40 + 0.14 * max(0.0, dot(N, vec3(0.0, 1.0, 0.0)));
 
           vec3 day = texture2D(dayT, vUv).rgb;
           vec3 nl = texture2D(nightT, vUv).rgb;
@@ -618,7 +618,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
           // Ocean specular glint
           vec3 H = normalize(sun + Vv);
-          col += vec3(0.9, 0.95, 1.0) * pow(max(dot(N, H), 0.0), 160.0) * sp * 0.55 * step(-0.05, nd);
+          col += vec3(0.9, 0.95, 1.0) * pow(max(dot(N, H), 0.0), 160.0) * sp * 0.38 * step(-0.05, nd);
 
           // Natural atmospheric limb Fresnel directly on Earth's surface (No outer mesh, zero black ring):
           float f = pow(1.0 - max(dot(N, Vv), 0.0), 3.0);
@@ -644,6 +644,20 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       })
     );
     spinGroup.add(cloudsMesh);
+
+    // Keep the procedural Earth until the detailed surface has decoded.
+    const loader = new THREE.TextureLoader();
+    const detail = loader.load('/earth_atmos_2048.jpg', map => {
+      if (disposed) return;
+      map.anisotropy = maxAniso;
+      earthMat.uniforms.dayT.value = map;
+    });
+    const cloudDetail = loader.load('/earth_clouds_1024.png', map => {
+      if (disposed) return;
+      map.anisotropy = maxAniso;
+      cloudsMesh.material.map = map;
+      cloudsMesh.material.opacity = 0.46;
+    });
 
     // Subtle Ambient Research Constellation Particles (Twinkling subtle stars/dust across hero mountains)
     const DUST_COUNT = perf.dustCount;
@@ -786,17 +800,18 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const fmat = (t: THREE.Texture) => new THREE.MeshStandardMaterial({
       map: t, color: 0xd8dce4, alphaTest: 0.4, side: THREE.DoubleSide, roughness: 0.85, metalness: 0
     });
-    const mPrim = fmat(featherTex('#262c3d', '#f4f6fa', 0.12));
-    const mSec = fmat(featherTex('#a9b4c6', '#f0f3f8', 0.07));
+    const mPrim = fmat(featherTex('#152e55', '#c7e4ff', 0.12));
+    const mSec = fmat(featherTex('#7294b5', '#e5f2ff', 0.07));
     const mCov = fmat(featherTex('#c4cdda', '#e4e9f0', 0.05));
     const mWht = fmat(featherTex('#f6f8fb', '#ffffff', 0.02));
 
     const fGeo = (w: number, L: number, cam: number) => {
-      const g = new THREE.PlaneGeometry(w, L, 1, 4);
+      const g = new THREE.PlaneGeometry(w, L, 2, 7);
       g.translate(0, L / 2, 0);
       const p = g.attributes.position;
       for (let i = 0; i < p.count; i++) {
         const t = p.getY(i) / L;
+        p.setX(i, p.getX(i) * (1 - 0.48 * t ** 3));
         p.setZ(i, -cam * t * t);
       }
       g.rotateZ(-Math.PI / 2);
@@ -875,6 +890,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
 
     // Independent articulated Head & Neck pivot (allows realistic curious head turns & tilts while perched)
     const birdHeadGroup = new THREE.Group();
+    const billEdge = new THREE.Mesh(new THREE.ConeGeometry(.005, .16, 8).rotateX(Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0x95461a }));
+    billEdge.position.set(0, -.029, .312);
+    birdHeadGroup.add(billEdge);
     birdHeadGroup.position.set(0, 0.045, 0.36);
     birdBodyGroup.add(birdHeadGroup);
 
@@ -1495,7 +1514,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         rotVelY *= Math.pow(0.94, dt60);
         targetRotY += rotVelY * dt60;
       }
-      spinGroup.rotation.y += (targetRotY - spinGroup.rotation.y) * Math.min(1, 0.08 * dt60);
+      spinGroup.rotation.y += (targetRotY - spinGroup.rotation.y) * (1 - Math.pow(0.92, dt60));
 
       // Slow continuous rotation of the natural Earth and clouds
       earthMesh.rotation.y += 0.0022 * dt60;
@@ -1797,6 +1816,11 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       dragSurface.removeEventListener('pointermove', onPointerMove);
       dragSurface.removeEventListener('pointerup', onPointerUp);
       dragSurface.removeEventListener('pointercancel', onPointerUp);
+      billEdge.geometry.dispose();
+      billEdge.material.dispose();
+      detail.dispose();
+      cloudDetail.dispose();
+      Object.values(E).forEach(texture => texture.dispose());
       legGeo.dispose();
       toeGeo.dispose();
       backToeGeo.dispose();

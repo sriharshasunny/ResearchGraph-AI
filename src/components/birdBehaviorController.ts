@@ -26,7 +26,7 @@ export type PaperEvent =
  * Tuned for relaxed, believable, non-robotic songbird/gull motion.
  */
 export const BIRD_CONFIG = {
-  scale: 0.152,
+  scale: 0.178,
   /** Distance from birdBodyGroup origin to the bottom of the gripping toes in local space. */
   localFootBottomY: 0.282,
   /** Maximum frame delta (seconds) so tab switches never cause teleporting. */
@@ -872,7 +872,7 @@ export class BirdBehaviorController {
         flapAmp = 0.56;
         if (cU > 0.64) {
           const toGlobe = Math.atan2(anchors.globePos.x - this.pos.x, 0.95 - this.pos.z + 0.8);
-          bodyYawOverride = THREE.MathUtils.lerp(this.yaw, toGlobe, Math.min(1, dt * 4.5));
+          bodyYawOverride = THREE.MathUtils.lerp(this.yaw, toGlobe, 1 - Math.exp(-dt * 4.5));
           bodyPitchOverride = -0.18;
         }
         if (cU >= 1) {
@@ -964,7 +964,7 @@ export class BirdBehaviorController {
     } else if (this.state === 'landing') {
       // Final precision braking descent onto the EXACT top surface of the Search → button!
       const u = Math.min(1, this.stateTime / this.stateDuration);
-      const decel = easeOutCubic(u);
+      const decel = 1 - (1 - u) ** 2;
       this.c3.copy(anchors.buttonPerch);
       this.c2.set(
         THREE.MathUtils.lerp(this.c0.x, anchors.buttonPerch.x, 0.72),
@@ -976,14 +976,14 @@ export class BirdBehaviorController {
 
       // Subtle cushioned knee-bend impact settle right on touchdown
       const touchU = THREE.MathUtils.clamp((u - 0.80) / 0.20, 0, 1);
-      const settleBend = u > 0.80 ? Math.sin(touchU * Math.PI) * 0.015 : 0;
+      const settleBend = u > 0.80 ? Math.sin(touchU * Math.PI) ** 2 * 0.015 : 0;
       this.pos.y -= settleBend;
       leftLegScale = 1 - settleBend * 9;
       rightLegScale = 1 - settleBend * 9;
 
       const flareEnv = Math.sin(Math.min(1, u / 0.86) * Math.PI);
       bodyPitchOverride = -0.34 * flareEnv;
-      bodyYawOverride = THREE.MathUtils.lerp(this.yaw, 0.58, Math.min(1, dt * 4.5));
+      bodyYawOverride = THREE.MathUtils.lerp(this.yaw, 0.58, 1 - Math.exp(-dt * 4.5));
       bodyBankOverride = 0;
 
       // Head stays level looking right down at the Search button edge!
@@ -993,7 +993,7 @@ export class BirdBehaviorController {
       wantTailSpread = flareEnv * 0.88; // Wide fanned tail airbrake!
       wantTailPitch = flareEnv * 0.44;
       wantLegs = smoothStep(Math.min(1, u / 0.52));
-      wantFold = smoothStep((u - 0.66) / 0.34);
+      wantFold = smoothStep((u - 0.58) / 0.42);
       flapRate = THREE.MathUtils.lerp(9.2, 4.0, u);
       flapAmp = THREE.MathUtils.lerp(0.62, 0.12, smoothStep((u - 0.48) / 0.52));
       shadowOpacity = smoothStep((u - 0.64) / 0.36) * 0.84;

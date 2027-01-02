@@ -76,7 +76,6 @@ import type { ChatMessage, Paper, ProjectTaskItem, WorkspaceColor, WorkspaceFold
 type AddModalTab = 'upload' | 'identifier' | 'search' | 'library';
 type ExamineTab = 'overview' | 'notes' | 'chunks' | 'graph';
 type RightPanelTab = 'chat' | 'tasks' | 'notes';
-type WorkspaceMobilePanel = 'chat' | 'workspace';
 type ChatEvidence = NonNullable<ChatMessage['citations']>[number];
 type StatusFilter = 'all' | ReadingStatus | 'indexed';
 type PaperViewMode = 'cards' | 'board' | 'table';
@@ -365,12 +364,13 @@ export const WorkspacesPage: React.FC = () => {
 
   // Right panel: Persistent Chatbot + Milestones + Workspace Notes
   const [rightTab, setRightTab] = useState<RightPanelTab>('chat');
-  const [mobilePanel, setMobilePanel] = useState<WorkspaceMobilePanel>('workspace');
   const [activeChatSessionByWorkspace, setActiveChatSessionByWorkspace] = useState<Record<string, string>>({});
   const [chatMessagesBySession, setChatMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
   const [chatHistoryLoading, setChatHistoryLoading] = useState(false);
   const [chatHistoryError, setChatHistoryError] = useState<string | null>(null);
-  const [isChatHistoryOpen, setIsChatHistoryOpen] = useState(true);
+  const [isChatHistoryOpen, setIsChatHistoryOpen] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 1280px)').matches,
+  );
   const [chatPrompt, setChatPrompt] = useState('');
   const [chatSessionSearch, setChatSessionSearch] = useState('');
   const [chatScopeMode, setChatScopeMode] = useState<'workspace' | 'folder' | 'selected'>('workspace');
@@ -550,7 +550,8 @@ export const WorkspacesPage: React.FC = () => {
   };
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const messages = chatEndRef.current?.parentElement;
+    messages?.scrollTo({ top: messages.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }, [activeChatMessages, chatLoading]);
 
   useEffect(() => {
@@ -1905,19 +1906,14 @@ export const WorkspacesPage: React.FC = () => {
   };
 
   return (
-    <div className="h-[calc(100dvh-64px)] min-h-0 overflow-hidden bg-transparent px-3 py-3 sm:px-4 lg:px-5 transition-colors duration-200">
-      <div className="workspace-desktop-grid mx-auto flex h-full min-h-0 max-w-[1920px] flex-col gap-2 xl:grid xl:gap-3">
-        <div className="grid shrink-0 grid-cols-2 gap-1 rounded-xl border border-slate-200/80 bg-white/80 p-1 dark:border-slate-700/80 dark:bg-slate-900/75 xl:hidden" role="tablist" aria-label="Workspace panels">
-          <button type="button" role="tab" aria-selected={mobilePanel === 'chat'} onClick={() => setMobilePanel('chat')} className={`rounded-lg px-3 py-2 text-sm font-semibold ${mobilePanel === 'chat' ? 'bg-blue-600 text-white' : 'text-slate-600 dark:text-slate-300'}`}><Bot className="mr-1.5 inline h-4 w-4" />Chat</button>
-          <button type="button" role="tab" aria-selected={mobilePanel === 'workspace'} onClick={() => setMobilePanel('workspace')} className={`rounded-lg px-3 py-2 text-sm font-semibold ${mobilePanel === 'workspace' ? 'bg-blue-600 text-white' : 'text-slate-600 dark:text-slate-300'}`}><FolderKanban className="mr-1.5 inline h-4 w-4" />Workspace</button>
-        </div>
-
+    <div className="h-[calc(100dvh-64px)] min-h-0 overflow-y-auto min-[1140px]:overflow-hidden bg-transparent px-3 py-3 sm:px-4 lg:px-5 transition-colors duration-200">
+      <div className="workspace-desktop-grid mx-auto flex min-[1140px]:h-full min-h-0 max-w-[1920px] flex-col gap-2 min-[860px]:grid lg:gap-3">
         {/* ════════════════════════════════════════════════════════════════ */}
         {/* 1. LEFT RAIL: ORGANIZED PROJECTS & FOLDERS                       */}
         {/* ════════════════════════════════════════════════════════════════ */}
         <aside
           aria-label="Projects and folders"
-          className={`rg-glass-elevated relative min-w-0 rounded-2xl p-2 sm:p-2.5 space-y-1.5 xl:col-start-1 xl:row-start-1 ${isWorkspacePickerOpen || isFolderPickerOpen || isNewWorkspaceOpen ? 'z-40' : ''} ${mobilePanel === 'workspace' ? 'flex min-h-0 flex-col' : 'hidden'} xl:flex`}
+          className={`rg-glass-elevated relative min-w-0 rounded-2xl p-2 sm:p-2.5 space-y-1.5 min-[1140px]:col-start-1 min-[1140px]:row-start-1 ${isWorkspacePickerOpen || isFolderPickerOpen || isNewWorkspaceOpen ? 'z-40' : ''} flex min-h-0 flex-col`}
         >
           <div>
               <div className="flex items-center justify-between gap-1">
@@ -2087,7 +2083,7 @@ export const WorkspacesPage: React.FC = () => {
           </div>
 
           {/* Active Workspace Folders (CRUD) */}
-          <div className="min-w-0 border-t border-slate-100 pt-2 dark:border-slate-800 xl:border-t-0 xl:pt-0">
+          <div className="min-w-0 border-t border-slate-100 pt-2 dark:border-slate-800 lg:border-t-0 lg:pt-0">
             <div className="flex items-center justify-between">
               <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                 Folders
@@ -2201,10 +2197,10 @@ export const WorkspacesPage: React.FC = () => {
         {/* ════════════════════════════════════════════════════════════════ */}
         {/* 2. CENTER: STRUCTURED PROJECT WORKBENCH                          */}
         {/* ════════════════════════════════════════════════════════════════ */}
-        <div className={`min-w-0 ${mobilePanel === 'workspace' ? 'flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5' : 'hidden'} xl:contents`}>
+        <div className="contents">
 
           {/* Project Summary & Command Header */}
-          <section className={`rg-glass-elevated min-w-0 rounded-2xl border-l-4 ${activeColor.border} p-2.5 sm:p-3 xl:col-start-2 xl:row-start-1`}>
+          <section className={`rg-glass-elevated min-w-0 rounded-2xl border-l-4 ${activeColor.border} p-2.5 sm:p-3 min-[1140px]:col-start-2 min-[1140px]:row-start-1`}>
             {isEditingProject ? (
               <form onSubmit={e => void handleSaveEditProject(e)} className="space-y-3">
               <div className="grid gap-2 sm:grid-cols-2">
@@ -2291,7 +2287,7 @@ export const WorkspacesPage: React.FC = () => {
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><div className="h-full rounded-full bg-gradient-to-r from-blue-600 to-emerald-500 transition-all duration-300" style={{ width: `${workspaceStats.progressPct}%` }} /></div>
                   </div>
                 </div>
-                <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -2329,7 +2325,7 @@ export const WorkspacesPage: React.FC = () => {
           </section>
 
           {/* SPLIT-TOP DEEP PAPER EXAMINER */}
-          <div className="min-w-0 flex min-h-0 flex-1 flex-col gap-3 xl:col-span-2 xl:col-start-1 xl:row-start-2">
+          <div className="min-w-0 flex min-h-[400px] max-h-[80dvh] min-[1140px]:max-h-none min-[1140px]:min-h-0 flex-1 flex-col gap-3 min-[1140px]:col-span-2 min-[1140px]:col-start-1 min-[1140px]:row-start-2">
           {examinedPaper && (
             <section
               aria-label="Paper examiner"
@@ -2704,8 +2700,8 @@ export const WorkspacesPage: React.FC = () => {
           )}
 
           {/* PAPERS ORGANIZATION CONTAINER (CARDS / BOARD / MATRIX) */}
-          <section className="rg-glass-elevated flex min-h-0 flex-1 flex-col overflow-hidden xl:col-span-2">
-            <div className="flex flex-col gap-3 border-b border-slate-100 dark:border-slate-800 p-4 lg:flex-row lg:items-center lg:justify-between">
+          <section className="rg-glass-elevated flex min-h-0 flex-1 flex-col overflow-hidden lg:col-span-2">
+            <div className="flex flex-col gap-3 border-b border-slate-100 dark:border-slate-800 p-3 2xl:flex-row 2xl:flex-wrap 2xl:items-center 2xl:justify-between">
               <div className="flex flex-wrap items-center gap-1">
                 {([
                   { id: 'all', label: `All (${folderFilteredPapers.length})` },
@@ -2730,7 +2726,7 @@ export const WorkspacesPage: React.FC = () => {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 sm:w-56 sm:flex-none">
+                <div className="relative min-w-[140px] flex-1">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
@@ -3256,11 +3252,11 @@ export const WorkspacesPage: React.FC = () => {
         {/* ════════════════════════════════════════════════════════════════ */}
         {/* 3. RIGHT COLUMN: PERSISTENT CHATBOT, MILESTONES & NOTES          */}
         {/* ════════════════════════════════════════════════════════════════ */}
-        <aside className={`rg-glass-elevated flex min-h-0 flex-col overflow-hidden rounded-2xl xl:col-start-3 xl:row-span-2 xl:row-start-1 ${mobilePanel === 'chat' ? 'flex-1' : 'hidden'} xl:flex`}>
+        <aside className="rg-glass-elevated flex h-[80dvh] min-h-[480px] min-w-0 flex-col overflow-hidden rounded-2xl min-[1140px]:h-auto min-[1140px]:min-h-0 min-[1140px]:col-start-3 min-[1140px]:row-span-2 min-[860px]:row-start-1">
           <div className="shrink-0 border-b border-slate-100 px-4 py-3 dark:border-slate-800">
             <div className="mb-2 flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">Research Assistant</h2>
+                <h2 className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-white">Research Assistant</h2>
                 <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">{activeWorkspace.name}</p>
               </div>
               {rightTab === 'chat' && (
@@ -3529,8 +3525,9 @@ export const WorkspacesPage: React.FC = () => {
               )}
             </div>
           ) : (
-            <div className="flex min-h-0 flex-1">
-              {isChatHistoryOpen && <aside aria-label="Workspace chat history" className="flex w-[190px] shrink-0 flex-col border-r border-slate-100 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-900/25 sm:w-[210px]">
+            <div className="relative flex min-h-0 flex-1">
+              {isChatHistoryOpen && <aside aria-label="Workspace chat history" className="flex w-[210px] shrink-0 flex-col border-r border-slate-100 bg-slate-50 dark:border-slate-800 dark:bg-slate-900 max-xl:absolute max-xl:inset-y-0 max-xl:left-0 max-xl:z-10">
+                <button type="button" onClick={() => setIsChatHistoryOpen(false)} className="flex items-center gap-2 px-3 pt-3 text-xs font-semibold xl:hidden"><PanelLeftClose className="h-4 w-4" />Close history</button>
                 <div className="shrink-0 border-b border-slate-100 p-3 dark:border-slate-800">
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0">
@@ -3983,13 +3980,13 @@ export const WorkspacesPage: React.FC = () => {
                 }}
                 className="shrink-0 border-t border-slate-100 bg-white/80 p-3 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60 sm:p-4"
               >
-                <div className="flex min-h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50/90 px-3 py-1.5 shadow-2xs transition focus-within:border-blue-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/15 dark:border-slate-700 dark:bg-slate-900 dark:focus-within:bg-slate-900">
+                <div className="flex min-h-11 items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50/90 px-3 py-1.5 shadow-sm transition-[border-color,background-color,box-shadow] duration-200 motion-reduce:transition-none focus-within:border-blue-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/15 dark:border-slate-700 dark:bg-slate-900 dark:focus-within:bg-slate-900">
                   <input
                     type="text"
                     value={chatPrompt}
                     onChange={e => setChatPrompt(e.target.value)}
                     placeholder={`Ask about ${activeWorkspace.name}...`}
-                    className="min-w-0 flex-1 bg-transparent px-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
+                    className="min-w-0 flex-1 bg-transparent px-2 text-sm text-slate-900 outline-none placeholder:text-slate-500 dark:placeholder:text-slate-400 dark:text-white"
                   />
                   {chatLoading ? (
                     <button

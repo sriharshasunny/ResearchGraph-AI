@@ -107,11 +107,11 @@ export const Dashboard: React.FC = () => {
           style={{
             backgroundImage: theme === 'dark'
               ? `
-                linear-gradient(90deg, rgba(8, 14, 26, 0.30) 0%, rgba(11, 20, 38, 0.18) 36%, rgba(15, 23, 42, 0.06) 60%, rgba(8, 14, 26, 0.12) 100%),
+                linear-gradient(90deg, rgba(8, 14, 26, 0.64) 0%, rgba(11, 20, 38, 0.47) 36%, rgba(15, 23, 42, 0.06) 60%, rgba(8, 14, 26, 0.12) 100%),
                 url(/hero_academic_bg.jpg)
               `
               : `
-                linear-gradient(90deg, rgba(255, 255, 255, 0.52) 0%, rgba(255, 255, 255, 0.38) 36%, rgba(255, 255, 255, 0.08) 58%, transparent 75%),
+                linear-gradient(90deg, rgba(255, 255, 255, 0.76) 0%, rgba(255, 255, 255, 0.60) 36%, rgba(255, 255, 255, 0.08) 58%, transparent 75%),
                 url(/hero_academic_bg.jpg)
               `,
             backgroundPosition: 'center',
@@ -139,7 +139,7 @@ export const Dashboard: React.FC = () => {
               </h1>
 
               {/* Subtitle */}
-              <p className="mt-2.5 max-w-[505px] text-[13px] leading-relaxed text-[#1E293B] dark:text-slate-300 sm:text-[13.5px] font-semibold drop-shadow-[0_1px_1px_rgba(255,255,255,0.9)] dark:drop-shadow-none transition-colors duration-200">
+              <p className="mt-2.5 max-w-[505px] text-[13px] leading-relaxed text-[#1E293B] dark:text-slate-100 sm:text-[13.5px] font-semibold drop-shadow-[0_1px_1px_rgba(255,255,255,0.9)] dark:drop-shadow-none transition-colors duration-200">
                 Search papers, explore knowledge graphs, get AI insights and find new research directions.
               </p>
 
@@ -151,7 +151,7 @@ export const Dashboard: React.FC = () => {
                   event.preventDefault();
                   openSearch();
                 }}
-                className="mt-4 flex h-[50px] max-w-[570px] items-center gap-2 rounded-full border border-blue-200/70 dark:border-slate-700/80 bg-white/95 dark:bg-[#0B132B]/90 p-1 pl-4 shadow-[0_6px_25px_rgba(30,60,120,0.1)] dark:shadow-[0_8px_30px_rgba(0,0,0,0.5)] backdrop-blur-xl focus-within:border-blue-500 dark:focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-blue-500/20 dark:focus-within:ring-indigo-500/30 transition-all duration-200"
+                className="mt-4 flex h-[50px] max-w-[570px] items-center gap-2 rounded-full border border-blue-200/70 dark:border-slate-700/80 bg-white/95 dark:bg-[#0B132B]/90 p-1 pl-4 shadow-[0_6px_25px_rgba(30,60,120,0.1)] dark:shadow-[0_6px_20px_rgba(2,6,23,0.36)] backdrop-blur-xl focus-within:border-blue-500 dark:focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-blue-500/20 dark:focus-within:ring-indigo-500/30 transition-all duration-200"
               >
                 <Search aria-hidden="true" className="h-4 w-4 shrink-0 text-slate-400 dark:text-slate-500" />
                 <input
@@ -159,7 +159,7 @@ export const Dashboard: React.FC = () => {
                   value={query}
                   onChange={event => setQuery(event.target.value)}
                   placeholder="Ask anything about academic research..."
-                  className="min-w-0 flex-1 bg-transparent py-1.5 text-[12.5px] font-medium text-slate-900 dark:text-white outline-none placeholder:text-slate-400 dark:placeholder:text-slate-500 sm:text-[13px]"
+                  className="min-w-0 flex-1 bg-transparent py-1.5 text-[12.5px] font-medium text-slate-900 dark:text-white outline-none placeholder:text-slate-400 dark:placeholder:text-slate-400 sm:text-[13px]"
                 />
                 <button
                   ref={searchButtonRef}

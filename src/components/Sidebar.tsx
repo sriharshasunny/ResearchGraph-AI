@@ -286,7 +286,7 @@ export const Sidebar: React.FC = () => {
       <div
         aria-hidden="true"
         onClick={closeSidebar}
-        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/35 backdrop-blur-[2px] transition-opacity duration-200 dark:bg-slate-950/65 ${
+        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/35 backdrop-blur-[2px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/65 ${
           isSidebarOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
@@ -295,6 +295,7 @@ export const Sidebar: React.FC = () => {
       <div className="relative z-30 hidden w-[78px] shrink-0 md:block">
         <aside
           aria-label="Collapsed navigation rail"
+          inert={isSidebarOpen}
           className="flex h-full w-[78px] flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0B1220]"
         >
           {renderCollapsedRail()}
@@ -306,8 +307,9 @@ export const Sidebar: React.FC = () => {
         id="primary-sidebar-drawer"
         aria-label="Primary navigation drawer"
         aria-hidden={!isSidebarOpen}
-        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200 bg-white shadow-[0_20px_50px_-15px_rgba(15,23,42,0.28)] transition-transform duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform dark:border-slate-800 dark:bg-[#0B1220] dark:shadow-[0_20px_50px_-15px_rgba(0,0,0,0.72)] md:w-[264px] md:max-w-[264px] ${
-          isSidebarOpen ? 'translate-x-0' : 'pointer-events-none -translate-x-full'
+        inert={!isSidebarOpen}
+        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200 bg-white shadow-[0_20px_50px_-15px_rgba(15,23,42,0.28)] transition-transform motion-reduce:transition-none dark:border-slate-800 dark:bg-[#0B1220] dark:shadow-[0_20px_50px_-15px_rgba(0,0,0,0.72)] md:w-[264px] md:max-w-[264px] ${
+          isSidebarOpen ? 'translate-x-0 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]' : 'pointer-events-none -translate-x-full duration-200 ease-[cubic-bezier(0.4,0,0.6,1)]'
         }`}
       >
         {renderExpandedContent('drawer')}
