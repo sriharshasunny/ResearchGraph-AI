@@ -96,7 +96,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onLogout, isLoggingOut = false }
 
   return (
     <>
-      <header className="sticky top-0 z-50 flex h-16 shrink-0 items-center border-b border-slate-200/80 bg-white/96 shadow-[0_1px_2px_rgba(15,23,42,0.03)] backdrop-blur-xl dark:border-white/[0.07] dark:bg-[#090f1d]/94 dark:shadow-[0_1px_0_rgba(255,255,255,0.03)]">
+      <header className="sticky top-0 z-50 flex h-16 shrink-0 items-center border-b border-slate-200/80 bg-white/95 shadow-[0_1px_2px_rgba(15,23,42,0.03)] backdrop-blur-xl dark:border-white/[0.07] dark:bg-[#090f1d]/95 dark:shadow-[0_1px_0_rgba(255,255,255,0.03)]">
         {/* Left rail-aligned toggle cap — forms a continuous vertical hairline with the 72px desktop sidebar rail */}
         <div className="flex h-full shrink-0 items-center justify-center pl-2 sm:pl-3 md:w-[72px] md:border-r md:border-slate-200/75 md:px-0 dark:md:border-white/[0.07]">
           <button
@@ -191,7 +191,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onLogout, isLoggingOut = false }
                 <span className="sr-only">Notifications</span>
               </button>
               {isBellOpen && (
-                <div role="status" className="absolute -right-[76px] top-12 z-50 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-slate-200/80 bg-white/98 p-4 shadow-[0_20px_50px_-16px_rgba(15,23,42,0.2)] backdrop-blur-xl sm:right-0 dark:border-white/10 dark:bg-[#0d182d]/98 dark:shadow-[0_24px_56px_-16px_rgba(0,0,0,0.72)]">
+                <div role="status" className="absolute -right-[76px] top-12 z-50 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-slate-200 bg-white p-4 shadow-[0_20px_50px_-14px_rgba(15,23,42,0.25)] sm:right-0 dark:border-white/10 dark:bg-[#0d182d] dark:shadow-[0_24px_56px_-14px_rgba(0,0,0,0.8)]">
                   <div className="flex items-center justify-between">
                     <p className="text-xs font-bold tracking-tight text-slate-900 dark:text-white">Research Alerts</p>
                     <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-500/20 dark:bg-emerald-400/10 dark:text-emerald-300 dark:ring-emerald-400/25">All clear</span>
@@ -232,7 +232,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onLogout, isLoggingOut = false }
                 <ChevronDown className={`hidden h-3.5 w-3.5 text-slate-400 transition-transform duration-150 group-hover:text-slate-700 dark:group-hover:text-slate-200 sm:block ${isAvatarOpen ? 'rotate-180' : ''}`} />
               </button>
               {isAvatarOpen && (
-                <div role="menu" className="absolute right-0 top-12 z-50 w-60 overflow-hidden rounded-2xl border border-slate-200/80 bg-white/98 py-1.5 shadow-[0_20px_50px_-16px_rgba(15,23,42,0.2)] backdrop-blur-xl dark:border-white/10 dark:bg-[#0d182d]/98 dark:shadow-[0_24px_56px_-16px_rgba(0,0,0,0.72)]">
+                <div role="menu" className="absolute right-0 top-12 z-50 w-60 overflow-hidden rounded-2xl border border-slate-200 bg-white py-1.5 shadow-[0_20px_50px_-14px_rgba(15,23,42,0.25)] dark:border-white/10 dark:bg-[#0d182d] dark:shadow-[0_24px_56px_-14px_rgba(0,0,0,0.8)]">
                   <div className="border-b border-slate-200/70 px-3.5 py-2.5 dark:border-white/[0.08]">
                     <p className="truncate text-xs font-bold text-slate-900 dark:text-white">{rawName}</p>
                     <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">{userEmail}</p>

@@ -299,7 +299,7 @@ export const Sidebar: React.FC = () => {
       <div
         aria-hidden="true"
         onClick={closeSidebar}
-        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/24 backdrop-blur-[2px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/55 ${
+        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/25 backdrop-blur-[2px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/55 ${
           isSidebarOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
