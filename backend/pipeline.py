@@ -141,6 +141,14 @@ class LeaseLostError(PipelineError):
     pass
 
 
+class GraphExtractionResponseError(PipelineError):
+    """Raised when the graph extractor returns malformed JSON or an unexpected schema."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
 class IngestionAliasConflictError(PipelineError):
     """An owner-scoped ingestion alias is already bound to another canonical paper."""
 
@@ -524,12 +532,11 @@ class _LeaseHeartbeat:
                     expected_job_id=self._job_id,
                     lease_seconds=self._lease_seconds,
                 )
-            except LeaseLostError as exc:
+            except LeaseLostError:
                 hb_logger.warning(
-                    "event=lease_heartbeat_lost paper_id=%s job_id=%s reason=%s",
+                    "event=lease_heartbeat_lost paper_id=%s job_id=%s",
                     self._paper_id,
                     self._job_id,
-                    exc,
                 )
                 self._lost.set()
                 return
@@ -3094,9 +3101,15 @@ def _extract_graph_batch(
     try:
         extracted = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise PipelineError("The graph extractor did not return valid JSON; graph indexing was not completed.") from exc
+        raise GraphExtractionResponseError(
+            "graph_response_invalid_json",
+            "The graph extractor did not return valid JSON; graph indexing was not completed.",
+        ) from exc
     if not isinstance(extracted, dict) or not isinstance(extracted.get("entities"), list) or not isinstance(extracted.get("relationships"), list):
-        raise PipelineError("The graph extractor response did not match the expected schema.")
+        raise GraphExtractionResponseError(
+            "graph_response_invalid_schema",
+            "The graph extractor response did not match the expected schema.",
+        )
     return extracted
 
 
@@ -5340,6 +5353,7 @@ def _execute_canonical_vector_stage(
     lease_seconds: float,
     heartbeat_cb: Callable[[], Any] | None,
     force_rebuild: bool = False,
+    on_published: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run CoW vector stage: exact reuse, verified zero-reembed metadata copy, or full build."""
     active_chunker = _configured_chunker_version()
@@ -5386,6 +5400,8 @@ def _execute_canonical_vector_stage(
             generation_id=published_vgen,
             expected_chunk_count=len(ordered_chunks),
         ):
+            if on_published is not None:
+                on_published()
             return ordered_chunks
 
     embeddings_override: list[list[float]] | None = None
@@ -5434,6 +5450,8 @@ def _execute_canonical_vector_stage(
                 provider_metadata=provider_metadata,
                 lease_seconds=lease_seconds,
             )
+            if on_published is not None:
+                on_published()
             for old_gen in retired_now:
                 if _pre_delete_vector_recheck(owner_id, paper_uuid, old_gen):
                     _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, old_gen)
@@ -5479,6 +5497,8 @@ def _execute_canonical_vector_stage(
         provider_metadata=provider_metadata,
         lease_seconds=lease_seconds,
     )
+    if on_published is not None:
+        on_published()
     for old_gen in retired_now:
         if _pre_delete_vector_recheck(owner_id, paper_uuid, old_gen):
             _delete_vector_generation_in_chroma(coll, owner_id, paper_uuid, old_gen)
@@ -5527,6 +5547,7 @@ def _execute_canonical_graph_stage(
     lease_seconds: float,
     heartbeat_cb: Callable[[], Any] | None,
     force_rebuild: bool = False,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run canonical CoW graph stage: causal fingerprint check, reuse, or transactional publish."""
     ext_ver = _configured_graph_extraction_version()
@@ -5542,6 +5563,8 @@ def _execute_canonical_graph_stage(
         graph_schema_version=schema_ver,
         sorted_fact_tuples=sorted_tuples,
     )
+    if on_progress is not None:
+        on_progress("graph_open")
     driver = _neo4j_driver()
     try:
         status_row = get_ingestion_status(owner_id, paper_uuid) or {}
@@ -5562,6 +5585,8 @@ def _execute_canonical_graph_stage(
             )
         )
         if can_reuse and published_ggen:
+            if on_progress is not None:
+                on_progress("graph_published")
             return {
                 "generation_id": published_ggen,
                 "source_vector_generation_id": source_vector_generation_id,
@@ -5577,6 +5602,8 @@ def _execute_canonical_graph_stage(
             source_vector_generation_id=source_vector_generation_id,
             lease_seconds=lease_seconds,
         )
+        if on_progress is not None:
+            on_progress("graph_write")
         result = _write_canonical_graph(
             owner_id,
             paper_uuid,
@@ -5593,6 +5620,8 @@ def _execute_canonical_graph_stage(
             driver=driver,
             heartbeat_cb=heartbeat_cb,
         )
+        if on_progress is not None:
+            on_progress("graph_publish")
         _, retired_now = _publish_graph_generation(
             owner_id,
             paper_uuid,
@@ -5608,6 +5637,8 @@ def _execute_canonical_graph_stage(
             provider_metadata=provider_metadata,
             lease_seconds=lease_seconds,
         )
+        if on_progress is not None:
+            on_progress("graph_published")
         for old_ggen in retired_now:
             if _pre_delete_graph_recheck(owner_id, paper_uuid, old_ggen):
                 _delete_graph_generation_in_neo4j(driver, owner_id, paper_uuid, old_ggen)
@@ -5639,6 +5670,7 @@ def ingest_paper(
     on_asset_status: Callable[[str, str | None, str | None], None] | None = None,
     preferred_source_url: str | None = None,
     on_activity_event: Callable[[dict[str, Any]], None] | None = None,
+    on_failure: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -5646,6 +5678,23 @@ def ingest_paper(
     status_id = _require_paper_id(paper_id)
     temp: Path | None = None
     metadata: dict[str, Any] = dict(provider_metadata) if isinstance(provider_metadata, dict) else {}
+    stage = "metadata"
+    operation = "lease"
+    vector_published = False
+    graph_publication_started = False
+    graph_published = False
+
+    def _vector_published() -> None:
+        nonlocal vector_published
+        vector_published = True
+
+    def _graph_progress(checkpoint: str) -> None:
+        nonlocal operation, graph_publication_started, graph_published
+        operation = checkpoint
+        if checkpoint == "graph_publish":
+            graph_publication_started = True
+        if checkpoint == "graph_published":
+            graph_published = True
 
     def _notify_activity(event_payload: dict[str, Any]) -> None:
         if on_activity_event is None:
@@ -5664,6 +5713,9 @@ def ingest_paper(
             pass
 
     def _update(target_id: str, **fields: Any) -> dict[str, Any]:
+        nonlocal stage, operation
+        stage = fields.get("stage", stage)
+        operation = "status_write"
         if job_id is not None:
             return _save_status_for_job(
                 owner_id,
@@ -5675,12 +5727,17 @@ def ingest_paper(
         return _save_status(owner_id, target_id, **fields)
 
     def _check_lease() -> None:
+        nonlocal operation
+        previous = operation
+        operation = "lease"
         if job_id is not None:
             _renew_lease(owner_id, status_id, expected_job_id=job_id, lease_seconds=ttl)
+        operation = previous
 
     def _run_pipeline(heartbeat_ctx: _LeaseHeartbeat | None) -> None:
-        nonlocal metadata, temp
+        nonlocal metadata, temp, operation
         _update(status_id, status="metadata_available", stage="metadata", error=None)
+        operation = "metadata"
         if not metadata:
             metadata = get_paper_metadata(paper_id)
         canonical = metadata.get("id") or status_id
@@ -5735,6 +5792,7 @@ def ingest_paper(
         else:
             chunks = []
             _update(target_status_id, status="downloading", stage="download", paper=metadata, error=None)
+            operation = "pdf_download"
             if use_private_pdf:
                 _notify_asset("processing", None, None)
                 assert private_pdf_fetcher is not None
@@ -5821,6 +5879,7 @@ def ingest_paper(
             if not abstract_only:
                 assert temp is not None
                 _update(target_status_id, status="extracting", stage="extract", paper=metadata, **retrieval_diag)
+                operation = "pdf_extract"
                 pages = _extract_pdf(temp)
                 metadata = _enrich_pdf_metadata(metadata, pages)
                 chunks = (
@@ -5833,6 +5892,7 @@ def ingest_paper(
 
         _update(target_status_id, status="indexing", stage="embeddings", paper=metadata, chunk_count=len(chunks))
         _check_lease()
+        operation = "vector_index"
         heartbeat_cb = heartbeat_ctx.ensure_valid if heartbeat_ctx is not None else None
         if job_id is not None and canonical_uuid and _index_chunks is _ORIGINAL_INDEX_CHUNKS:
             chunks = _execute_canonical_vector_stage(
@@ -5844,6 +5904,7 @@ def ingest_paper(
                 lease_seconds=ttl,
                 heartbeat_cb=heartbeat_cb,
                 force_rebuild=force_rebuild,
+                on_published=_vector_published,
             )
         elif _accepts_keyword_arg(_index_chunks, "heartbeat_cb"):
             _index_chunks(owner_id, chunks, heartbeat_cb=heartbeat_cb)
@@ -5854,6 +5915,7 @@ def ingest_paper(
             status="indexing", stage="knowledge_graph",
             paper=metadata, chunk_count=len(chunks), vector_ready=True,
         )
+        operation = "graph_extract"
         if _extract_graph is _ORIGINAL_EXTRACT_GRAPH:
             entities, relations, graph_diagnostics = extract_graph_with_diagnostics(metadata, chunks)
         else:
@@ -5861,10 +5923,12 @@ def ingest_paper(
             graph_diagnostics = _summarize_graph_diagnostics(entities, relations, chunks_processed=len(chunks))
         _check_lease()
         if job_id is not None and canonical_uuid and _write_graph is _ORIGINAL_WRITE_GRAPH:
+            operation = "graph_source_status_read"
             active_vgen = _clean_optional_str(
                 (get_ingestion_status(owner_id, canonical_uuid) or {}).get("vector_generation_id")
             )
             if active_vgen:
+                operation = "graph_prepare"
                 graph_summary = _execute_canonical_graph_stage(
                     owner_id=owner_id,
                     paper_uuid=canonical_uuid,
@@ -5877,18 +5941,22 @@ def ingest_paper(
                     lease_seconds=ttl,
                     heartbeat_cb=heartbeat_cb,
                     force_rebuild=force_rebuild,
+                    on_progress=_graph_progress,
                 )
                 entity_count = int(graph_summary["entity_count"]) + 1
                 relationship_count = int(graph_summary["relationship_count"])
             else:
+                operation = "graph_write"
                 _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
                 entity_count = len(entities) + 1
                 relationship_count = len(relations)
         elif _accepts_keyword_arg(_write_graph, "heartbeat_cb"):
+            operation = "graph_write"
             _write_graph(owner_id, metadata, entities, relations, heartbeat_cb=heartbeat_cb)
             entity_count = len(entities) + 1
             relationship_count = len(relations)
         else:
+            operation = "graph_write"
             _write_graph(owner_id, metadata, entities, relations)
             entity_count = len(entities) + 1
             relationship_count = len(relations)
@@ -5983,16 +6051,32 @@ def ingest_paper(
             _run_pipeline(None)
     except LeaseLostError:
         return
-    except PaperNotFound as exc:
-        _notify_asset("failed", None, str(exc))
-        try:
-            err_target = status_id if job_id is not None else paper_id
-            _update(err_target, status="failed", stage="metadata", error=str(exc), retryable=True)
-        except LeaseLostError:
-            return
-    except PipelineError as exc:
-        _notify_asset("failed", None, str(exc))
-        if private_pdf_fetcher is not None:
+    except Exception as exc:
+        error_code = (
+            exc.code
+            if isinstance(exc, GraphExtractionResponseError)
+            else exc.error_code
+            if isinstance(exc, AIProviderRequestError)
+            else None
+        )
+        failure: dict[str, Any] = {
+            "stage": stage,
+            "operation": operation,
+            "error_type": type(exc).__name__,
+            "error_code": error_code,
+            "vector_published": vector_published,
+            "graph_publication_started": graph_publication_started,
+            "graph_published": graph_published,
+            "lease_lost": False,
+        }
+        if isinstance(exc, PaperNotFound):
+            message = str(exc) or "The paper could not be found."
+        elif isinstance(exc, PipelineError):
+            message = str(exc)
+        else:
+            message = "Unexpected processing failure."
+        _notify_asset("failed", None, message)
+        if private_pdf_fetcher is not None and isinstance(exc, PipelineError) and not isinstance(exc, PaperNotFound):
             _notify_activity({
                 "event_type": "pdf_upload_failed",
                 "category": "paper",
@@ -6005,37 +6089,32 @@ def ingest_paper(
                 "idempotency_key": f"pdf_upload_failed:{status_id}:{job_id or 'sync'}",
             })
         try:
-            current_id = status_id if job_id is not None else metadata.get("id", paper_id)
-            current = get_ingestion_status(owner_id, current_id) or {}
-            _update(
-                current_id,
-                status="failed",
-                stage=current.get("stage", "processing"),
-                paper=metadata or current.get("paper"),
-                vector_ready=bool(current.get("vector_ready")),
-                graph_ready=bool(current.get("graph_ready")),
-                error=str(exc),
-                retryable=True,
-            )
+            if isinstance(exc, PaperNotFound):
+                err_target = status_id if job_id is not None else paper_id
+                _update(err_target, status="failed", stage="metadata", error=message, retryable=True)
+            else:
+                current_id = status_id if job_id is not None else metadata.get("id", paper_id)
+                current = get_ingestion_status(owner_id, current_id) or {}
+                _update(
+                    current_id,
+                    status="failed",
+                    stage=current.get("stage") or stage,
+                    paper=metadata or current.get("paper"),
+                    vector_ready=bool(current.get("vector_ready")),
+                    graph_ready=bool(current.get("graph_ready")),
+                    error=message,
+                    retryable=exc.retryable if isinstance(exc, AIProviderRequestError) else True,
+                )
         except LeaseLostError:
+            failure["lease_lost"] = True
             return
-    except Exception:
-        _notify_asset("failed", None, "Unexpected processing failure.")
-        try:
-            current_id = status_id if job_id is not None else metadata.get("id", paper_id)
-            current = get_ingestion_status(owner_id, current_id) or {}
-            _update(
-                current_id,
-                status="failed",
-                stage=current.get("stage", "processing"),
-                paper=metadata or current.get("paper"),
-                vector_ready=bool(current.get("vector_ready")),
-                graph_ready=bool(current.get("graph_ready")),
-                error="Unexpected processing failure.",
-                retryable=True,
-            )
-        except LeaseLostError:
-            return
+        except Exception as status_exc:
+            failure["failure_status_error_type"] = type(status_exc).__name__
+            raise
+        finally:
+            logging.getLogger("researchgraph.ingestion").warning("event=ingestion_failed diagnostic=%s", failure)
+            if on_failure is not None:
+                on_failure(failure)
     finally:
         if temp:
             temp.unlink(missing_ok=True)
