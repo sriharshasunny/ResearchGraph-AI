@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { useApp } from '../context/AppContext';
-import { useAuth } from '../context/AuthContext';
 import {
   Activity,
   BookOpen,
@@ -19,233 +18,201 @@ import {
 import type { PageType } from '../types';
 import { ProfileModal } from './ProfileModal';
 
-type NavItem = {
-  id: PageType;
-  label: string;
-  shortLabel: string;
-  description: string;
-  icon: React.ComponentType<{ className?: string }>;
-  /** Restrained icon color applied on active & hover */
-  iconActive: string;
-  iconHover: string;
-  /** Subtle colored glass halo strictly on the active indicator */
-  activeIndicator: string;
+type NavTone = {
+  /** Color applied to the icon glyph itself */
+  iconColor: string;
+  /** Matching text color when active */
   activeText: string;
+  /** Color-matched Liquid Glass halo pill when active (background + border + inner specular + outer glow) */
+  activeGlass: string;
 };
 
-const NAV_GROUPS: ReadonlyArray<{ label: string; items: ReadonlyArray<NavItem> }> = [
+const navGroups = [
   {
-    label: 'Library',
+    group: 'Overview & Library',
     items: [
       {
         id: 'dashboard',
         label: 'Home',
-        shortLabel: 'Home',
-        description: 'Overview & recent papers',
+        rail: 'Home',
+        description: 'Dashboard & overview',
         icon: Home,
-        iconActive: 'text-[#0A84FF] dark:text-[#60A5FA]',
-        iconHover: 'group-hover:text-[#0A84FF] dark:group-hover:text-[#60A5FA]',
-        activeIndicator:
-          'bg-sky-500/10 ring-1 ring-inset ring-sky-500/25 shadow-[0_4px_14px_-4px_rgba(14,165,233,0.35)] dark:bg-sky-400/15 dark:ring-sky-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#0A84FF] dark:text-[#4FA8FF]',
+          activeText: 'text-[#0066CC] dark:text-[#7CC0FF]',
+          activeGlass:
+            'border-[#0A84FF]/35 bg-gradient-to-b from-sky-50/95 via-white/85 to-sky-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(10,132,255,0.12),0_6px_18px_-5px_rgba(10,132,255,0.38)] dark:border-[#4FA8FF]/45 dark:from-[#0A84FF]/25 dark:via-[#0A84FF]/15 dark:to-[#0A84FF]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(10,132,255,0.55)]',
+        },
       },
       {
         id: 'workspace',
-        label: 'Space',
-        shortLabel: 'Space',
-        description: 'Projects, PDFs & folders',
+        label: 'Workspace',
+        rail: 'Workspace',
+        description: 'Projects, upload & chat',
         icon: FolderKanban,
-        iconActive: 'text-[#5E5CE6] dark:text-[#818CF8]',
-        iconHover: 'group-hover:text-[#5E5CE6] dark:group-hover:text-[#818CF8]',
-        activeIndicator:
-          'bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/25 shadow-[0_4px_14px_-4px_rgba(99,102,241,0.35)] dark:bg-indigo-400/15 dark:ring-indigo-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#5E5CE6] dark:text-[#8E8CFF]',
+          activeText: 'text-[#4F46E5] dark:text-[#A5B4FC]',
+          activeGlass:
+            'border-[#5E5CE6]/35 bg-gradient-to-b from-indigo-50/95 via-white/85 to-indigo-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(94,92,230,0.12),0_6px_18px_-5px_rgba(94,92,230,0.38)] dark:border-[#8E8CFF]/45 dark:from-[#5E5CE6]/25 dark:via-[#5E5CE6]/15 dark:to-[#5E5CE6]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(94,92,230,0.55)]',
+        },
       },
       {
         id: 'search',
         label: 'Search',
-        shortLabel: 'Search',
-        description: 'Discover academic papers',
+        rail: 'Search',
+        description: 'Find papers & authors',
         icon: Search,
-        iconActive: 'text-[#0284C7] dark:text-[#38BDF8]',
-        iconHover: 'group-hover:text-[#0284C7] dark:group-hover:text-[#38BDF8]',
-        activeIndicator:
-          'bg-cyan-500/10 ring-1 ring-inset ring-cyan-500/25 shadow-[0_4px_14px_-4px_rgba(6,182,212,0.35)] dark:bg-cyan-400/15 dark:ring-cyan-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#0EA5E9] dark:text-[#5AC8FA]',
+          activeText: 'text-[#0284C7] dark:text-[#7DD3FC]',
+          activeGlass:
+            'border-[#0EA5E9]/35 bg-gradient-to-b from-cyan-50/95 via-white/85 to-cyan-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(14,165,233,0.12),0_6px_18px_-5px_rgba(14,165,233,0.38)] dark:border-[#5AC8FA]/45 dark:from-[#0EA5E9]/25 dark:via-[#0EA5E9]/15 dark:to-[#0EA5E9]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(14,165,233,0.55)]',
+        },
       },
       {
         id: 'saved',
         label: 'Saved',
-        shortLabel: 'Saved',
-        description: 'Bookmarked collection',
+        rail: 'Saved',
+        description: 'Your saved papers',
         icon: Bookmark,
-        iconActive: 'text-[#D97706] dark:text-[#FBBF24]',
-        iconHover: 'group-hover:text-[#D97706] dark:group-hover:text-[#FBBF24]',
-        activeIndicator:
-          'bg-amber-500/10 ring-1 ring-inset ring-amber-500/30 shadow-[0_4px_14px_-4px_rgba(245,158,11,0.3)] dark:bg-amber-400/15 dark:ring-amber-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#F59E0B] dark:text-[#FBBF24]',
+          activeText: 'text-[#D97706] dark:text-[#FCD34D]',
+          activeGlass:
+            'border-[#F59E0B]/40 bg-gradient-to-b from-amber-50/95 via-white/85 to-amber-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(245,158,11,0.15),0_6px_18px_-5px_rgba(245,158,11,0.38)] dark:border-[#FBBF24]/45 dark:from-[#F59E0B]/25 dark:via-[#F59E0B]/15 dark:to-[#F59E0B]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(245,158,11,0.55)]',
+        },
       },
       {
         id: 'history',
         label: 'History',
-        shortLabel: 'History',
-        description: 'Research activity log',
+        rail: 'History',
+        description: 'Recent activity',
         icon: Clock3,
-        iconActive: 'text-slate-700 dark:text-slate-200',
-        iconHover: 'group-hover:text-slate-800 dark:group-hover:text-slate-100',
-        activeIndicator:
-          'bg-slate-500/10 ring-1 ring-inset ring-slate-400/30 shadow-[0_4px_14px_-4px_rgba(71,85,105,0.25)] dark:bg-white/10 dark:ring-white/20',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#64748B] dark:text-[#94A3B8]',
+          activeText: 'text-slate-900 dark:text-white',
+          activeGlass:
+            'border-slate-400/40 bg-gradient-to-b from-slate-100/95 via-white/90 to-slate-200/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(100,116,139,0.12),0_6px_18px_-5px_rgba(71,85,105,0.32)] dark:border-slate-400/40 dark:from-slate-400/20 dark:via-slate-400/10 dark:to-slate-400/15 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(148,163,184,0.4)]',
+        },
       },
     ],
   },
   {
-    label: 'Intelligence',
+    group: 'Research Intelligence',
     items: [
       {
         id: 'chat',
         label: 'Chat',
-        shortLabel: 'Chat',
-        description: 'Cited RAG assistant',
+        rail: 'Chat',
+        description: 'Grounded RAG assistant',
         icon: MessageSquare,
-        iconActive: 'text-[#9333EA] dark:text-[#C084FC]',
-        iconHover: 'group-hover:text-[#9333EA] dark:group-hover:text-[#C084FC]',
-        activeIndicator:
-          'bg-purple-500/10 ring-1 ring-inset ring-purple-500/25 shadow-[0_4px_14px_-4px_rgba(147,51,234,0.35)] dark:bg-purple-400/15 dark:ring-purple-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#AF52DE] dark:text-[#C87EFF]',
+          activeText: 'text-[#7E22CE] dark:text-[#D8B4FE]',
+          activeGlass:
+            'border-[#AF52DE]/35 bg-gradient-to-b from-purple-50/95 via-white/85 to-purple-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(175,82,222,0.12),0_6px_18px_-5px_rgba(175,82,222,0.38)] dark:border-[#C87EFF]/45 dark:from-[#AF52DE]/25 dark:via-[#AF52DE]/15 dark:to-[#AF52DE]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(175,82,222,0.55)]',
+        },
       },
       {
         id: 'graph',
         label: 'Graph',
-        shortLabel: 'Graph',
-        description: 'Knowledge graph map',
+        rail: 'Graph',
+        description: 'Neo4j knowledge explorer',
         icon: Network,
-        iconActive: 'text-[#059669] dark:text-[#34D399]',
-        iconHover: 'group-hover:text-[#059669] dark:group-hover:text-[#34D399]',
-        activeIndicator:
-          'bg-emerald-500/10 ring-1 ring-inset ring-emerald-500/25 shadow-[0_4px_14px_-4px_rgba(16,185,129,0.35)] dark:bg-emerald-400/15 dark:ring-emerald-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#10B981] dark:text-[#34D399]',
+          activeText: 'text-[#059669] dark:text-[#6EE7B7]',
+          activeGlass:
+            'border-[#10B981]/35 bg-gradient-to-b from-emerald-50/95 via-white/85 to-emerald-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(16,185,129,0.12),0_6px_18px_-5px_rgba(16,185,129,0.38)] dark:border-[#34D399]/45 dark:from-[#10B981]/25 dark:via-[#10B981]/15 dark:to-[#10B981]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(16,185,129,0.55)]',
+        },
       },
       {
         id: 'compare',
         label: 'Compare',
-        shortLabel: 'Compare',
-        description: 'Side-by-side matrix',
+        rail: 'Compare',
+        description: 'Compare methods & results',
         icon: GitCompare,
-        iconActive: 'text-[#E11D48] dark:text-[#FB7185]',
-        iconHover: 'group-hover:text-[#E11D48] dark:group-hover:text-[#FB7185]',
-        activeIndicator:
-          'bg-rose-500/10 ring-1 ring-inset ring-rose-500/25 shadow-[0_4px_14px_-4px_rgba(244,63,94,0.32)] dark:bg-rose-400/15 dark:ring-rose-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#F43F5E] dark:text-[#FB7185]',
+          activeText: 'text-[#E11D48] dark:text-[#FDA4AF]',
+          activeGlass:
+            'border-[#F43F5E]/35 bg-gradient-to-b from-rose-50/95 via-white/85 to-rose-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(244,63,94,0.12),0_6px_18px_-5px_rgba(244,63,94,0.38)] dark:border-[#FB7185]/45 dark:from-[#F43F5E]/25 dark:via-[#F43F5E]/15 dark:to-[#F43F5E]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(244,63,94,0.55)]',
+        },
       },
       {
         id: 'literature',
         label: 'Review',
-        shortLabel: 'Review',
-        description: 'Synthesis & exports',
+        rail: 'Review',
+        description: 'Literature synthesis',
         icon: BookOpen,
-        iconActive: 'text-[#0D9488] dark:text-[#2DD4BF]',
-        iconHover: 'group-hover:text-[#0D9488] dark:group-hover:text-[#2DD4BF]',
-        activeIndicator:
-          'bg-teal-500/10 ring-1 ring-inset ring-teal-500/25 shadow-[0_4px_14px_-4px_rgba(20,184,166,0.32)] dark:bg-teal-400/15 dark:ring-teal-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#0D9488] dark:text-[#2DD4BF]',
+          activeText: 'text-[#0F766E] dark:text-[#5EEAD4]',
+          activeGlass:
+            'border-[#0D9488]/35 bg-gradient-to-b from-teal-50/95 via-white/85 to-teal-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(13,148,136,0.12),0_6px_18px_-5px_rgba(13,148,136,0.38)] dark:border-[#2DD4BF]/45 dark:from-[#0D9488]/25 dark:via-[#0D9488]/15 dark:to-[#0D9488]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(13,148,136,0.55)]',
+        },
       },
       {
         id: 'gaps',
         label: 'Gaps',
-        shortLabel: 'Gaps',
-        description: 'Open research directions',
+        rail: 'Gaps',
+        description: 'Candidate research gaps',
         icon: Activity,
-        iconActive: 'text-[#EA580C] dark:text-[#FB923C]',
-        iconHover: 'group-hover:text-[#EA580C] dark:group-hover:text-[#FB923C]',
-        activeIndicator:
-          'bg-orange-500/10 ring-1 ring-inset ring-orange-500/25 shadow-[0_4px_14px_-4px_rgba(249,115,22,0.32)] dark:bg-orange-400/15 dark:ring-orange-400/30',
-        activeText: 'text-slate-950 dark:text-white',
+        tone: {
+          iconColor: 'text-[#EF4444] dark:text-[#F87171]',
+          activeText: 'text-[#DC2626] dark:text-[#FCA5A5]',
+          activeGlass:
+            'border-[#EF4444]/35 bg-gradient-to-b from-red-50/95 via-white/85 to-red-100/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(239,68,68,0.12),0_6px_18px_-5px_rgba(239,68,68,0.38)] dark:border-[#F87171]/45 dark:from-[#EF4444]/25 dark:via-[#EF4444]/15 dark:to-[#EF4444]/20 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_6px_20px_-6px_rgba(239,68,68,0.55)]',
+        },
       },
     ],
   },
-];
+] as const satisfies ReadonlyArray<{
+  group: string;
+  items: ReadonlyArray<{
+    id: string;
+    label: string;
+    rail: string;
+    description: string;
+    icon: React.ComponentType<{ className?: string }>;
+    tone: NavTone;
+  }>;
+}>;
 
-const SPRING = { type: 'spring', stiffness: 440, damping: 32, mass: 0.72 } as const;
+const LIQUID_SPRING = { type: 'spring', stiffness: 420, damping: 30, mass: 0.78 } as const;
 
 export const Sidebar: React.FC = () => {
   const { activePage, setActivePage, isSidebarOpen, toggleSidebar, workspaces, activeWorkspace } = useApp();
-  const { user } = useAuth();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-  const [hoveredTip, setHoveredTip] = useState<{ label: string; top: number; left: number } | null>(null);
   const reduceMotion = useReducedMotion();
   const wasOpenRef = useRef(false);
-  const railRef = useRef<HTMLElement>(null);
-
-  const showRailTip = useCallback(
-    (el: HTMLElement, label: string) => {
-      if (isSidebarOpen) return;
-      const rect = el.getBoundingClientRect();
-      const railRight = railRef.current?.getBoundingClientRect().right ?? rect.right + 8;
-      setHoveredTip({
-        label,
-        top: rect.top + rect.height / 2,
-        left: railRight + 10,
-      });
-    },
-    [isSidebarOpen],
-  );
-
-  const hideRailTip = useCallback(() => {
-    setHoveredTip(null);
-  }, []);
-
-  const userEmail = user?.email || '';
-  const displayName =
-    (typeof user?.user_metadata?.full_name === 'string' && user.user_metadata.full_name.trim()) ||
-    userEmail.split('@')[0] ||
-    'Researcher';
-  const initials =
-    displayName
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
-      .map((part: string) => part[0]?.toUpperCase() || '')
-      .join('') || 'RG';
 
   const restoreToggleFocus = useCallback(() => {
     if (typeof document === 'undefined') return;
     const toggleBtn = document.getElementById('sidebar-toggle-button');
-    if (toggleBtn instanceof HTMLElement) toggleBtn.focus();
+    if (toggleBtn instanceof HTMLElement) {
+      toggleBtn.focus();
+    }
   }, []);
 
   const closeSidebar = useCallback(() => {
-    if (isSidebarOpen) toggleSidebar();
+    if (isSidebarOpen) {
+      toggleSidebar();
+    }
   }, [isSidebarOpen, toggleSidebar]);
 
-  const handleNavClick = useCallback(
-    (id: PageType) => {
-      setActivePage(id);
-      if (isSidebarOpen) toggleSidebar();
-    },
-    [isSidebarOpen, setActivePage, toggleSidebar],
-  );
-
-  const isRouteActive = (id: PageType) =>
-    activePage === id ||
-    (id === 'workspace' && activePage === 'papers') ||
-    (id === 'search' && activePage === 'details');
+  const handleNavClick = useCallback((id: string) => {
+    setActivePage(id as PageType);
+    if (isSidebarOpen) toggleSidebar();
+  }, [isSidebarOpen, setActivePage, toggleSidebar]);
 
   useEffect(() => {
-    if (wasOpenRef.current && !isSidebarOpen) restoreToggleFocus();
+    if (wasOpenRef.current && !isSidebarOpen) {
+      restoreToggleFocus();
+    }
     wasOpenRef.current = isSidebarOpen;
   }, [isSidebarOpen, restoreToggleFocus]);
-
-  useEffect(() => {
-    if (!hoveredTip) return;
-    const clear = () => setHoveredTip(null);
-    window.addEventListener('resize', clear);
-    window.addEventListener('scroll', clear, true);
-    return () => {
-      window.removeEventListener('resize', clear);
-      window.removeEventListener('scroll', clear, true);
-    };
-  }, [hoveredTip]);
 
   useEffect(() => {
     if (!isSidebarOpen) return;
@@ -257,7 +224,9 @@ export const Sidebar: React.FC = () => {
   useEffect(() => {
     if (!isSidebarOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeSidebar();
+      if (event.key === 'Escape') {
+        closeSidebar();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -265,7 +234,8 @@ export const Sidebar: React.FC = () => {
 
   useEffect(() => {
     if (!isSidebarOpen || typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (window.innerWidth >= 768) return;
+    const isMobile = window.innerWidth < 768;
+    if (!isMobile) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
@@ -273,248 +243,252 @@ export const Sidebar: React.FC = () => {
     };
   }, [isSidebarOpen]);
 
+  const renderExpandedContent = (surfaceId: string) => (
+    <>
+      <nav aria-label="Primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3.5">
+        <div className="flex flex-col gap-4 px-3">
+          {navGroups.map(({ group, items }, groupIndex) => (
+            <div
+              key={group}
+              className={`flex flex-col gap-1 ${
+                groupIndex > 0 ? 'border-t border-slate-200/75 pt-4 dark:border-white/10' : ''
+              }`}
+            >
+              <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
+                {group}
+              </p>
+              {items.map(({ id, label, description, icon: Icon, tone }) => {
+                const isActive =
+                  activePage === id ||
+                  (id === 'workspace' && activePage === 'papers') ||
+                  (id === 'search' && activePage === 'details');
+                const badgeText = id === 'workspace' ? `${workspaces.length}` : undefined;
+                return (
+                  <motion.button
+                    key={id}
+                    type="button"
+                    whileTap={reduceMotion ? undefined : { scale: 0.97 }}
+                    transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+                    onClick={() => handleNavClick(id)}
+                    aria-label={label}
+                    aria-current={isActive ? 'page' : undefined}
+                    className="group relative flex h-[clamp(46px,calc(9dvh-18px),52px)] w-full items-center gap-3 rounded-2xl px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId={`sidebar-active-pill-${surfaceId}`}
+                        aria-hidden="true"
+                        transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+                        className={`pointer-events-none absolute inset-0 rounded-2xl border backdrop-blur-xl ${tone.activeGlass}`}
+                      >
+                        <span className="pointer-events-none absolute inset-x-2 top-0 h-1/2 rounded-t-2xl bg-gradient-to-b from-white/70 to-transparent dark:from-white/15 dark:to-transparent" />
+                      </motion.span>
+                    )}
+                    {!isActive && (
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 rounded-2xl border border-transparent transition-colors duration-150 group-hover:border-slate-200/75 group-hover:bg-white/75 group-hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_8px_-4px_rgba(15,23,42,0.08)] dark:group-hover:border-white/10 dark:group-hover:bg-white/[0.06] dark:group-hover:shadow-none"
+                      />
+                    )}
+                    <motion.span
+                      animate={reduceMotion ? undefined : { scale: isActive ? 1.1 : 1 }}
+                      transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+                      className={`relative grid size-7 shrink-0 place-items-center bg-transparent transition-opacity duration-150 ${tone.iconColor} ${
+                        isActive ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
+                      }`}
+                    >
+                      <Icon className={`size-[19px] ${isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'}`} />
+                    </motion.span>
+                    <div className="relative min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`truncate text-[13px] font-semibold leading-tight transition-colors duration-150 ${
+                            isActive ? tone.activeText : 'text-slate-800 dark:text-slate-100'
+                          }`}
+                        >
+                          {label}
+                        </span>
+                        {badgeText && (
+                          <span className="shrink-0 rounded-full border border-slate-200/80 bg-white/80 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums leading-none text-slate-600 dark:border-white/10 dark:bg-white/10 dark:text-slate-300">
+                            {badgeText}
+                          </span>
+                        )}
+                      </div>
+                      <span className="mt-0.5 block truncate text-[11px] leading-tight text-slate-500 dark:text-slate-400">
+                        {id === 'workspace' && activeWorkspace.name
+                          ? activeWorkspace.name
+                          : description}
+                      </span>
+                    </div>
+                    <ChevronRight
+                      className={`relative h-3.5 w-3.5 shrink-0 transition-all duration-150 ${
+                        isActive
+                          ? `${tone.iconColor} opacity-90`
+                          : 'text-slate-300 opacity-0 group-hover:translate-x-0.5 group-hover:text-slate-400 group-hover:opacity-100 dark:text-slate-600'
+                      }`}
+                    />
+                  </motion.button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </nav>
+
+      <div className="shrink-0 border-t border-slate-200/75 px-3 py-3 dark:border-white/10">
+        <motion.button
+          type="button"
+          whileTap={reduceMotion ? undefined : { scale: 0.97 }}
+          transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+          onClick={() => {
+            setIsProfileOpen(true);
+            closeSidebar();
+          }}
+          aria-label="Account profile"
+          className="group flex h-12 w-full items-center gap-3 rounded-2xl border border-slate-200/80 bg-white/85 px-3 text-left text-slate-700 shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_2px_10px_-4px_rgba(15,23,42,0.08)] backdrop-blur-xl transition-[background-color,border-color,box-shadow] duration-150 hover:border-[#5E5CE6]/35 hover:bg-white hover:shadow-[inset_0_1px_0_rgba(255,255,255,1),0_6px_16px_-6px_rgba(94,92,230,0.28)] dark:border-white/10 dark:bg-white/[0.05] dark:text-slate-200 dark:shadow-none dark:hover:border-[#8E8CFF]/40 dark:hover:bg-white/10"
+        >
+          <span className="grid size-7 shrink-0 place-items-center text-[#5E5CE6] dark:text-[#8E8CFF]">
+            <UserRound className="size-[19px] stroke-[2]" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <span className="block truncate text-[13px] font-semibold text-slate-900 dark:text-white">
+              Account
+            </span>
+            <span className="mt-0.5 block truncate text-[11px] text-slate-500 dark:text-slate-400">
+              Profile &amp; Workspace
+            </span>
+          </div>
+          <ChevronRight className="ml-auto h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[#5E5CE6] dark:text-slate-500 dark:group-hover:text-[#8E8CFF]" />
+        </motion.button>
+      </div>
+    </>
+  );
+
+  const renderCollapsedRail = () => (
+    <>
+      <nav aria-label="Compact primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3">
+        <div className="flex flex-col gap-2 px-2">
+          {navGroups.map(({ group, items }, groupIndex) => (
+            <div
+              key={group}
+              className={`flex flex-col gap-1 ${
+                groupIndex > 0 ? 'border-t border-slate-200/75 pt-2 dark:border-white/10' : ''
+              }`}
+            >
+              {items.map(({ id, label, rail, icon: Icon, tone }) => {
+                const isActive =
+                  activePage === id ||
+                  (id === 'workspace' && activePage === 'papers') ||
+                  (id === 'search' && activePage === 'details');
+                return (
+                  <motion.button
+                    key={id}
+                    type="button"
+                    title={label}
+                    whileTap={reduceMotion ? undefined : { scale: 0.9 }}
+                    transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+                    onClick={() => handleNavClick(id)}
+                    aria-label={label}
+                    aria-current={isActive ? 'page' : undefined}
+                    className="group relative mx-auto flex h-[50px] w-full flex-col items-center justify-center rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId="compact-nav-pill"
+                        transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute inset-0 rounded-2xl border backdrop-blur-xl ${tone.activeGlass}`}
+                      >
+                        <span className="pointer-events-none absolute inset-x-1.5 top-0 h-1/2 rounded-t-2xl bg-gradient-to-b from-white/75 to-transparent dark:from-white/15 dark:to-transparent" />
+                      </motion.span>
+                    )}
+                    {!isActive && (
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 rounded-2xl border border-transparent transition-[background-color,border-color,box-shadow] duration-150 group-hover:border-slate-200/80 group-hover:bg-white/75 group-hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_2px_8px_-4px_rgba(15,23,42,0.1)] dark:group-hover:border-white/10 dark:group-hover:bg-white/[0.06] dark:group-hover:shadow-none"
+                      />
+                    )}
+                    <motion.span
+                      animate={reduceMotion ? undefined : { scale: isActive ? 1.12 : 1 }}
+                      transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+                      className={`relative grid size-6 place-items-center bg-transparent transition-opacity duration-150 ${tone.iconColor} ${
+                        isActive ? 'opacity-100' : 'opacity-80 group-hover:opacity-100'
+                      }`}
+                    >
+                      <Icon className={`size-[18px] ${isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'}`} />
+                    </motion.span>
+                    <span
+                      className={`relative mt-1 block max-w-[54px] truncate text-[9px] leading-none tracking-[-0.01em] transition-colors duration-150 ${
+                        isActive
+                          ? `font-bold ${tone.activeText}`
+                          : 'font-medium text-slate-500 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:text-white'
+                      }`}
+                    >
+                      {rail}
+                    </span>
+                  </motion.button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </nav>
+      <div className="shrink-0 border-t border-slate-200/75 px-2 py-2.5 dark:border-white/10">
+        <motion.button
+          type="button"
+          title="Account profile"
+          whileTap={reduceMotion ? undefined : { scale: 0.9 }}
+          transition={reduceMotion ? { duration: 0 } : LIQUID_SPRING}
+          onClick={() => setIsProfileOpen(true)}
+          aria-label="Account profile"
+          className="group relative mx-auto flex h-[50px] w-full flex-col items-center justify-center rounded-2xl border border-transparent transition-[background-color,border-color,box-shadow] duration-150 hover:border-[#5E5CE6]/30 hover:bg-white/85 hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.95),0_4px_12px_-5px_rgba(94,92,230,0.3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:hover:border-[#8E8CFF]/35 dark:hover:bg-white/10 dark:hover:shadow-none"
+        >
+          <span className="grid size-6 place-items-center text-[#5E5CE6] opacity-85 transition-opacity duration-150 group-hover:opacity-100 dark:text-[#8E8CFF]">
+            <UserRound className="size-[18px] stroke-[1.95]" />
+          </span>
+          <span className="mt-1 block text-[9px] font-medium leading-none text-slate-500 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:text-white">
+            Profile
+          </span>
+        </motion.button>
+      </div>
+    </>
+  );
+
   return (
     <>
-      {/* Dim frosted backdrop behind the floating drawer */}
+      {/* Separate backdrop overlay behind the navigation drawer */}
       <div
         aria-hidden="true"
         onClick={closeSidebar}
-        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/20 backdrop-blur-[3px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/60 ${
+        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/20 backdrop-blur-[3px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/55 ${
           isSidebarOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
 
-      {/* Desktop floating dock rail — calm, minimal, architectural */}
-      <div className="relative z-30 hidden w-[72px] shrink-0 p-2 md:flex md:flex-col">
+      {/* Desktop collapsed rail — frosted Liquid Glass surface aligned directly under the 72px navbar cap */}
+      <div className="relative z-30 hidden w-[72px] shrink-0 md:block">
         <aside
-          ref={railRef}
           aria-label="Collapsed navigation rail"
           inert={isSidebarOpen}
-          className="flex h-full w-full flex-col items-center rounded-[22px] border border-white/80 bg-white/75 py-2.5 shadow-[0_12px_32px_-16px_rgba(15,23,42,0.18),inset_0_1px_0_rgba(255,255,255,0.95)] ring-1 ring-slate-200/70 backdrop-blur-2xl dark:border-white/10 dark:bg-[#0d1528]/80 dark:shadow-[0_16px_40px_-16px_rgba(0,0,0,0.75)] dark:ring-white/5"
+          className="flex h-full w-[72px] flex-col border-r border-slate-200/80 bg-white/85 shadow-[inset_-1px_0_0_rgba(255,255,255,0.75)] backdrop-blur-2xl dark:border-white/10 dark:bg-[#090f1d]/85 dark:shadow-none"
         >
-          <nav
-            aria-label="Compact primary navigation"
-            onScroll={hideRailTip}
-            onMouseLeave={hideRailTip}
-            className="scrollbar-thin flex w-full flex-1 flex-col items-center overflow-y-auto overflow-x-hidden px-1.5"
-          >
-            <div className="flex min-h-full w-full flex-1 flex-col justify-between gap-2 py-0.5">
-              {NAV_GROUPS.map((group, groupIndex) => (
-                <div
-                  key={group.label}
-                  className={`flex flex-1 flex-col items-center justify-evenly gap-1 ${
-                    groupIndex > 0 ? 'border-t border-slate-200/70 pt-2 dark:border-white/10' : ''
-                  }`}
-                >
-                  {group.items.map(item => {
-                    const Icon = item.icon;
-                    const active = isRouteActive(item.id);
-                    return (
-                      <motion.button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          hideRailTip();
-                          handleNavClick(item.id);
-                        }}
-                        onMouseEnter={e => showRailTip(e.currentTarget, item.shortLabel)}
-                        onMouseLeave={hideRailTip}
-                        onFocus={e => showRailTip(e.currentTarget, item.shortLabel)}
-                        onBlur={hideRailTip}
-                        whileTap={reduceMotion ? undefined : { scale: 0.9 }}
-                        transition={reduceMotion ? { duration: 0 } : SPRING}
-                        aria-label={item.label}
-                        aria-current={active ? 'page' : undefined}
-                        className="group relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="dock-active-glass"
-                            transition={reduceMotion ? { duration: 0 } : SPRING}
-                            aria-hidden="true"
-                            className={`pointer-events-none absolute inset-0 rounded-xl backdrop-blur-md ${item.activeIndicator}`}
-                          />
-                        )}
-                        {!active && (
-                          <span
-                            aria-hidden="true"
-                            className="pointer-events-none absolute inset-0 rounded-xl transition-colors duration-150 group-hover:bg-slate-900/5 dark:group-hover:bg-white/10"
-                          />
-                        )}
-                        <Icon
-                          className={`relative size-[19px] transition-[color,transform] duration-150 group-hover:scale-105 ${
-                            active
-                              ? `${item.iconActive} stroke-[2.2]`
-                              : `text-slate-500 stroke-[1.85] dark:text-slate-400 ${item.iconHover}`
-                          }`}
-                        />
-                      </motion.button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          </nav>
-
-          {/* Compact footer profile anchor */}
-          <div className="mt-2 w-full shrink-0 border-t border-slate-200/70 px-1.5 pt-2.5 dark:border-white/10">
-            <motion.button
-              type="button"
-              onClick={() => {
-                hideRailTip();
-                setIsProfileOpen(true);
-              }}
-              onMouseEnter={e => showRailTip(e.currentTarget, 'Profile')}
-              onMouseLeave={hideRailTip}
-              onFocus={e => showRailTip(e.currentTarget, 'Profile')}
-              onBlur={hideRailTip}
-              whileTap={reduceMotion ? undefined : { scale: 0.9 }}
-              transition={reduceMotion ? { duration: 0 } : SPRING}
-              aria-label="Account profile"
-              className="group relative mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-[#0A84FF] via-[#5E5CE6] to-[#AF52DE] text-[10.5px] font-bold tracking-tight text-white shadow-[0_4px_12px_-3px_rgba(94,92,230,0.5)] ring-2 ring-white/90 transition-transform duration-150 hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:ring-[#0d1528]"
-            >
-              {initials}
-            </motion.button>
-          </div>
+          {renderCollapsedRail()}
         </aside>
       </div>
 
-      {/* Unclipped fixed floating tooltip for collapsed dock rail */}
-      {hoveredTip && !isSidebarOpen && (
-        <div
-          role="tooltip"
-          style={{ top: hoveredTip.top, left: hoveredTip.left }}
-          className="pointer-events-none fixed z-50 hidden -translate-y-1/2 whitespace-nowrap rounded-lg border border-slate-200/90 bg-white/95 px-2.5 py-1 text-[11px] font-semibold text-slate-900 shadow-[0_10px_28px_-10px_rgba(15,23,42,0.28)] backdrop-blur-xl md:block dark:border-white/15 dark:bg-[#0f1b33]/95 dark:text-white dark:shadow-[0_14px_32px_-10px_rgba(0,0,0,0.8)]"
-        >
-          {hoveredTip.label}
-        </div>
-      )}
-
-      {/* Expandable floating frosted sheet drawer */}
+      {/* Unified expandable navigation drawer — frosted Liquid Glass slide */}
       <aside
         id="primary-sidebar-drawer"
         aria-label="Primary navigation drawer"
         aria-hidden={!isSidebarOpen}
         inert={!isSidebarOpen}
-        className={`fixed bottom-2 left-2 top-[72px] z-50 flex w-[calc(100vw-16px)] max-w-[292px] flex-col overflow-hidden rounded-[24px] border border-white/80 bg-white/95 shadow-[0_28px_70px_-20px_rgba(15,23,42,0.3)] ring-1 ring-slate-200/75 backdrop-blur-2xl transition-[transform,opacity] motion-reduce:transition-none dark:border-white/10 dark:bg-[#0b1325]/95 dark:shadow-[0_28px_72px_-16px_rgba(0,0,0,0.85)] dark:ring-white/5 ${
+        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200/85 bg-white/95 shadow-[0_24px_64px_-18px_rgba(15,23,42,0.24)] backdrop-blur-2xl transition-transform motion-reduce:transition-none dark:border-white/10 dark:bg-[#090f1d]/95 dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.82)] md:w-[276px] md:max-w-[276px] ${
           isSidebarOpen
-            ? 'translate-x-0 opacity-100 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
-            : 'pointer-events-none -translate-x-[calc(100%+16px)] opacity-0 duration-200 ease-[cubic-bezier(0.4,0,0.6,1)]'
+            ? 'translate-x-0 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            : 'pointer-events-none -translate-x-full duration-200 ease-[cubic-bezier(0.4,0,0.6,1)]'
         }`}
       >
-        {/* Drawer workspace summary header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/75 px-4 py-3 dark:border-white/10">
-          <div className="min-w-0">
-            <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
-              Active Space
-            </p>
-            <p className="mt-0.5 truncate text-[13px] font-bold tracking-tight text-slate-900 dark:text-white">
-              {activeWorkspace.name}
-            </p>
-          </div>
-          <span className="shrink-0 rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10px] font-bold tabular-nums text-indigo-700 ring-1 ring-inset ring-indigo-500/20 dark:bg-indigo-400/15 dark:text-indigo-300 dark:ring-indigo-400/25">
-            {workspaces.length} {workspaces.length === 1 ? 'space' : 'spaces'}
-          </span>
-        </div>
-
-        {/* Navigation groups filling vertical height cleanly */}
-        <nav aria-label="Primary navigation" className="scrollbar-thin flex flex-1 flex-col overflow-y-auto overflow-x-hidden px-3 py-3">
-          <div className="flex min-h-full flex-1 flex-col justify-between gap-3">
-            {NAV_GROUPS.map((group, groupIndex) => (
-              <div
-                key={group.label}
-                className={`flex flex-1 flex-col justify-evenly gap-0.5 ${
-                  groupIndex > 0 ? 'border-t border-slate-200/70 pt-3 dark:border-white/10' : ''
-                }`}
-              >
-                <p className="shrink-0 px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
-                  {group.label}
-                </p>
-                {group.items.map(item => {
-                  const Icon = item.icon;
-                  const active = isRouteActive(item.id);
-                  return (
-                    <motion.button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handleNavClick(item.id)}
-                      whileTap={reduceMotion ? undefined : { scale: 0.98 }}
-                      transition={reduceMotion ? { duration: 0 } : SPRING}
-                      aria-label={item.label}
-                      aria-current={active ? 'page' : undefined}
-                      className="group relative flex h-[44px] w-full shrink-0 items-center gap-3 rounded-xl px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
-                    >
-                      {active && (
-                        <motion.span
-                          layoutId="drawer-active-glass"
-                          transition={reduceMotion ? { duration: 0 } : SPRING}
-                          aria-hidden="true"
-                          className={`pointer-events-none absolute inset-0 rounded-xl backdrop-blur-md ${item.activeIndicator}`}
-                        />
-                      )}
-                      {!active && (
-                        <span
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-0 rounded-xl transition-colors duration-150 group-hover:bg-slate-900/5 dark:group-hover:bg-white/[0.06]"
-                        />
-                      )}
-                      <Icon
-                        className={`relative size-[18px] shrink-0 transition-colors duration-150 ${
-                          active
-                            ? `${item.iconActive} stroke-[2.2]`
-                            : `text-slate-500 stroke-[1.85] dark:text-slate-400 ${item.iconHover}`
-                        }`}
-                      />
-                      <div className="relative min-w-0 flex-1">
-                        <span
-                          className={`block truncate text-[13px] font-semibold leading-tight ${
-                            active ? item.activeText : 'text-slate-700 group-hover:text-slate-950 dark:text-slate-200 dark:group-hover:text-white'
-                          }`}
-                        >
-                          {item.label}
-                        </span>
-                        <span className="block truncate text-[10.5px] leading-tight text-slate-400 dark:text-slate-500">
-                          {item.description}
-                        </span>
-                      </div>
-                      <ChevronRight
-                        className={`relative h-3.5 w-3.5 shrink-0 transition-all duration-150 ${
-                          active
-                            ? `${item.iconActive} opacity-90`
-                            : 'text-slate-300 opacity-0 group-hover:translate-x-0.5 group-hover:text-slate-400 group-hover:opacity-100 dark:text-slate-600'
-                        }`}
-                      />
-                    </motion.button>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        </nav>
-
-        {/* Drawer account footer */}
-        <div className="shrink-0 border-t border-slate-200/75 p-3 dark:border-white/10">
-          <button
-            type="button"
-            onClick={() => {
-              setIsProfileOpen(true);
-              closeSidebar();
-            }}
-            aria-label="Account profile"
-            className="group flex w-full items-center gap-3 rounded-2xl border border-slate-200/75 bg-slate-50/80 px-3 py-2.5 text-left transition-[background-color,border-color] duration-150 hover:border-indigo-200 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:border-white/10 dark:bg-white/[0.04] dark:hover:border-indigo-400/30 dark:hover:bg-white/10"
-          >
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#0A84FF] via-[#5E5CE6] to-[#AF52DE] text-[11px] font-bold text-white shadow-[0_3px_10px_-2px_rgba(94,92,230,0.45)]">
-              {initials}
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[12.5px] font-bold text-slate-900 dark:text-white">{displayName}</p>
-              <p className="truncate text-[10.5px] text-slate-500 dark:text-slate-400">
-                {userEmail || 'Profile & preferences'}
-              </p>
-            </div>
-            <UserRound className="h-4 w-4 shrink-0 text-slate-400 transition-colors group-hover:text-indigo-600 dark:group-hover:text-indigo-400" />
-          </button>
-        </div>
+        {renderExpandedContent('drawer')}
       </aside>
 
       <ProfileModal isOpen={isProfileOpen} onClose={() => setIsProfileOpen(false)} />

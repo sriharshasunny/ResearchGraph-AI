@@ -110,8 +110,8 @@ export const Navbar: React.FC<NavbarProps> = ({ onLogout, isLoggingOut = false }
   return (
     <>
       <header className="sticky top-0 z-50 flex h-16 shrink-0 items-center border-b border-slate-200/75 bg-white/85 shadow-[inset_0_-1px_0_rgba(255,255,255,0.6),0_1px_2px_rgba(15,23,42,0.03)] backdrop-blur-2xl dark:border-white/[0.08] dark:bg-[#090f1d]/85 dark:shadow-[0_1px_0_rgba(255,255,255,0.03)]">
-        {/* Left rail-aligned toggle cap — cleanly centered above the floating dock rail */}
-        <div className="flex h-full shrink-0 items-center justify-center pl-2 sm:pl-3 md:w-[72px] md:px-0">
+        {/* Left rail-aligned toggle cap — forms a continuous hairline seam with the 72px desktop sidebar rail */}
+        <div className="flex h-full shrink-0 items-center justify-center pl-2 sm:pl-3 md:w-[72px] md:border-r md:border-slate-200/75 md:px-0 dark:md:border-white/[0.08]">
           <motion.button
             id="sidebar-toggle-button"
             type="button"
