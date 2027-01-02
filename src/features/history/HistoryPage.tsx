@@ -33,6 +33,7 @@ import {
   type WorkflowDeliverableItem,
   type WorkflowGapCandidate,
 } from '../../services/api';
+import { gapCitations } from '../gaps/gapCitations';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPEN_DELIVERABLE_STORAGE_KEY = 'researchgraph.openDeliverableId';
@@ -349,6 +350,8 @@ export const HistoryPage: React.FC = () => {
         gap_candidates?: WorkflowGapCandidate[];
         sections?: Array<{ title: string; content: string; citation_ids?: string[] }>;
         limitations?: string[];
+        authorized_scope?: { paper_ids?: string[] };
+        model_metadata?: { ranking?: string };
         scope_coverage?: { contributing_paper_count?: number; selected_paper_count?: number; evidence_item_count?: number };
         citations?: RagCitation[];
       }
@@ -359,6 +362,15 @@ export const HistoryPage: React.FC = () => {
     const fromPayload = Array.isArray(activePayload?.citations) ? activePayload.citations : [];
     return fromPayload.length > 0 ? fromPayload : activeDeliverable.citations || [];
   }, [activeDeliverable, activePayload]);
+
+  const activeCitationsById = useMemo(() => {
+    if (!activeDeliverable) return new Map<string, RagCitation>();
+    const scopedIds = activePayload?.authorized_scope?.paper_ids || activeDeliverable.scoped_paper_ids || [];
+    return gapCitations({
+      citations: activeCitations,
+      authorized_scope: { paper_ids: scopedIds },
+    });
+  }, [activeCitations, activeDeliverable, activePayload]);
 
   return (
     <div className="w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24">
@@ -793,28 +805,66 @@ export const HistoryPage: React.FC = () => {
                     Evidence items: {activePayload.scope_coverage.evidence_item_count}
                   </span>
                 )}
+                {typeof activePayload?.model_metadata?.ranking === 'string' && (
+                  <span className="rounded-lg border border-slate-200 px-2.5 py-1 dark:border-white/10">
+                    Ranking: {activePayload.model_metadata.ranking === 'gemini' ? 'Gemini (consented)' : 'Local'}
+                  </span>
+                )}
               </div>
 
               {Array.isArray(activePayload?.gap_candidates) && activePayload.gap_candidates.length > 0 && (
                 <div className="space-y-2.5">
                   <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Findings &amp; Classifications</h3>
-                  {activePayload.gap_candidates.map(gap => (
-                    <div key={gap.gap_id} className="rounded-xl border border-slate-200 p-3.5 space-y-1.5 dark:border-white/10">
-                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                        <span className="rounded-full bg-blue-500/10 px-2 py-0.5 font-bold text-blue-700 dark:text-blue-300">
-                          {gap.gap_status.replace(/_/g, ' ')}
-                        </span>
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 font-semibold uppercase text-slate-600 dark:bg-white/10 dark:text-slate-300">
-                          Strength: {gap.evidence_strength}
-                        </span>
+                  {activePayload.gap_candidates.map(gap => {
+                    const independentPapers = Array.isArray(gap.supporting_papers) ? gap.supporting_papers.length : 0;
+                    const passageCount = Array.isArray(gap.citation_ids) ? gap.citation_ids.length : 0;
+                    return (
+                      <div key={gap.gap_id} className="rounded-xl border border-slate-200 p-3.5 space-y-1.5 dark:border-white/10">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          <span className="rounded-full bg-blue-500/10 px-2 py-0.5 font-bold text-blue-700 dark:text-blue-300">
+                            {gap.gap_status.replace(/_/g, ' ')}
+                          </span>
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-semibold uppercase text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                            Strength: {gap.evidence_strength}
+                          </span>
+                          {passageCount > 0 && (
+                            <span className="text-slate-400">
+                              {passageCount} passage{passageCount === 1 ? '' : 's'} · {independentPapers} independent paper{independentPapers === 1 ? '' : 's'}
+                            </span>
+                          )}
+                        </div>
+                        <p className="font-bold text-slate-900 dark:text-white">{gap.title}</p>
+                        <p className="leading-relaxed text-slate-600 dark:text-slate-300">{gap.description}</p>
+                        {gap.citation_ids?.length > 0 && (
+                          <div className="space-y-1 pt-1">
+                            {gap.citation_ids.map((cid, idx) => {
+                              const cit = activeCitationsById.get(cid);
+                              const aligned = Boolean(
+                                cit &&
+                                gap.supporting_papers?.includes(cit.paper_id) &&
+                                (!Array.isArray(gap.supporting_passages) || gap.supporting_passages[idx] === cit.supporting_passage),
+                              );
+                              if (!aligned || !cit) {
+                                return (
+                                  <p key={cid} className="text-[10.5px] text-amber-700 dark:text-amber-300">
+                                    [{cid}] Citation could not be verified against stored source passages.
+                                  </p>
+                                );
+                              }
+                              return (
+                                <p key={cid} className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                                  [{cid}] {cit.title}{cit.year ? ` (${cit.year})` : ''}
+                                  {cit.page != null ? ` · Page ${cit.page}` : ''}
+                                  {cit.section ? ` · ${cit.section}` : ''}
+                                  {` · Passage ${cit.chunk_id}`}
+                                </p>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                      <p className="font-bold text-slate-900 dark:text-white">{gap.title}</p>
-                      <p className="leading-relaxed text-slate-600 dark:text-slate-300">{gap.description}</p>
-                      {gap.citation_ids?.length > 0 && (
-                        <p className="text-[10.5px] text-slate-400">Citations: {gap.citation_ids.join(', ')}</p>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -824,7 +874,9 @@ export const HistoryPage: React.FC = () => {
                   {activeCitations.map(cit => (
                     <div key={`${cit.paper_id}-${cit.chunk_id}-${cit.index}`} className="rounded-xl border border-blue-100 bg-blue-50/50 p-3 space-y-1 dark:border-blue-900/60 dark:bg-blue-950/30">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-bold text-blue-800 dark:text-blue-300">[S{cit.index}] {cit.title}</span>
+                        <span className="font-bold text-blue-800 dark:text-blue-300">
+                          [S{cit.index}] {cit.title}{cit.year ? ` (${cit.year})` : ''}
+                        </span>
                         <div className="flex items-center gap-2 text-[10.5px]">
                           <button
                             type="button"
@@ -849,7 +901,10 @@ export const HistoryPage: React.FC = () => {
                           )}
                         </div>
                       </div>
-                      <p className="leading-relaxed text-slate-700 dark:text-slate-200">&ldquo;{cit.supporting_passage}&rdquo;</p>
+                      <p className="break-all text-[10.5px] text-slate-500 dark:text-slate-400">
+                        {cit.page != null && `Page ${cit.page} · `}{cit.section && `${cit.section} · `}Passage {cit.chunk_id}
+                      </p>
+                      <p className="whitespace-pre-wrap break-words leading-relaxed text-slate-700 dark:text-slate-200">&ldquo;{cit.supporting_passage}&rdquo;</p>
                     </div>
                   ))}
                 </div>

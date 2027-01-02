@@ -10,11 +10,11 @@ import {
   listWorkflowDeliverables,
   runResearchWorkflow,
   saveWorkflowDeliverable,
-  type RagCitation,
   type ResearchWorkflowResponse,
   type WorkflowDeliverableItem,
   type WorkflowGapCandidate,
 } from '../../services/api';
+import { gapCitations } from './gapCitations';
 
 const OPEN_DELIVERABLE_STORAGE_KEY = 'researchgraph.openDeliverableId';
 
@@ -28,6 +28,10 @@ const STATUS_BADGE_MAP: Record<WorkflowGapCandidate['gap_status'], { label: stri
   corpus_observed_underexplored_combination: {
     label: 'Corpus-Observed Underexplored Combination',
     badgeClass: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
+  },
+  cross_domain_research_hypothesis: {
+    label: 'Cross-Domain Research Hypothesis',
+    badgeClass: 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800/60',
   },
   requires_external_literature_validation: {
     label: 'Requires External Literature Validation',
@@ -52,7 +56,7 @@ export const ResearchGapsPage: React.FC = () => {
 
   const [topicInput, setTopicInput] = useState('Open research problems, empirical limitations, and dataset coverage asymmetries');
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
-  const [filterStrength, setFilterStrength] = useState<'all' | 'strong' | 'moderate' | 'limited'>('all');
+  const [filterStrength, setFilterStrength] = useState<'all' | 'strong' | 'moderate' | 'limited' | 'insufficient'>('all');
   const [filterStatus, setFilterStatus] = useState<'all' | WorkflowGapCandidate['gap_status']>('all');
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -75,7 +79,7 @@ export const ResearchGapsPage: React.FC = () => {
     return (valid.length > 0 ? valid : activeWorkspacePapers.map(p => p.id)).filter(id => !id.startsWith('upload-'));
   }, [activeWorkspacePapers, selectedPaperIds]);
 
-  const executeGapAnalysis = useCallback(async (overrideTopic?: string) => {
+  const executeGapAnalysis = useCallback(async (allowExternal = false, overrideTopic?: string) => {
     const query = (overrideTopic ?? topicInput).trim() || 'Identify author-reported limitations and corpus-observed open research directions';
     setIsAnalyzing(true);
     setAnalysisError(null);
@@ -87,6 +91,7 @@ export const ResearchGapsPage: React.FC = () => {
         question: query,
         workspace_id: backendWsId,
         paper_ids: targetPaperIds,
+        allow_external_gap_ranking: allowExternal,
         detail_level: 'standard',
         save_deliverable: Boolean(backendWsId),
         deliverable_title: `Gap Analysis: ${query.slice(0, 80)}`,
@@ -182,13 +187,7 @@ export const ResearchGapsPage: React.FC = () => {
     };
   }, [setActiveWorkspaceId]);
 
-  const citationsById = useMemo(() => {
-    const map = new Map<string, RagCitation>();
-    for (const c of workflowResult?.citations || []) {
-      map.set(`S${c.index}`, c);
-    }
-    return map;
-  }, [workflowResult]);
+  const citationsById = useMemo(() => gapCitations(workflowResult), [workflowResult]);
 
   const visibleCandidates = useMemo(() => {
     return (workflowResult?.gap_candidates || []).filter(c => {
@@ -342,7 +341,7 @@ export const ResearchGapsPage: React.FC = () => {
                     type="button"
                     onClick={() => {
                       const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
-                      if (restored && Array.isArray(restored.gap_candidates)) {
+                      if (restored && Array.isArray(restored.gap_candidates) && (!backendWsId || deliv.workspace_id === backendWsId)) {
                         setWorkflowResult({
                           ...restored,
                           citations: Array.isArray(restored.citations) && restored.citations.length > 0 ? restored.citations : deliv.citations,
@@ -372,9 +371,12 @@ export const ResearchGapsPage: React.FC = () => {
           <form
             onSubmit={e => {
               e.preventDefault();
-              void executeGapAnalysis();
+              const consent = e.currentTarget.elements.namedItem('externalRanking') as HTMLInputElement | null;
+              const approved = Boolean(consent?.checked);
+              if (consent) consent.checked = false;
+              void executeGapAnalysis(approved);
             }}
-            className="flex flex-col sm:flex-row gap-2.5"
+            className="flex flex-col sm:flex-row sm:flex-wrap gap-2.5"
           >
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -394,6 +396,17 @@ export const ResearchGapsPage: React.FC = () => {
               {isAnalyzing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
               <span>{isAnalyzing ? 'Analyzing Corpus...' : `Analyze ${targetPaperIds.length} Paper(s)`}</span>
             </button>
+            <label className="flex w-full items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <input
+                key={JSON.stringify([backendWsId, targetPaperIds, topicInput])}
+                type="checkbox"
+                name="externalRanking"
+                autoComplete="off"
+                disabled={isAnalyzing}
+              />
+              Allow Gemini to receive my question and findings, including private paper excerpts, for this run only.
+              Leave unchecked for local ranking.
+            </label>
           </form>
 
           {activeWorkspacePapers.length > 0 && (
@@ -438,6 +451,9 @@ export const ResearchGapsPage: React.FC = () => {
               <span className="text-slate-500 dark:text-slate-400">
                 · Contributing papers: {workflowResult.scope_coverage.contributing_paper_count}/{workflowResult.scope_coverage.selected_paper_count}
                 {' · '}Evidence items: {workflowResult.scope_coverage.evidence_item_count}
+                {typeof workflowResult.model_metadata?.ranking === 'string' && (
+                  <> · Ranking: {workflowResult.model_metadata.ranking === 'gemini' ? 'Gemini (consented)' : 'Local'}</>
+                )}
               </span>
             </div>
 
@@ -452,6 +468,7 @@ export const ResearchGapsPage: React.FC = () => {
                 <option value="author_reported_open_problem">Author-Reported Open Problem</option>
                 <option value="corpus_observed_underexplored_combination">Corpus-Observed Asymmetry</option>
                 <option value="requires_external_literature_validation">Requires External Validation</option>
+                <option value="cross_domain_research_hypothesis">Cross-Domain Research Hypothesis</option>
                 <option value="insufficient_corpus_evidence">Insufficient Evidence</option>
               </select>
 
@@ -465,6 +482,7 @@ export const ResearchGapsPage: React.FC = () => {
                 <option value="strong">Strong evidence</option>
                 <option value="moderate">Moderate evidence</option>
                 <option value="limited">Limited evidence</option>
+                <option value="insufficient">Insufficient evidence</option>
               </select>
             </div>
           </div>
@@ -554,13 +572,25 @@ export const ResearchGapsPage: React.FC = () => {
                       {gap.citation_ids.length > 0 && (
                         <div className="space-y-2">
                           <span className="block text-[10px] font-bold uppercase text-slate-400">Supporting Citations &amp; Passages</span>
-                          {gap.citation_ids.map(cid => {
+                          {gap.citation_ids.map((cid, index) => {
                             const cit = citationsById.get(cid);
-                            if (!cit) return null;
+                            if (
+                              !cit ||
+                              !gap.supporting_papers?.includes(cit.paper_id) ||
+                              gap.supporting_passages?.[index] !== cit.supporting_passage
+                            ) {
+                              return (
+                                <p key={cid} className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+                                  [{cid}] Evidence could not be verified. Rerun the analysis.
+                                </p>
+                              );
+                            }
                             return (
                               <div key={cid} className="rounded-xl border border-blue-100 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/30 p-3 space-y-1">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="font-bold text-blue-800 dark:text-blue-300">[{cid}] {cit.title}</span>
+                                  <span className="font-bold text-blue-800 dark:text-blue-300">
+                                    [{cid}] {cit.title}{cit.year ? ` (${cit.year})` : ''}
+                                  </span>
                                   <div className="flex items-center gap-2 text-[10.5px]">
                                     <button
                                       type="button"
@@ -579,7 +609,10 @@ export const ResearchGapsPage: React.FC = () => {
                                     )}
                                   </div>
                                 </div>
-                                <p className="text-slate-700 dark:text-slate-200 leading-relaxed">&ldquo;{cit.supporting_passage}&rdquo;</p>
+                                <p className="break-all text-xs text-slate-500 dark:text-slate-400">
+                                  {cit.page != null && `Page ${cit.page} · `}{cit.section && `${cit.section} · `}Passage {cit.chunk_id}
+                                </p>
+                                <p className="whitespace-pre-wrap break-words text-slate-700 dark:text-slate-200 leading-relaxed">&ldquo;{cit.supporting_passage}&rdquo;</p>
                               </div>
                             );
                           })}

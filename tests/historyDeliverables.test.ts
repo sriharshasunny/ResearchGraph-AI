@@ -43,4 +43,21 @@ test('api.ts exposes workflow_execution_id on workflow responses and deliverable
   const src = readRepoFile('src/services/api.ts');
   assert.ok(src.includes('workflow_execution_id?: string | null;'));
   assert.ok(src.includes('evidence_ledger?: Array<Record<string, unknown>>;'));
+  assert.ok(src.includes('allow_external_gap_ranking?: boolean;'));
+  assert.ok(src.includes("'cross_domain_research_hypothesis'"));
+});
+
+test('HistoryPage and ResearchGapsPage enforce gapCitations verification and local-by-default ranking', () => {
+  const history = readRepoFile('src/features/history/HistoryPage.tsx');
+  assert.ok(history.includes("import { gapCitations } from '../gaps/gapCitations';"));
+  assert.ok(history.includes('independent paper'));
+  assert.ok(history.includes('Ranking:'));
+  assert.ok(history.includes('Passage {cit.chunk_id}'));
+
+  const gaps = readRepoFile('src/features/gaps/ResearchGapsPage.tsx');
+  assert.ok(gaps.includes("import { gapCitations } from './gapCitations';"));
+  assert.ok(gaps.includes('allow_external_gap_ranking: allowExternal'));
+  assert.ok(gaps.includes('Leave unchecked for local ranking.'));
+  assert.ok(gaps.includes('Evidence could not be verified. Rerun the analysis.'));
+  assert.ok(gaps.includes('Passage {cit.chunk_id}'));
 });
