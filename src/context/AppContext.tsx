@@ -28,6 +28,7 @@ import {
   getWorkspaceOrganizer as apiGetWorkspaceOrganizer,
   ingestPaper as apiIngestPaper,
   listOwnedPapers,
+  getPaperIngestionStatus,
   listWorkspaceChatMessages as apiListWorkspaceChatMessages,
   listWorkspacePaperIds,
   listWorkspaces,
@@ -334,6 +335,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const organizerAbortRef = useRef<AbortController | null>(null);
   const organizerWorkspaceIdRef = useRef<string | null>(null);
   const activeWorkspaceIdRef = useRef<string>(DEFAULT_LOCAL_WORKSPACE_ID);
+  const remoteRefreshSequenceRef = useRef(0);
+  const paperStatusVersionsRef = useRef(new Map<string, number>());
 
   const clearWorkspaceMutationError = useCallback(() => setWorkspaceMutationError(null), []);
 
@@ -565,6 +568,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const refreshRemoteWorkspaces = useCallback(async () => {
     if (!activeUserId) return;
+    const refreshSequence = ++remoteRefreshSequenceRef.current;
+    const statusVersionsAtStart = new Map(paperStatusVersionsRef.current);
     setWorkspaceSyncLoading(true);
     setWorkspaceSyncError(null);
     try {
@@ -572,13 +577,34 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         listWorkspaces(),
         listOwnedPapers(),
       ]);
-      const remotePapers = (papersResult.papers || []).map(toFrontendPaper);
+      const statusRefreshSucceeded = new Set<string>();
+      const remotePapers = await Promise.all((papersResult.papers || []).map(async (item) => {
+        const paper = toFrontendPaper(item);
+        try {
+          const status = await getPaperIngestionStatus(item.id);
+          statusRefreshSucceeded.add(item.id);
+          return {
+            ...paper,
+            ingestionStatus: status.status,
+            processingStatus: status.processing_status ?? (
+              status.status === 'ready' ? 'indexed' : status.status === 'failed' ? 'failed' :
+                ['metadata_available', 'downloading', 'extracting', 'indexing'].includes(status.status) ? 'processing' : undefined
+            ),
+            vectorReady: Boolean(status.vector_ready),
+            graphReady: Boolean(status.graph_ready),
+          };
+        } catch {
+          return paper;
+        }
+      }));
       const remoteWsEntries = await Promise.all(
         (wsResult.workspaces || []).map(async (ws) => {
           const idsRes = await listWorkspacePaperIds(ws.id);
           return mapWorkspaceSummary(ws, idsRes.paper_ids || []);
         }),
       );
+
+      if (refreshSequence !== remoteRefreshSequenceRef.current) return;
 
       // Idempotent, owner-scoped legacy scratchpad migration to primary cloud workspace only
       if (remoteWsEntries.length > 0) {
@@ -598,7 +624,20 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const mergedPaperMap = new Map(prev.allPapers.map((p) => [p.id, p]));
         for (const rp of remotePapers) {
           const existing = mergedPaperMap.get(rp.id);
-          mergedPaperMap.set(rp.id, existing ? { ...existing, ...rp } : rp);
+          const statusChangedSinceRequest = (paperStatusVersionsRef.current.get(rp.id) || 0) !==
+            (statusVersionsAtStart.get(rp.id) || 0);
+          mergedPaperMap.set(rp.id, existing
+            ? (() => {
+              const merged = { ...existing, ...rp };
+              if (statusChangedSinceRequest || !statusRefreshSucceeded.has(rp.id)) {
+                merged.ingestionStatus = existing.ingestionStatus;
+                merged.processingStatus = existing.processingStatus;
+                merged.vectorReady = existing.vectorReady;
+                merged.graphReady = existing.graphReady;
+              }
+              return merged;
+            })()
+            : rp);
         }
         const savedSet = new Set(prev.savedPaperIds);
         for (const rp of remotePapers) savedSet.add(rp.id);
@@ -1431,6 +1470,9 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const updatePapersMetadataLocal = useCallback((updates: Array<{ id: string } & Partial<Paper>>) => {
     if (!updates.length) return;
     const byId = new Map(updates.map((u) => [u.id, u]));
+    for (const update of updates) {
+      paperStatusVersionsRef.current.set(update.id, (paperStatusVersionsRef.current.get(update.id) || 0) + 1);
+    }
     updateWorkspace((prev) => ({
       ...prev,
       allPapers: prev.allPapers.map((paper) => {
