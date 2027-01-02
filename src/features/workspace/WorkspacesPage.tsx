@@ -2287,28 +2287,47 @@ export const WorkspacesPage: React.FC = () => {
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"><div className="h-full rounded-full bg-gradient-to-r from-blue-600 to-emerald-500 transition-all duration-300" style={{ width: `${workspaceStats.progressPct}%` }} /></div>
                   </div>
                 </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <div className="scrollbar-thin flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto pb-0.5">
                   <button
                     type="button"
+                    title="Upload / Add Papers"
+                    aria-label="Upload / Add Papers"
                     onClick={() => {
                       setTargetUploadFolderId(activeFolderFilter !== '__all__' && activeFolderFilter !== '__unfiled__' ? activeFolderFilter : '');
                       setAddTab('upload');
                       setIsAddModalOpen(true);
                     }}
-                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-blue-600 px-2.5 text-[10px] font-bold text-white shadow-xs transition hover:bg-blue-700"
-                  ><Upload className="h-3 w-3" />Upload / Add Papers</button>
-                  <button type="button" disabled={activeWorkspacePapers.length < 2 && selectedIds.length < 2} onClick={handleComparePapersFromWorkspace} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50"><GitCompare className="h-3 w-3" />Compare {selectedIds.length >= 2 ? `(${selectedIds.length})` : ''}</button>
-                  <button type="button" onClick={() => setActivePage('graph')} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50"><Network className="h-3 w-3" />Project Graph</button>
-                  <button type="button" onClick={() => setActivePage('literature')} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-purple-200 bg-purple-50 px-2 text-[10px] font-semibold text-purple-800 hover:bg-purple-100 dark:border-purple-800/60 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50"><BookOpen className="h-3 w-3" />Lit Review</button>
+                    className="inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-blue-600 px-2 text-[10px] font-bold text-white shadow-xs transition hover:bg-blue-700"
+                  ><Upload className="h-3 w-3 shrink-0" />Add Papers</button>
+                  <button
+                    type="button"
+                    title="Compare papers"
+                    disabled={activeWorkspacePapers.length < 2 && selectedIds.length < 2}
+                    onClick={handleComparePapersFromWorkspace}
+                    className="inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-amber-200 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-900/50"
+                  ><GitCompare className="h-3 w-3 shrink-0" />Compare{selectedIds.length >= 2 ? ` (${selectedIds.length})` : ''}</button>
+                  <button
+                    type="button"
+                    title="Open project knowledge graph"
+                    onClick={() => setActivePage('graph')}
+                    className="inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+                  ><Network className="h-3 w-3 shrink-0" />Project Graph</button>
+                  <button
+                    type="button"
+                    title="Open literature review"
+                    onClick={() => setActivePage('literature')}
+                    className="inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-purple-200 bg-purple-50 px-2 text-[10px] font-semibold text-purple-800 hover:bg-purple-100 dark:border-purple-800/60 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50"
+                  ><BookOpen className="h-3 w-3 shrink-0" />Lit Review</button>
                   <button
                     type="button"
                     disabled={!isCloudSyncedWorkspace || activeWorkspacePapers.length === 0 || batchRepairLoading}
                     onClick={() => void handlePreviewWorkspaceMetadataRepair()}
                     title="Review and repair workspace bibliographic metadata using exact DOI lookup"
-                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-sky-200 bg-sky-50 px-2 text-[10px] font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-900/50"
+                    aria-label="Review Metadata"
+                    className="inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-sky-200 bg-sky-50 px-2 text-[10px] font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-900/50"
                   >
-                    {batchRepairLoading ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                    Review Metadata
+                    {batchRepairLoading ? <LoaderCircle className="h-3 w-3 shrink-0 animate-spin" /> : <RefreshCw className="h-3 w-3 shrink-0" />}
+                    Metadata
                   </button>
                 </div>
               </div>
