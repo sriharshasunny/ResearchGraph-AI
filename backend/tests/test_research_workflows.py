@@ -184,12 +184,14 @@ def test_research_gap_analysis_prevents_global_novelty_and_rejects_uncited_llm_g
                 },
             ]
         })
-        with patch.object(pipeline.GeminiProvider, "complete", return_value=fake_llm_json):
+        with patch.object(pipeline.GeminiProvider, "complete", return_value=fake_llm_json) as rank:
             wf = research_workflows.run_research_workflow(
                 research_workflow_eval.WF_EVAL_OWNER,
-                research_workflows.WorkflowRequest(workflow_type="research_gap_analysis", question="Open gaps in Clinical QA"),
+                research_workflows.WorkflowRequest(workflow_type="research_gap_analysis", question="Open gaps in Clinical QA",
+                                                   allow_external_gap_ranking=True),
                 [research_workflow_eval.WF_PAPER_1, research_workflow_eval.WF_PAPER_2],
             )
+            rank.assert_called_once()
 
     assert len(wf.gap_candidates) == 1  # S99 candidate rejected cleanly
     assert wf.gap_candidates[0].verified_global_novelty is False

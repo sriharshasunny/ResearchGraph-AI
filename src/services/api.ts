@@ -1177,6 +1177,7 @@ export interface WorkflowGapCandidate {
   gap_status:
     | 'author_reported_open_problem'
     | 'corpus_observed_underexplored_combination'
+    | 'cross_domain_research_hypothesis'
     | 'requires_external_literature_validation'
     | 'insufficient_corpus_evidence';
   verified_global_novelty: boolean;
@@ -1258,6 +1259,7 @@ export const runResearchWorkflow = (
     workspace_id?: string;
     paper_ids?: string[];
     focus_areas?: string[];
+    allow_external_gap_ranking?: boolean;
     detail_level?: 'concise' | 'standard' | 'comprehensive';
     save_deliverable?: boolean;
     deliverable_title?: string;
