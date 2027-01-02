@@ -10,9 +10,9 @@ from pathlib import Path as FsPath
 import logging
 import os
 import time
-from typing import Any, Literal, NoReturn, Sequence
+from typing import Annotated, Any, Literal, NoReturn, Sequence
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Path, Query, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Path, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -650,12 +650,36 @@ app.add_middleware(
     allow_origins=list(load_settings().cors_origins),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-ResearchGraph-Private-AI-Consent"],
     expose_headers=["X-Request-ID", "Retry-After"],
 )
 
 
+PrivateAiConsentHeader = Annotated[str | None, Header(alias="X-ResearchGraph-Private-AI-Consent")]
+
+
+def _require_private_ai_consent(consented: bool) -> None:
+    if not consented:
+        raise HTTPException(status_code=403, detail="Explicit Gemini consent is required for private documents.")
+
+
+def _check_paper_ai_consent(caller: AuthenticatedCaller, paper_ids: Sequence[str], consented: bool) -> None:
+    if consented:
+        return
+    # Private asset ingestion publishes only under canonical UUIDs.
+    for paper_id in dict.fromkeys(paper_ids):
+        if not is_valid_uuid(paper_id):
+            continue
+        try:
+            paper = get_owned_paper(caller, paper_id)
+        except PaperIdentityError as exc:
+            _raise_identity_http_error(exc)
+        if paper is None or paper.access_type == "private_upload":
+            _require_private_ai_consent(False)
+
+
 class IngestRequest(BaseModel):
+    allow_private_ai: bool = Field(default=False, strict=True)
     paper_id: str = Field(min_length=1, max_length=500)
     preferred_source_url: str | None = Field(default=None, max_length=1000)
 
@@ -681,6 +705,7 @@ class IngestRequest(BaseModel):
 
 
 class RagRequest(BaseModel):
+    allow_private_ai: bool = Field(default=False, strict=True)
     question: str = Field(min_length=3, max_length=4000)
     paper_ids: list[str] = Field(default_factory=list, max_length=50)
     workspace_id: str | None = Field(default=None, max_length=100)
@@ -735,6 +760,7 @@ class ResearchMessageCreateRequest(BaseModel):
 
 
 class ResearchAskRequest(BaseModel):
+    allow_private_ai: bool = Field(default=False, strict=True)
     question: str = Field(min_length=3, max_length=4000)
 
 
@@ -759,6 +785,7 @@ class ActivityEventCreateRequest(BaseModel):
 
 
 class CompareRequest(BaseModel):
+    allow_private_ai: bool = Field(default=False, strict=True)
     paper_ids: list[str] = Field(default_factory=list, max_length=10)
     workspace_id: str | None = Field(default=None, max_length=100)
     focus_question: str | None = Field(default=None, max_length=1000)
@@ -771,6 +798,7 @@ class CompareRequest(BaseModel):
 
 
 class LiteratureReviewRequest(BaseModel):
+    allow_private_ai: bool = Field(default=False, strict=True)
     paper_ids: list[str] = Field(default_factory=list, max_length=50)
     workspace_id: str | None = Field(default=None, max_length=100)
     topic: str = Field(default="", max_length=500)
@@ -969,8 +997,9 @@ def _derive_processing_status(
         raw_status == "metadata_available" and bool((ingestion_record or {}).get("job_id"))
     ):
         return "processing"
-    if asset is not None:
+    if asset is not None and asset.processing_status != "indexed":
         return asset.processing_status
+    # Asset rows record past publication. Only runtime state proves current readiness.
     return "uploaded"
 
 
@@ -986,6 +1015,11 @@ def _enqueue_private_asset_ingestion(
     force_rebuild: bool = False,
 ) -> dict[str, Any]:
     """Claim durable ingestion lease and queue private Storage PDF processing through ingest_paper."""
+    def validate_asset() -> None:
+        current = get_latest_paper_asset(caller, paper_uuid)
+        if current is None or current.asset_id != asset.asset_id:
+            raise HTTPException(status_code=409, detail="The private PDF changed. Refresh the paper before retrying.")
+
     try:
         record, should_enqueue = claim_ingestion_status(
             caller.user_id,
@@ -993,6 +1027,7 @@ def _enqueue_private_asset_ingestion(
             provider_metadata=worker_metadata,
             legacy_keys=legacy_keys,
             force_reclaim=force_reclaim,
+            validate_claim=validate_asset,
         )
     except PipelineError as exc:
         if isinstance(exc, IngestionAliasConflictError):
@@ -1668,6 +1703,7 @@ def ingest(
     private_fetcher = None
     asset_callback = None
     if worker_metadata.get("access_type") == "private_upload":
+        _require_private_ai_consent(request.allow_private_ai)
         try:
             latest_asset = get_latest_paper_asset(caller, paper_uuid)
         except PaperIdentityError as exc:
@@ -1977,9 +2013,11 @@ async def workspace_papers_upload(
     title_confirmed: str | None = Form(default=None),
     authors_confirmed: str | None = Form(default=None),
     year_confirmed: str | None = Form(default=None),
+    private_ai_consent: PrivateAiConsentHeader = None,
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     """Authenticate caller, validate PDF, upload to private Storage, record asset, and enqueue ingestion."""
+    _require_private_ai_consent(private_ai_consent == "allow-once")
     _enforce_user_rate_limit(caller, "upload")
     try:
         ws = get_owned_workspace(caller, workspace_id)
@@ -2254,9 +2292,11 @@ def workspace_paper_retry_ingestion(
     background_tasks: BackgroundTasks,
     workspace_id: str = Path(..., min_length=1, max_length=100),
     paper_id: str = Path(..., min_length=1, max_length=500),
+    private_ai_consent: PrivateAiConsentHeader = None,
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     """Retry ingestion for an authorized private PDF asset without duplicating paper identity."""
+    _require_private_ai_consent(private_ai_consent == "allow-once")
     _enforce_user_rate_limit(caller, "heavy")
     try:
         ws = get_owned_workspace(caller, workspace_id)
@@ -2577,21 +2617,37 @@ def workspace_paper_asset_delete(
         ws_paper_ids = set(list_workspace_paper_uuids(caller, ws.workspace_id))
         if normalize_uuid(resolved_paper_id) not in ws_paper_ids:
             raise HTTPException(status_code=404, detail="Paper is not attached to this workspace.")
-        deleted = delete_paper_asset_record(caller, resolved_paper_id, asset_id)
-        remaining_assets = list_paper_assets(caller, resolved_paper_id)
-        purge_result: dict[str, Any] | None = None
-        if not remaining_assets:
-            stored_paper = get_owned_paper(caller, resolved_paper_id)
-            if stored_paper is not None and stored_paper.access_type == "private_upload":
-                try:
-                    purge_result = purge_paper_index_data(caller.user_id, str(stored_paper.paper_id))
-                except PipelineError:
-                    purge_result = {"vector_purged": False, "graph_purged": False}
+        current = get_ingestion_status(caller.user_id, resolved_paper_id)
+        if _derive_processing_status(current) == "processing":
+            raise HTTPException(status_code=409, detail="Wait for indexing to finish before deleting the PDF.")
+        remaining_assets = 0
+
+        def validate_exact_asset() -> None:
+            nonlocal remaining_assets
+            assets = list_paper_assets(caller, resolved_paper_id)
+            if not any(str(asset.asset_id) == asset_id for asset in assets):
+                raise HTTPException(status_code=404, detail="Paper asset not found.")
+            remaining_assets = len(assets) - 1
+
+        def delete_exact_asset() -> None:
+            delete_paper_asset_record(caller, resolved_paper_id, asset_id)
+
+        try:
+            # Purge before removing the asset, even when earlier versions remain.
+            purge_paper_index_data(
+                caller.user_id, resolved_paper_id,
+                delete_asset=delete_exact_asset, validate_asset=validate_exact_asset,
+            )
+        except PipelineError as exc:
+            status = 409 if "active ingestion lease" in str(exc) else 503
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
         return {
             "deleted": True,
-            "asset_id": str(deleted.asset_id),
-            "paper_id": str(deleted.paper_id),
-            "index_purged": bool(purge_result),
+            "asset_id": asset_id,
+            "paper_id": resolved_paper_id,
+            "remaining_assets": remaining_assets,
+            "index_purged": True,
         }
     except HTTPException:
         raise
@@ -2921,6 +2977,7 @@ def paper_chunks(
 
 
 class PaperSummaryRequest(BaseModel):
+    allow_private_ai: bool = Field(default=False, strict=True)
     mode: Literal["simple", "expert"] = "simple"
 
 
@@ -2933,6 +2990,7 @@ def paper_grounded_summary(
     _enforce_user_rate_limit(caller, "query")
     cleaned_paper_id = _clean_text(paper_id, "paper_id", min_len=1, max_len=500)
     resolved_id = _resolve_single_paper_for_caller(caller, cleaned_paper_id)
+    _check_paper_ai_consent(caller, [resolved_id], request is not None and request.allow_private_ai)
     try:
         selected_mode = request.mode if request is not None else "simple"
         return summarize_paper_grounded(caller.user_id, resolved_id, mode=selected_mode)
@@ -2943,11 +3001,13 @@ def paper_grounded_summary(
 @app.post("/api/papers/{paper_id:path}/graph/rebuild")
 def paper_graph_rebuild(
     paper_id: str = Path(..., min_length=1, max_length=500),
+    private_ai_consent: PrivateAiConsentHeader = None,
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     _enforce_user_rate_limit(caller, "heavy")
     cleaned_paper_id = _clean_text(paper_id, "paper_id", min_len=1, max_len=500)
     resolved_id = _resolve_single_paper_for_caller(caller, cleaned_paper_id)
+    _check_paper_ai_consent(caller, [resolved_id], private_ai_consent == "allow-once")
     try:
         return rebuild_graph_from_published_chunks(caller.user_id, resolved_id)
     except PipelineError as exc:
@@ -3119,8 +3179,8 @@ def research_sessions_create(request: ResearchSessionCreateRequest, caller: Auth
         if not get_owned_workspace(caller, request.workspace_id): raise HTTPException(status_code=404, detail="Workspace not found.")
     elif request.scope_mode == "selected":
         if not request.scoped_paper_ids: raise HTTPException(status_code=422, detail="Select at least one paper.")
-        resolved = _resolve_scope_paper_ids_for_caller(caller, paper_ids=request.scoped_paper_ids)
-        if len(resolved) != len(set(request.scoped_paper_ids)): raise HTTPException(status_code=403, detail="A selected paper is unavailable.")
+        resolved = _resolve_scope_paper_ids_for_caller(caller, workspace_id=request.workspace_id, paper_ids=request.scoped_paper_ids)
+        if len(resolved) != len(set(request.scoped_paper_ids)) or not all(map(is_valid_uuid, resolved)): raise HTTPException(status_code=403, detail="A selected paper is unavailable.")
         values["scoped_paper_ids"] = resolved
     else:
         values["workspace_id"] = None
@@ -3141,11 +3201,11 @@ def research_sessions_update(session_id: str, request: ResearchSessionPatchReque
     if mode == "workspace":
         if not workspace_id or not get_owned_workspace(caller, workspace_id): raise HTTPException(status_code=404, detail="Workspace not found.")
     elif mode == "selected":
-        requested = values.get("scoped_paper_ids", old.get("scoped_paper_ids", []))
-        resolved = _resolve_scope_paper_ids_for_caller(caller, paper_ids=requested)
-        if len(resolved) != len(set(requested)): raise HTTPException(status_code=403, detail="A selected paper is unavailable.")
+        requested = values.get("scoped_paper_ids", old.get("scoped_paper_ids", [])) or []
+        resolved = _resolve_scope_paper_ids_for_caller(caller, workspace_id=workspace_id, paper_ids=requested) if requested else []
+        if len(resolved) != len(set(requested)) or not all(map(is_valid_uuid, resolved)): raise HTTPException(status_code=403, detail="A selected paper is unavailable.")
         values["scoped_paper_ids"] = resolved
-        values["workspace_id"] = None
+        values["workspace_id"] = workspace_id
     else:
         values["workspace_id"] = None
         values["scoped_paper_ids"] = []
@@ -3232,7 +3292,7 @@ def research_session_ask(session_id: str, request: ResearchAskRequest, caller: A
         session_scope = session.get("scope_mode")
         # Folder sessions persist their paper membership as canonical IDs. Intersect that
         # snapshot with the current owner-authorized workspace relationship set on every ask.
-        rag_scope = "workspace" if session_scope == "folder" else session_scope
+        rag_scope = "selected" if session_scope == "folder" else session_scope
         recent_history: list[dict[str, Any]] = []
         try:
             try:
@@ -3240,7 +3300,10 @@ def research_session_ask(session_id: str, request: ResearchAskRequest, caller: A
                 supports_window = "limit" in sig.parameters and "descending" in sig.parameters
             except (TypeError, ValueError):
                 supports_window = False
-            if supports_window:
+            if not request.allow_private_ai or rag_scope == "general":
+                # Earlier turns may contain private excerpts from a different scope.
+                prior_rows = []
+            elif supports_window:
                 prior_rows = list_research_chat_messages(caller, session_id, limit=6, descending=True) or []
                 prior_rows = list(reversed(prior_rows))
             else:
@@ -3258,7 +3321,7 @@ def research_session_ask(session_id: str, request: ResearchAskRequest, caller: A
             recent_history = []
         response = rag(RagRequest(question=request.question, paper_ids=session.get("scoped_paper_ids") or [],
             workspace_id=session.get("workspace_id"), scope_mode=rag_scope,
-            conversation_history=recent_history), caller)
+            conversation_history=recent_history, allow_private_ai=request.allow_private_ai), caller)
     except HTTPException as exc:
         _persist_failed_research_assistant_message(
             caller, session_id, session, status_code=exc.status_code, detail=str(exc.detail or ""),
@@ -3970,7 +4033,7 @@ def rag(request: RagRequest, caller: AuthenticatedCaller = Depends(get_authentic
     elif mode == "selected":
         if not request.paper_ids:
             raise HTTPException(status_code=422, detail="Select at least one paper for selected-paper scope.")
-        authorized_ids = _resolve_scope_paper_ids_for_caller(caller, paper_ids=request.paper_ids)
+        authorized_ids = _resolve_scope_paper_ids_for_caller(caller, workspace_id=request.workspace_id, paper_ids=request.paper_ids)
         if (len(authorized_ids) != len(set(request.paper_ids))
                 or any(not is_valid_uuid(paper_id) for paper_id in authorized_ids)):
             raise HTTPException(status_code=403, detail="One or more selected papers are unavailable to this account.")
@@ -3985,6 +4048,11 @@ def rag(request: RagRequest, caller: AuthenticatedCaller = Depends(get_authentic
         raise HTTPException(status_code=403, detail="One or more papers in this scope could not be verified for this account.")
     if metadata_records:
         authorized_ids = [record["paper_id"] for record in metadata_records]
+    if metadata_records:
+        if any(record.get("access_type") == "private_upload" for record in metadata_records):
+            _require_private_ai_consent(request.allow_private_ai)
+    elif authorized_ids:
+        _check_paper_ai_consent(caller, authorized_ids, request.allow_private_ai)
     intent = classify_question(
         request.question,
         paper_titles=[record["title"] for record in metadata_records],
@@ -4125,6 +4193,7 @@ def legacy_chat(
     query: str = Query(..., min_length=3, max_length=4000),
     paper_ids: list[str] = Query(default=[], max_length=50),
     workspace_id: str | None = Query(default=None, max_length=100),
+    private_ai_consent: PrivateAiConsentHeader = None,
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     cleaned_query = _clean_text(query, "query", min_len=3, max_len=4000)
@@ -4135,6 +4204,7 @@ def legacy_chat(
         workspace_id=workspace_id,
         paper_ids=cleaned_paper_ids,
     )
+    _check_paper_ai_consent(caller, authorized_ids, private_ai_consent == "allow-once")
     try:
         return query_research(caller.user_id, cleaned_query, authorized_ids)
     except PaperNotFound as exc:
@@ -4154,6 +4224,7 @@ def literature_review(
         workspace_id=request.workspace_id,
         paper_ids=request.paper_ids,
     )
+    _check_paper_ai_consent(caller, authorized_ids, request.allow_private_ai)
     try:
         review_out = generate_literature_review(
             caller.user_id,
@@ -4188,6 +4259,8 @@ def compare_papers(
         workspace_id=request.workspace_id,
         paper_ids=request.paper_ids,
     )
+    if request.include_synthesis:
+        _check_paper_ai_consent(caller, authorized_ids, request.allow_private_ai)
     try:
         comparison = run_compare_papers(
             caller.user_id,
@@ -4232,6 +4305,7 @@ class DeliverableSaveRequest(BaseModel):
 @app.post("/api/workflows/run")
 def workflows_run(
     request: WorkflowRequest,
+    private_ai_consent: PrivateAiConsentHeader = None,
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
     _enforce_user_rate_limit(caller, "heavy")
@@ -4240,6 +4314,8 @@ def workflows_run(
         workspace_id=request.workspace_id,
         paper_ids=request.paper_ids,
     )
+    if request.workflow_type != "research_gap_analysis":
+        _check_paper_ai_consent(caller, authorized_ids, private_ai_consent == "allow-once")
     started = time.perf_counter()
     try:
         result = run_research_workflow(caller.user_id, request, authorized_ids)
@@ -4247,7 +4323,10 @@ def workflows_run(
     except PipelineError as exc:
         raise HTTPException(status_code=422 if "requires" in str(exc).lower() else 503, detail=str(exc)) from exc
 
-    if request.save_deliverable and result.status in {"completed", "partial"}:
+    finished = result.status in {"completed", "partial"} or (
+        result.workflow_type == "research_gap_analysis" and result.status == "insufficient_evidence"
+    )
+    if request.save_deliverable and finished:
         try:
             saved = create_workflow_deliverable(
                 caller,
@@ -4270,6 +4349,7 @@ def workflows_run(
         "workflow_type": result.workflow_type,
         "workflow_execution_id": result.workflow_execution_id,
         "deliverable_saved": bool(result.deliverable_id),
+        "workflow_status": result.status,
         "evidence_item_count": int(result.scope_coverage.get("evidence_item_count", 0)) if isinstance(result.scope_coverage, dict) else 0,
     }
     if result.deliverable_id:
@@ -4282,7 +4362,7 @@ def workflows_run(
         "entity_type": "deliverable" if result.deliverable_id else None,
         "entity_id": result.deliverable_id or None,
         "workspace_id": request.workspace_id,
-        "status": "completed" if result.status in {"completed", "partial"} else "failed",
+        "status": "completed" if finished else "failed",
         "metadata": wf_meta,
     })
     return result.model_dump(mode="json")
@@ -4298,6 +4378,13 @@ def workflows_save_deliverable(
         workspace_id=request.workspace_id,
         paper_ids=request.paper_ids,
     )
+    if request.paper_ids and len(authorized_ids) != len(set(request.paper_ids)):
+        raise HTTPException(status_code=409, detail="The original paper scope changed. Regenerate this result before saving.")
+    if authorized_ids and any(not is_valid_uuid(paper_id) for paper_id in authorized_ids):
+        raise HTTPException(status_code=409, detail="The original paper scope could not be verified.")
+    authorized_set = set(authorized_ids)
+    if any(citation.get("paper_id") and str(citation["paper_id"]) not in authorized_set for citation in request.citations):
+        raise HTTPException(status_code=409, detail="A cited paper is outside the verified result scope.")
     exec_id = request.workflow_execution_id or (
         request.output_payload.get("workflow_execution_id")
         if isinstance(request.output_payload, dict)

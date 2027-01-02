@@ -1,3 +1,4 @@
+import { exactPaperIdentifier } from './paperIdentifier';
 import type { Paper } from '../types';
 import { supabase } from '../lib/supabase';
 import { buildAuthorizedPdfPath, buildPrivateUploadFormData } from '../context/workspaceIsolation';
@@ -542,10 +543,15 @@ const backendRequest = async <T,>(path: string, init?: RequestInit): Promise<T> 
   let response: Response;
   try {
     response = await fetch(`${backendBaseUrl}${path}`, { ...init, headers });
-  } catch {
+  } catch (cause) {
+    if (init?.signal?.aborted) throw cause;
     throw new Error('Could not reach the ResearchGraph API. The service may be waking up or temporarily unavailable. Try again shortly.');
   }
-  const data = await response.json().catch(() => ({})) as { detail?: string };
+  if (response.status === 204) return undefined as T;
+  const data = await response.json().catch(() => {
+    if (response.ok) throw new Error('The research service returned an unreadable response.');
+    return {};
+  }) as { detail?: string };
   if (response.status === 401) {
     throw new Error('Your sign-in session is invalid or expired. Please sign in again.');
   }
@@ -567,7 +573,7 @@ export const ingestPaper = (
 
 export const getPaperIngestionStatus = (paperId: string) => backendRequest<IngestionStatus>(`/api/paper-status?paper_id=${encodeURIComponent(paperId)}`);
 
-export const getPaperDetails = async (paperId: string): Promise<Paper> => {
+export const getPaperDetails = async (paperId: string, signal?: AbortSignal): Promise<Paper> => {
   const data = await backendRequest<{
     id: string;
     title: string;
@@ -588,7 +594,8 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
     metadata_status?: 'verified' | 'extracted_from_pdf' | 'needs_review';
     metadata_source?: string;
     needs_review?: boolean;
-  }>(`/api/paper?id=${encodeURIComponent(paperId)}`);
+    access_type?: Paper['accessType'];
+  }>(`/api/paper?id=${encodeURIComponent(paperId)}`, { signal });
   return {
     id: data.id,
     title: data.title,
@@ -604,6 +611,7 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
     url: data.source_url,
     pdfUrl: data.pdf_url,
     openAccess: data.open_access,
+    accessType: data.access_type,
     vectorReady: data.vector_ready,
     graphReady: data.graph_ready,
     ingestionStatus: data.ingestion_status,
@@ -614,6 +622,9 @@ export const getPaperDetails = async (paperId: string): Promise<Paper> => {
   };
 };
 
+const privateAiHeaders = (consented: boolean) =>
+  consented ? { 'X-ResearchGraph-Private-AI-Consent': 'allow-once' } : undefined;
+
 export const askResearchQuestion = (
   question: string,
   paperIds: string[],
@@ -621,9 +632,10 @@ export const askResearchQuestion = (
   workspaceId?: string,
   scopeMode?: 'workspace' | 'folder' | 'library' | 'selected' | 'general',
   folderId?: string | null,
+  allowPrivateAi = false,
 ) => backendRequest<RagResponse>('/api/rag/query', {
   method: 'POST',
-  body: JSON.stringify({ question, paper_ids: paperIds, ...(workspaceId ? { workspace_id: workspaceId } : {}), ...(scopeMode ? { scope_mode: scopeMode } : {}), ...(scopeMode === 'folder' ? { folder_id: folderId ?? null } : {}) }),
+  body: JSON.stringify({ question, allow_private_ai: allowPrivateAi, paper_ids: paperIds, ...(workspaceId ? { workspace_id: workspaceId } : {}), ...(scopeMode ? { scope_mode: scopeMode } : {}), ...(scopeMode === 'folder' ? { folder_id: folderId ?? null } : {}) }),
   signal,
 });
 
@@ -633,9 +645,9 @@ export const updateResearchSession = (id: string, input: Partial<ResearchChatSes
 export const deleteResearchSession = (id: string) => backendRequest<void>(`/api/research/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const listResearchMessages = (id: string, signal?: AbortSignal) => backendRequest<{ messages: ResearchChatMessage[] }>(`/api/research/sessions/${encodeURIComponent(id)}/messages`, { signal });
 export const appendResearchMessage = (id: string, input: Partial<ResearchChatMessage>) => backendRequest<ResearchChatMessage>(`/api/research/sessions/${encodeURIComponent(id)}/messages`, { method: 'POST', body: JSON.stringify(input) });
-export const askResearchSession = (id: string, question: string, signal?: AbortSignal) => backendRequest<{
+export const askResearchSession = (id: string, question: string, signal?: AbortSignal, allowPrivateAi = false) => backendRequest<{
   session: ResearchChatSession; user_message: ResearchChatMessage; assistant_message: ResearchChatMessage; response: RagResponse;
-}>(`/api/research/sessions/${encodeURIComponent(id)}/ask`, { method: 'POST', body: JSON.stringify({ question }), signal });
+}>(`/api/research/sessions/${encodeURIComponent(id)}/ask`, { method: 'POST', body: JSON.stringify({ question, allow_private_ai: allowPrivateAi }), signal });
 export interface AiSettings {
   models: string[];
   preference: import('../features/ai/modelSettings').AiPreference;
@@ -723,12 +735,13 @@ export const recordActivityEvent = (input: {
 
 export const comparePapers = (
   paperIds: string[],
-  options: { workspaceId?: string; focusQuestion?: string; includeSynthesis?: boolean } = {},
+  options: { workspaceId?: string; focusQuestion?: string; includeSynthesis?: boolean; allowPrivateAi?: boolean } = {},
   signal?: AbortSignal,
 ) => backendRequest<CompareResponse>('/api/compare', {
   method: 'POST',
   body: JSON.stringify({
     paper_ids: paperIds,
+    allow_private_ai: options.allowPrivateAi === true,
     ...(options.workspaceId ? { workspace_id: options.workspaceId } : {}),
     ...(options.focusQuestion ? { focus_question: options.focusQuestion } : {}),
     ...(options.includeSynthesis !== undefined ? { include_synthesis: options.includeSynthesis } : {}),
@@ -744,6 +757,7 @@ export const generateLiteratureReview = (
     scope: string;
     structure: string;
     citationStyle: string;
+    allowPrivateAi?: boolean;
   },
   signal?: AbortSignal,
 ) => backendRequest<LiteratureReviewResponse>('/api/literature-review', {
@@ -755,6 +769,7 @@ export const generateLiteratureReview = (
     scope: params.scope,
     structure: params.structure,
     citation_style: params.citationStyle,
+    allow_private_ai: params.allowPrivateAi === true,
   }),
   signal,
 });
@@ -936,7 +951,7 @@ export const appendWorkspaceChatMessage = (
 export const uploadWorkspacePaperPdf = async (
   workspaceId: string,
   formData: FormData,
-  options: { onProgress?: (percent: number) => void; signal?: AbortSignal } = {},
+  options: { allowPrivateAi?: boolean; onProgress?: (percent: number) => void; signal?: AbortSignal } = {},
 ): Promise<PrivatePdfUploadResponse> => {
   if (!backendBaseUrl) {
     throw new Error('Research backend is not configured. Set VITE_API_BASE_URL to your FastAPI service URL.');
@@ -951,6 +966,7 @@ export const uploadWorkspacePaperPdf = async (
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${backendBaseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}/papers/upload`);
     xhr.setRequestHeader('Accept', 'application/json');
+    if (options.allowPrivateAi) xhr.setRequestHeader('X-ResearchGraph-Private-AI-Consent', 'allow-once');
     xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
     // Do NOT set Content-Type manually so browser adds multipart/form-data boundary.
 
@@ -1000,7 +1016,7 @@ export const uploadWorkspacePaperPdf = async (
   });
 };
 
-export const retryWorkspacePaperIngestion = (workspaceId: string, paperId: string) =>
+export const retryWorkspacePaperIngestion = (workspaceId: string, paperId: string, allowPrivateAi = false) =>
   backendRequest<{
     paper_id: string;
     asset: PaperAssetSummary;
@@ -1008,7 +1024,7 @@ export const retryWorkspacePaperIngestion = (workspaceId: string, paperId: strin
     ingestion: IngestionStatus;
   }>(
     `/api/workspaces/${encodeURIComponent(workspaceId)}/papers/${encodeURIComponent(paperId)}/retry`,
-    { method: 'POST' },
+    { method: 'POST', headers: privateAiHeaders(allowPrivateAi) },
   );
 
 export interface MetadataRepairSnapshot {
@@ -1071,6 +1087,12 @@ export const repairWorkspaceMetadataBatch = (
   backendRequest<WorkspaceMetadataRepairBatchResponse>(
     `/api/workspaces/${encodeURIComponent(workspaceId)}/repair-metadata`,
     { method: 'POST', body: JSON.stringify({ dry_run: options.dryRun !== false }) },
+  );
+
+export const deleteWorkspacePaperAsset = (workspaceId: string, paperId: string, assetId: string) =>
+  backendRequest<{ deleted: boolean; asset_id: string; paper_id: string; index_purged: boolean; remaining_assets: number }>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/papers/${encodeURIComponent(paperId)}/assets/${encodeURIComponent(assetId)}`,
+    { method: 'DELETE' },
   );
 
 export const getWorkspacePaperAsset = (workspaceId: string, paperId: string, signal?: AbortSignal) =>
@@ -1139,10 +1161,10 @@ export interface PaperSummaryResponse {
   rag_metadata: { retrieved_count: number; invalid_citations_rejected: number[] };
 }
 
-export const generatePaperSummary = (paperId: string, mode: 'simple' | 'expert' = 'simple') =>
+export const generatePaperSummary = (paperId: string, mode: 'simple' | 'expert' = 'simple', allowPrivateAi = false) =>
   backendRequest<PaperSummaryResponse>(`/api/papers/${encodeURIComponent(paperId)}/summary`, {
     method: 'POST',
-    body: JSON.stringify({ mode }),
+    body: JSON.stringify({ mode, allow_private_ai: allowPrivateAi }),
   });
 
 export interface GraphRebuildResponse {
@@ -1156,9 +1178,10 @@ export interface GraphRebuildResponse {
   message: string;
 }
 
-export const rebuildPaperGraph = (paperId: string) =>
+export const rebuildPaperGraph = (paperId: string, allowPrivateAi = false) =>
   backendRequest<GraphRebuildResponse>(`/api/papers/${encodeURIComponent(paperId)}/graph/rebuild`, {
     method: 'POST',
+    headers: privateAiHeaders(allowPrivateAi),
   });
 
 export type WorkflowType =
@@ -1418,6 +1441,13 @@ const toPaper = (work: OpenAlexWork): Paper => {
 export const searchPapers = async (query: string, options: PaperSearchOptions = {}, signal?: AbortSignal): Promise<PaperSearchResult> => {
   const trimmedQuery = query.trim();
   if (!trimmedQuery) return { papers: [], totalCount: 0 };
+
+  const identifier = exactPaperIdentifier(trimmedQuery);
+  if (identifier) {
+    const paper = await getPaperDetails(identifier, signal);
+    const matches = (!options.year || Number(options.year) === paper.year) && (!options.openAccessOnly || paper.openAccess);
+    return { papers: matches && (options.page || 1) === 1 ? [paper] : [], totalCount: matches ? 1 : 0 };
+  }
 
   const url = new URL('https://api.openalex.org/works');
   url.searchParams.set('search', trimmedQuery);

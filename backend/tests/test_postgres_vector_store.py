@@ -340,3 +340,30 @@ def test_get_and_delete_are_owner_scoped(monkeypatch):
 
     with pytest.raises(store.PgVectorStoreError, match="authenticated owner"):
         collection.get(where={"paper_uuid": PAPER_A})
+
+
+@pytest.mark.parametrize("remaining", [False, True, None])
+def test_delete_and_verify_absent_checks_all_models_and_generations(monkeypatch, remaining):
+    calls = []
+
+    class Connection:
+        def execute(self, sql, params):
+            calls.append((sql, params))
+            return SimpleNamespace(fetchone=lambda: {"remaining": remaining})
+
+    @contextmanager
+    def transaction():
+        yield Connection()
+
+    monkeypatch.setattr(store.database, "write_transaction", transaction)
+    filters = {"$and": [{"owner_id": OWNER_A}, {"paper_uuid": PAPER_A}]}
+    if remaining is False:
+        _collection().delete_and_verify_absent(where=filters)
+    else:
+        with pytest.raises(store.PgVectorStoreError, match="could not be verified"):
+            _collection().delete_and_verify_absent(where=filters)
+    assert len(calls) == 2
+    for sql, params in calls:
+        assert "owner_id" in sql and "paper_uuid" in sql
+        assert "embedding_model" not in sql and "generation_id" not in sql
+        assert tuple(map(str, params)) == (OWNER_A, PAPER_A)

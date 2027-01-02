@@ -1,5 +1,6 @@
 """FastAPI security and contract checks; external services are mocked."""
 import asyncio
+import types
 import pytest
 from fastapi.testclient import TestClient
 
@@ -544,6 +545,20 @@ def test_folder_scope_resolves_only_server_authorized_folder_relationships(monke
     assert response.status_code == 200
     assert calls == [[in_folder]]
     assert response.json()["scope_metadata"]["authorized_paper_count"] == 1
+
+
+def test_selected_scope_cannot_escape_workspace(monkeypatch, signed_in_user):
+    ws = "11111111-1111-4111-8111-111111111111"
+    paper = "99999999-9999-4999-8999-999999999999"
+    def resolve(caller, *, workspace_id, paper_ids):
+        assert workspace_id == ws and paper_ids == [paper]
+        return ()
+    monkeypatch.setattr(main, "resolve_authorized_paper_uuids", resolve)
+    monkeypatch.setattr(main, "query_research", lambda *a, **kw: pytest.fail("unauthorized retrieval"))
+    assert client.post("/api/rag/query", json={
+        "question": "Use these selected sources.", "scope_mode": "selected",
+        "workspace_id": ws, "paper_ids": [paper],
+    }).status_code == 403
 
 
 def test_selected_scope_rejects_unowned_and_noncanonical_ids(monkeypatch, signed_in_user):
@@ -2180,11 +2195,15 @@ def test_paper_summary_and_graph_rebuild_enforce_ownership_and_return_results(si
         },
     )
 
-    sum_res = client.post(f"/api/papers/{paper_uuid}/summary", json={"mode": "expert"})
+    monkeypatch.setattr(main, "get_owned_paper", lambda *_: types.SimpleNamespace(access_type="private_upload"))
+    assert client.post(f"/api/papers/{paper_uuid}/summary", json={"mode": "expert"}).status_code == 403
+    assert client.post(f"/api/papers/{paper_uuid}/graph/rebuild").status_code == 403
+
+    sum_res = client.post(f"/api/papers/{paper_uuid}/summary", json={"mode": "expert", "allow_private_ai": True})
     assert sum_res.status_code == 200
     assert sum_res.json()["citations"][0]["page"] == 1
 
-    reb_res = client.post(f"/api/papers/{paper_uuid}/graph/rebuild")
+    reb_res = client.post(f"/api/papers/{paper_uuid}/graph/rebuild", headers={"X-ResearchGraph-Private-AI-Consent": "allow-once"})
     assert reb_res.status_code == 200
     assert reb_res.json()["graph_generation_id"] == "ggen-2"
 
@@ -2417,3 +2436,36 @@ def test_research_session_ask_persists_user_and_assistant_on_success_and_error(m
     assert stored_messages[1]["answer_type"] == "error"
     assert "password" not in stored_messages[1]["content"].lower()
     assert "secret" not in stored_messages[1]["content"].lower()
+
+
+@pytest.mark.parametrize("route,payload", [
+    ("/api/rag/query", {"question": "What does the paper report?", "scope_mode": "selected"}),
+    ("/api/literature-review", {"topic": "Evaluate results"}),
+    ("/api/compare", {"include_synthesis": True}),
+])
+def test_corpus_generation_requires_private_consent(monkeypatch, signed_in_user, route, payload):
+    ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+    monkeypatch.setattr(main, "_resolve_scope_paper_ids_for_caller", lambda *a, **kw: ids)
+    monkeypatch.setattr(main, "_resolve_compare_paper_ids_for_caller", lambda *a, **kw: ids)
+    monkeypatch.setattr(main, "get_owned_paper", lambda *_: types.SimpleNamespace(access_type="private_upload"))
+    monkeypatch.setattr(main, "_load_authorized_paper_metadata", lambda *a: [
+        {"title": "Private paper", "paper_id": pid, "access_type": "private_upload"} for pid in ids
+    ])
+    def unexpected(*a, **kw):
+        pytest.fail("Missing consent reached a provider-backed operation")
+    for name in ("query_research", "generate_literature_review", "run_compare_papers", "GeminiProvider"):
+        monkeypatch.setattr(main, name, unexpected)
+    assert client.post(route, json={**payload, "paper_ids": ids}).status_code == 403
+    assert client.post(route, json={**payload, "paper_ids": ids, "allow_private_ai": "true"}).status_code == 422
+
+
+def test_deliverable_save_rejects_changed_original_scope(monkeypatch, signed_in_user):
+    ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+    monkeypatch.setattr(main, "_resolve_scope_paper_ids_for_caller", lambda *a, **kw: ids[:1])
+    monkeypatch.setattr(main, "create_workflow_deliverable", lambda **kw: pytest.fail("Partial scope was saved"))
+    result = client.post("/api/workflows/deliverables", json={
+        "workflow_type": "literature_review", "title": "Saved review",
+        "workspace_id": "33333333-3333-4333-8333-333333333333",
+        "paper_ids": ids, "citations": [{"paper_id": ids[1]}],
+    })
+    assert result.status_code == 409

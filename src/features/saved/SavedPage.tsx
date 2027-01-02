@@ -12,7 +12,7 @@ export const SavedPage: React.FC = () => {
     allPapers,
     setSelectedPaperId,
     setActivePage,
-    setSearchQuery,
+    openPaperChat,
     comparisonPaperIds,
     toggleComparisonPaper
   } = useApp();
@@ -38,9 +38,8 @@ export const SavedPage: React.FC = () => {
     setActivePage('details');
   };
 
-  const handleAskAI = (title: string) => {
-    setSearchQuery(`Review my saved paper "${title}". Summarize its methodology and highlight practical implementation considerations.`);
-    setActivePage('chat');
+  const handleAskAI = (title: string, paperId: string) => {
+    void openPaperChat(`Review my saved paper "${title}". Summarize its methodology and highlight practical implementation considerations.`, [paperId]);
   };
 
   const handleCreateCollection = () => {
@@ -211,7 +210,7 @@ export const SavedPage: React.FC = () => {
                         </button>
 
                         <button
-                          onClick={() => handleAskAI(paper.title)}
+                          onClick={() => handleAskAI(paper.title, paper.id)}
                           className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-[11px] transition-all"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />

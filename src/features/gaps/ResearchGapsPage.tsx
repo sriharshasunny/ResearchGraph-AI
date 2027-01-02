@@ -44,13 +44,18 @@ const STATUS_BADGE_MAP: Record<WorkflowGapCandidate['gap_status'], { label: stri
 };
 
 export const ResearchGapsPage: React.FC = () => {
+  const { activeWorkspace } = useApp();
+  return <WorkspaceGaps key={activeWorkspace.id} />;
+};
+
+const WorkspaceGaps: React.FC = () => {
   const {
     activeWorkspace,
     activeWorkspacePapers,
     workspaces,
     setActiveWorkspaceId,
     setActivePage,
-    setSearchQuery,
+    setSearchQuery, openPaperChat,
     setSelectedPaperId,
   } = useApp();
 
@@ -76,12 +81,16 @@ export const ResearchGapsPage: React.FC = () => {
 
   const targetPaperIds = useMemo(() => {
     const valid = selectedPaperIds.filter(id => activeWorkspacePapers.some(p => p.id === id));
-    return (valid.length > 0 ? valid : activeWorkspacePapers.map(p => p.id)).filter(id => !id.startsWith('upload-'));
+    return (selectedPaperIds.length > 0 ? valid : activeWorkspacePapers.map(p => p.id)).filter(id => !id.startsWith('upload-'));
   }, [activeWorkspacePapers, selectedPaperIds]);
 
   const executeGapAnalysis = useCallback(async (allowExternal = false, overrideTopic?: string) => {
     const query = (overrideTopic ?? topicInput).trim() || 'Identify author-reported limitations and corpus-observed open research directions';
+    if (isAnalyzing || isSavingDeliverable || !targetPaperIds.length) return;
     setIsAnalyzing(true);
+    setWorkflowResult(null);
+    setFilterStrength('all');
+    setFilterStatus('all');
     setAnalysisError(null);
     setSavedNotice(null);
     setSaveError(null);
@@ -109,10 +118,10 @@ export const ResearchGapsPage: React.FC = () => {
               setDeliverablesError(null);
             })
             .catch(() => {
-              // Saved deliverable succeeded; keep notice intact.
+              setDeliverablesError('Saved successfully, but the list could not refresh. Reopen History to retrieve the result.');
             });
         }
-      } else if (backendWsId && (response.status === 'completed' || response.status === 'partial')) {
+      } else if (backendWsId && response.status !== 'failed') {
         setSaveError('Analysis completed, but cloud deliverable persistence did not finish. Click Save Deliverable to retry.');
       }
     } catch (error) {
@@ -121,7 +130,7 @@ export const ResearchGapsPage: React.FC = () => {
     } finally {
       setIsAnalyzing(false);
     }
-  }, [backendWsId, targetPaperIds, topicInput]);
+  }, [backendWsId, targetPaperIds, topicInput, isAnalyzing, isSavingDeliverable]);
 
   useEffect(() => {
     if (!backendWsId) return;
@@ -148,11 +157,20 @@ export const ResearchGapsPage: React.FC = () => {
     if (typeof window === 'undefined') return;
     const pendingId = window.sessionStorage.getItem(OPEN_DELIVERABLE_STORAGE_KEY);
     if (!pendingId) return;
-    window.sessionStorage.removeItem(OPEN_DELIVERABLE_STORAGE_KEY);
+    const clearPending = () => {
+      if (window.sessionStorage.getItem(OPEN_DELIVERABLE_STORAGE_KEY) === pendingId) {
+        window.sessionStorage.removeItem(OPEN_DELIVERABLE_STORAGE_KEY);
+      }
+    };
     let cancelled = false;
     getWorkflowDeliverable(pendingId)
       .then(deliv => {
         if (cancelled) return;
+        clearPending();
+        if (deliv.workflow_type !== 'research_gap_analysis' || (deliv.workspace_id && deliv.workspace_id !== backendWsId)) {
+          setAnalysisError('Open this analysis from its original workspace.');
+          return;
+        }
         const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
         if (restored && Array.isArray(restored.gap_candidates)) {
           setWorkflowResult({
@@ -179,13 +197,14 @@ export const ResearchGapsPage: React.FC = () => {
       })
       .catch(cause => {
         if (!cancelled) {
+          clearPending();
           setAnalysisError(cause instanceof Error ? cause.message : 'Could not reopen saved gap analysis deliverable.');
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [setActiveWorkspaceId]);
+  }, [backendWsId, setActiveWorkspaceId]);
 
   const citationsById = useMemo(() => gapCitations(workflowResult), [workflowResult]);
 
@@ -210,16 +229,16 @@ export const ResearchGapsPage: React.FC = () => {
     try {
       const created = await saveWorkflowDeliverable({
         workflow_type: 'research_gap_analysis',
-        title: `Gap Analysis: ${topicInput.slice(0, 80)}`,
-        question: topicInput,
+        title: `Gap Analysis: ${workflowResult.question.slice(0, 80)}`,
+        question: workflowResult.question,
         status: workflowResult.status,
-        workspace_id: backendWsId,
-        paper_ids: targetPaperIds,
+        workspace_id: workflowResult.authorized_scope.workspace_id ?? undefined,
+        paper_ids: workflowResult.authorized_scope.paper_ids,
         output_payload: workflowResult as unknown as Record<string, unknown>,
         citations: workflowResult.citations,
         workflow_execution_id: workflowResult.workflow_execution_id || undefined,
       });
-      setWorkflowResult(prev => (prev ? { ...prev, deliverable_id: created.id, workflow_execution_id: created.workflow_execution_id || prev.workflow_execution_id } : prev));
+      setWorkflowResult(prev => (prev === workflowResult ? { ...prev, deliverable_id: created.id, workflow_execution_id: created.workflow_execution_id || prev.workflow_execution_id } : prev));
       setSavedDeliverables(prev => [created, ...prev.filter(d => d.id !== created.id)]);
       setSavedNotice('Saved research gap analysis deliverable to History and cloud workspace.');
     } catch (error) {
@@ -338,6 +357,7 @@ export const ResearchGapsPage: React.FC = () => {
                 {savedDeliverables.map(deliv => (
                   <button
                     key={deliv.id}
+                    disabled={isAnalyzing || isSavingDeliverable}
                     type="button"
                     onClick={() => {
                       const restored = deliv.output_payload as unknown as ResearchWorkflowResponse;
@@ -348,6 +368,10 @@ export const ResearchGapsPage: React.FC = () => {
                           deliverable_id: deliv.id,
                           workflow_execution_id: deliv.workflow_execution_id || restored.workflow_execution_id,
                         });
+                        setSelectedPaperIds(deliv.scoped_paper_ids);
+                        setFilterStrength('all');
+                        setFilterStatus('all');
+                        setAnalysisError(null);
                         setTopicInput(deliv.question || deliv.title);
                         if (restored.gap_candidates.length > 0) {
                           setExpandedGapId(restored.gap_candidates[0].gap_id);
@@ -390,7 +414,7 @@ export const ResearchGapsPage: React.FC = () => {
             </div>
             <button
               type="submit"
-              disabled={isAnalyzing || targetPaperIds.length === 0}
+              disabled={isAnalyzing || isSavingDeliverable || targetPaperIds.length === 0}
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-sm"
             >
               {isAnalyzing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
@@ -398,7 +422,7 @@ export const ResearchGapsPage: React.FC = () => {
             </button>
             <label className="flex w-full items-start gap-2 text-xs text-slate-600 dark:text-slate-300">
               <input
-                key={JSON.stringify([backendWsId, targetPaperIds, topicInput])}
+                key={JSON.stringify([backendWsId, targetPaperIds, topicInput, isAnalyzing, isSavingDeliverable])}
                 type="checkbox"
                 name="externalRanking"
                 autoComplete="off"
@@ -642,8 +666,7 @@ export const ResearchGapsPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
-                            setSearchQuery(`Explore candidate research direction grounded in this corpus: "${gap.title}". Separate corpus evidence from open hypotheses requiring external verification.`);
-                            setActivePage('chat');
+                            void openPaperChat(`Explore candidate research direction grounded in this corpus: "${gap.title}". Separate corpus evidence from open hypotheses requiring external verification.`, gap.supporting_papers);
                           }}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-2 text-xs font-bold text-white"
                         >
