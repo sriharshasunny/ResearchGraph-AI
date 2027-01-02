@@ -372,6 +372,12 @@ export const HistoryPage: React.FC = () => {
     });
   }, [activeCitations, activeDeliverable, activePayload]);
 
+  const validatedActiveCitations = useMemo(
+    () => Array.from(activeCitationsById.values()),
+    [activeCitationsById],
+  );
+  const omittedCitationCount = Math.max(0, activeCitations.length - validatedActiveCitations.length);
+
   return (
     <div className="w-full min-h-[calc(100vh-64px)] overflow-x-hidden px-4 sm:px-6 lg:px-8 py-6 pb-24">
       <div className="max-w-[1420px] mx-auto space-y-5">
@@ -798,7 +804,7 @@ export const HistoryPage: React.FC = () => {
                   Papers scoped: {activeDeliverable.scoped_paper_ids.length}
                 </span>
                 <span className="rounded-lg border border-slate-200 px-2.5 py-1 dark:border-white/10">
-                  Citations: {activeCitations.length}
+                  Citations: {validatedActiveCitations.length}
                 </span>
                 {typeof activePayload?.scope_coverage?.evidence_item_count === 'number' && (
                   <span className="rounded-lg border border-slate-200 px-2.5 py-1 dark:border-white/10">
@@ -868,10 +874,17 @@ export const HistoryPage: React.FC = () => {
                 </div>
               )}
 
-              {activeCitations.length > 0 && (
+              {(validatedActiveCitations.length > 0 || omittedCitationCount > 0) && (
                 <div className="space-y-2">
-                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Evidence Passages &amp; Citations</h3>
-                  {activeCitations.map(cit => (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Evidence Passages &amp; Citations</h3>
+                    {omittedCitationCount > 0 && (
+                      <span className="text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                        {omittedCitationCount} unverified citation{omittedCitationCount === 1 ? '' : 's'} omitted
+                      </span>
+                    )}
+                  </div>
+                  {validatedActiveCitations.map(cit => (
                     <div key={`${cit.paper_id}-${cit.chunk_id}-${cit.index}`} className="rounded-xl border border-blue-100 bg-blue-50/50 p-3 space-y-1 dark:border-blue-900/60 dark:bg-blue-950/30">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-bold text-blue-800 dark:text-blue-300">

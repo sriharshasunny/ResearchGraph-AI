@@ -108,7 +108,10 @@ def select_sources(chunks, profiles, owner, question, limit, char_budget, per_pa
             or meta.get("chunk_id") not in (None, cid)
             or not profile.get("vector_generation_id")
             or meta.get("generation_id") != profile["vector_generation_id"]
-            or (meta.get("access_type") or profile.get("access_type")) == "metadata_only"
+            or "metadata_only" in {
+                str(meta.get("access_type") or "").strip().casefold(),
+                str(profile.get("access_type") or "").strip().casefold(),
+            }
             or (page is not None and (type(page) is not int or page < 1))
         ):
             continue

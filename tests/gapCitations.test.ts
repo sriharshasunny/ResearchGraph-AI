@@ -18,3 +18,21 @@ test('ambiguous, unauthorized and incomplete citations are not displayed', () =>
   ] });
   assert.equal(map.size, 0);
 });
+
+test('filters duplicate indices, out-of-scope papers, and incomplete citations while keeping valid ones', () => {
+  const valid = { ...first, index: 1, chunk_id: 'valid-chunk', supporting_passage: 'Verified passage.' };
+  const map = gapCitations({
+    authorized_scope,
+    citations: [
+      valid,
+      { ...next, index: 2, chunk_id: 'dup-a' },
+      { ...next, index: 2, chunk_id: 'dup-b' },
+      { ...first, index: 4, paper_id: 'out-of-scope' },
+      { ...first, index: 6, chunk_id: '   ' },
+      { ...first, index: 7, supporting_passage: '   ' },
+      { ...first, index: 0, chunk_id: 'zero-index' },
+    ],
+  });
+  assert.deepEqual(Array.from(map.keys()), ['S1']);
+  assert.deepEqual(map.get('S1'), valid);
+});

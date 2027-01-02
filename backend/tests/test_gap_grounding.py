@@ -240,3 +240,42 @@ def test_publication_year_context_and_passage_vs_independent_paper_counts(monkey
     assert "2 passage(s) across 2 independent paper(s) (of 2 selected)." == corpus_gap.observed_corpus_coverage
     corpus_claim = next(c for c in result.claims if c.claim_id == f"{corpus_gap.gap_id}-claim")
     assert corpus_claim.supporting_source_count == 2
+
+
+@pytest.mark.parametrize(
+    ("chunk_access", "profile_access", "expected_accepted"),
+    [
+        ("open_access_pdf", "metadata_only", False),
+        ("metadata_only", "open_access_pdf", False),
+        ("private_upload", "metadata_only", False),
+        ("metadata_only", "private_upload", False),
+        ("METADATA_ONLY", "open_access_pdf", False),
+        ("open_access_pdf", " METADATA_ONLY ", False),
+        ("open_access_pdf", "open_access_pdf", True),
+    ],
+)
+def test_conflicting_metadata_only_access_type_rejected(monkeypatch, chunk_access, profile_access, expected_accepted):
+    profiles = {
+        "a": {
+            "paper_id": "a",
+            "title": "Study Alpha",
+            "vector_generation_id": "published",
+            "access_type": profile_access,
+        }
+    }
+    monkeypatch.setattr(pipeline, "_load_paper_profiles", lambda *_: profiles)
+    monkeypatch.setattr(pipeline, "_consistent_graph_generations_for_papers", lambda *_: {})
+    monkeypatch.setattr(pipeline, "get_ingestion_status", lambda *_: {})
+    monkeypatch.setattr(pipeline, "_fetch_consistent_canonical_subgraph", lambda *_, **kw: {"triples": []})
+    monkeypatch.setattr(pipeline, "get_paper_chunks", lambda *_, **kw: [
+        row(AUTHOR, "a", "c1", access_type=chunk_access),
+    ])
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+
+    result = workflows.run_research_workflow(
+        "owner",
+        workflows.WorkflowRequest(workflow_type="research_gap_analysis", question="Research gaps"),
+        ["a"],
+    )
+    assert bool(result.claims) is expected_accepted
+    assert bool(result.citations) is expected_accepted

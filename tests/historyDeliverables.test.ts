@@ -50,6 +50,9 @@ test('api.ts exposes workflow_execution_id on workflow responses and deliverable
 test('HistoryPage and ResearchGapsPage enforce gapCitations verification and local-by-default ranking', () => {
   const history = readRepoFile('src/features/history/HistoryPage.tsx');
   assert.ok(history.includes("import { gapCitations } from '../gaps/gapCitations';"));
+  assert.ok(history.includes('Array.from(activeCitationsById.values())'));
+  assert.equal(history.includes('activeCitations.map('), false, 'HistoryPage must not render unvalidated activeCitations');
+  assert.ok(history.includes('unverified citation'));
   assert.ok(history.includes('independent paper'));
   assert.ok(history.includes('Ranking:'));
   assert.ok(history.includes('Passage {cit.chunk_id}'));
