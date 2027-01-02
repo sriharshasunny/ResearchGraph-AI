@@ -1,3 +1,4 @@
+import { useGeminiConsent } from '../../context/feedbackStore';
 import React, { useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
@@ -26,11 +27,13 @@ export const PaperDetailsPage: React.FC = () => {
     toggleSavedPaper,
     setActivePage,
     setSearchQuery,
+    openPaperChat,
     allPapers,
     setSelectedPaperId,
     comparisonPaperIds,
     toggleComparisonPaper
   } = useApp();
+  const allowGemini = useGeminiConsent();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'methodology' | 'results' | 'citations' | 'related' | 'graph'>('overview');
   const [tldrMode, setTldrMode] = useState<'simple' | 'expert'>('simple');
@@ -158,10 +161,12 @@ export const PaperDetailsPage: React.FC = () => {
 
   const handleGenerateGroundedSummary = async (mode: 'simple' | 'expert' = tldrMode) => {
     if (!paper || summaryLoading) return;
+    const hasPrivatePapers = paper.accessType === 'private_upload' || Boolean(paper.assetId);
+    if (hasPrivatePapers && !(await allowGemini('Send private paper excerpts to Gemini for this request?'))) return;
     setSummaryLoading(true);
     setSummaryError(null);
     try {
-      const result = await generatePaperSummary(paper.id, mode);
+      const result = await generatePaperSummary(paper.id, mode, hasPrivatePapers);
       setSummaryResponse(result);
     } catch (error) {
       setSummaryError(error instanceof Error ? error.message : 'Grounded summary generation failed.');
@@ -172,11 +177,13 @@ export const PaperDetailsPage: React.FC = () => {
 
   const handleRebuildGraph = async () => {
     if (!paper || graphRebuildBusy) return;
+    const hasPrivatePapers = paper.accessType === 'private_upload' || Boolean(paper.assetId);
+    if (hasPrivatePapers && !(await allowGemini('Send private paper excerpts to Gemini for this request?'))) return;
     setGraphRebuildBusy(true);
     setGraphRebuildError(null);
     setGraphRebuildMessage(null);
     try {
-      const res = await rebuildPaperGraph(paper.id);
+      const res = await rebuildPaperGraph(paper.id, hasPrivatePapers);
       setGraphRebuildMessage(res.message);
       const [freshGraph, freshStatus] = await Promise.allSettled([
         getPaperGraph(paper.id),
@@ -254,8 +261,7 @@ export const PaperDetailsPage: React.FC = () => {
   };
 
   const handleAskAI = () => {
-    setSearchQuery(`Analyze "${paper.title}" by ${paper.authors.join(', ')} (${paper.year}). Break down its methodology, benchmark results, and limitations.`);
-    setActivePage('chat');
+    void openPaperChat(`Analyze "${paper.title}" by ${paper.authors.join(', ')} (${paper.year}). Break down its methodology, benchmark results, and limitations.`, [paper.id]);
   };
 
   const handleAuthorClick = (authorName: string) => {

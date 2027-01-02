@@ -46,7 +46,7 @@ import {
 } from 'lucide-react';
 import { useApp, type ReadingStatus } from '../../context/AppContext';
 import { isCurrentPaperStatusResponse, paperStatusPatch, resolvePaperIndexStatus } from '../../context/paperIndexStatus';
-import { useFeedback } from '../../context/feedbackStore';
+import { useFeedback, useGeminiConsent } from '../../context/feedbackStore';
 import type { WorkspaceItem } from '../../types';
 import {
   askResearchQuestion,
@@ -60,6 +60,8 @@ import {
   repairWorkspaceMetadataBatch,
   repairWorkspacePaperMetadata,
   retryWorkspacePaperIngestion,
+  getWorkspacePaperAsset,
+  deleteWorkspacePaperAsset,
   searchPapers,
   uploadWorkspacePaperPdf,
   type IngestionStatus,
@@ -248,6 +250,7 @@ export const WorkspacesPage: React.FC = () => {
     setSelectedPaperId,
     setActivePage,
   } = useApp();
+  const allowGemini = useGeminiConsent();
   const { confirm, notify } = useFeedback();
 
   // Left Project Rail state
@@ -1233,6 +1236,7 @@ export const WorkspacesPage: React.FC = () => {
       return;
     }
 
+    if (!(await allowGemini('Upload this PDF to private storage and send extracted text to Gemini for embeddings and graph extraction?'))) return;
     uploadAbortRef.current?.abort();
     const controller = new AbortController();
     uploadAbortRef.current = controller;
@@ -1255,6 +1259,7 @@ export const WorkspacesPage: React.FC = () => {
       });
 
       const res = await uploadWorkspacePaperPdf(activeWorkspace.id, formData, {
+        allowPrivateAi: true,
         onProgress: pct => setUploadProgressPct(pct),
         signal: controller.signal,
       });
@@ -1326,12 +1331,53 @@ export const WorkspacesPage: React.FC = () => {
     }
   };
 
+  const handleDeletePrivatePdf = async (paper: Paper) => {
+    const workspaceId = activeWorkspace.id;
+    setWorkspaceActionError(null);
+    try {
+      const { asset, processing_status } = await getWorkspacePaperAsset(workspaceId, paper.id);
+      if (asset.paper_id !== paper.id || processing_status === 'processing') {
+        throw new Error('Verify the paper and wait for indexing to finish before deleting the PDF.');
+      }
+      await confirm({
+        title: 'Delete private PDF?',
+        description: `Delete ${asset.file_name} (version ${asset.version_number}) from private storage across your workspaces? Deleting this version clears the paper index. You can re-index any remaining version. The paper record stays in your workspace.`,
+        confirmLabel: 'Delete PDF',
+        variant: 'destructive',
+        onConfirm: async () => {
+          const result = await deleteWorkspacePaperAsset(workspaceId, paper.id, asset.id);
+          if (!result.deleted || result.paper_id !== paper.id || result.asset_id !== asset.id) {
+            throw new Error('Could not verify PDF deletion. Refresh the workspace before retrying.');
+          }
+          setPdfPreviewUrl(null);
+          setPdfPreviewPaperId(null);
+          setExaminedPaperId(null);
+          setIngestionByPaper(prev => {
+            const next = { ...prev };
+            delete next[paper.id];
+            return next;
+          });
+          await refreshRemoteWorkspaces();
+          if (!result.remaining_assets && !result.index_purged) {
+            setWorkspaceActionError('PDF deleted. Removal of the vector and graph indexes could not be confirmed.');
+          } else {
+            notify({ type: 'success', title: 'Private PDF deleted', description: result.remaining_assets
+              ? 'Earlier PDF versions remain available for re-indexing.' : 'The associated indexes were removed.' });
+          }
+        },
+      });
+    } catch (error) {
+      setWorkspaceActionError(error instanceof Error ? error.message : 'Could not delete the private PDF.');
+    }
+  };
+
   const handleRetryPrivateIngestion = async (paper: Paper) => {
+    if (!(await allowGemini('Retry indexing this private PDF using Gemini for embeddings and graph extraction?'))) return;
     setIngestingPaperId(paper.id);
     setWorkspaceActionError(null);
     setUploadError(null);
     try {
-      const res = await retryWorkspacePaperIngestion(activeWorkspace.id, paper.id);
+      const res = await retryWorkspacePaperIngestion(activeWorkspace.id, paper.id, true);
       syncIngestionStatus([paper.id, res.paper_id], res.ingestion);
       setUploadedPaperIdForStatus(res.paper_id);
       setUploadPhase('processing');
@@ -1641,12 +1687,17 @@ export const WorkspacesPage: React.FC = () => {
 
     const targetPaperIds =
       explicitPaperIds ??
-      (chatScopeMode === 'selected' && selectedIds.length > 0
+      (chatScopeMode === 'selected'
         ? selectedIds
         : chatScopeMode === 'folder'
           ? folderFilteredPapers.map(p => p.id)
           : activeWorkspacePapers.map(p => p.id));
 
+    if (!targetPaperIds.length || targetPaperIds.some(id => !activeWorkspacePapers.some(p => p.id === id))) {
+      setChatHistoryError('Select available papers in this workspace before asking a question.');
+      return;
+    }
+    if (!(await allowGemini('Allow Gemini to use this question and excerpts from papers in scope, including private PDFs, for this answer?'))) return;
     let sessionId = activeSessionId;
     if (!sessionId) {
       try {
@@ -1692,14 +1743,14 @@ export const WorkspacesPage: React.FC = () => {
     }
 
     const backendPaperIds = targetPaperIds.filter(id => UUID_REGEX.test(id));
-    const requestScopeMode = chatScopeMode === 'selected'
+    const requestScopeMode = explicitPaperIds || chatScopeMode === 'selected'
       ? 'selected'
       : chatScopeMode === 'folder' && activeFolderFilter !== '__all__'
         ? 'folder'
         : 'workspace';
     const requestFolderId = activeFolderFilter === '__unfiled__' ? '__unfiled__' : activeFolderFilter;
     const backendWorkspaceId =
-      requestScopeMode !== 'selected' && activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id)
+      activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id)
         ? activeWorkspace.id
         : undefined;
 
@@ -1731,6 +1782,7 @@ export const WorkspacesPage: React.FC = () => {
           backendWorkspaceId,
           requestScopeMode,
           requestScopeMode === 'folder' ? requestFolderId : undefined,
+          true,
         );
         assistantMsg = {
           id: `ws-ai-${Date.now()}`,
@@ -1797,7 +1849,9 @@ export const WorkspacesPage: React.FC = () => {
         ...prev,
         [sessionId]: [...(prev[sessionId] || []), assistantMsg],
       }));
-      await persistChatMessageInSession(activeWorkspaceId, sessionId, assistantMsg, targetPaperIds).catch(() => undefined);
+      await persistChatMessageInSession(activeWorkspaceId, sessionId, assistantMsg, targetPaperIds).catch(() => {
+        setChatHistoryError('The answer is visible here, but saving it to chat history failed.');
+      });
     } catch (error) {
       if (controller.signal.aborted) return;
       const errMsg: ChatMessage = {
@@ -1820,6 +1874,7 @@ export const WorkspacesPage: React.FC = () => {
     }
   }, [
     activeSessionId,
+    allowGemini,
     activeWorkspace.id,
     activeWorkspace.isBackendSynced,
     activeWorkspaceId,
@@ -2476,6 +2531,13 @@ export const WorkspacesPage: React.FC = () => {
                             <Download className="h-3 w-3" />
                             {pdfDownloadingId === examinedPaper.id ? 'Downloading...' : 'Download PDF'}
                           </button>
+                          {isCloudSyncedWorkspace && (
+                            <button type="button" disabled={pdfPreviewLoading || ingestingPaperId === examinedPaper.id}
+                              onClick={() => void handleDeletePrivatePdf(examinedPaper)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1 font-medium text-rose-600 disabled:opacity-60">
+                              <Trash2 className="h-3 w-3" />Delete PDF
+                            </button>
+                          )}
                           {(ingestionByPaper[examinedPaper.id]?.status === 'failed' ||
                             examinedPaper.processingStatus === 'failed' ||
                             examinedPaper.ingestionStatus === 'failed') && (

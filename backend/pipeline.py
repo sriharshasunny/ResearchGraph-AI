@@ -985,6 +985,7 @@ def claim_ingestion_status(
     legacy_grace_seconds: float | None = None,
     force_reclaim: bool = False,
     preferred_source_url: str | None = None,
+    validate_claim: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Atomically promote owner-scoped legacy rows and claim a durable ingestion lease."""
     owner_id = _require_owner_id(owner_id)
@@ -1017,6 +1018,8 @@ def claim_ingestion_status(
         lock_keys = getattr(conn, "lock_keys", None)
         if callable(lock_keys):
             lock_keys(owner_id, _normalize_status_identifiers([*candidate_keys, *alias_keys]))
+        if validate_claim is not None:
+            validate_claim()
         existing_aliases = _fetch_status_aliases(conn, owner_id, alias_keys)
         _validate_alias_owners(existing_aliases, status_paper_id)
         now_utc = _utc_now()
@@ -9259,6 +9262,8 @@ def purge_paper_index_data(
     *,
     collection: Any | None = None,
     driver: Any | None = None,
+    delete_asset: Callable[[], None] | None = None,
+    validate_asset: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Idempotently purge owner-scoped indexes, ingestion state, and durable aliases for one paper."""
     owner_id = _require_owner_id(owner_id)
@@ -9273,70 +9278,118 @@ def purge_paper_index_data(
     }
 
     with _status_write_tx() as conn:
+        lock_keys = getattr(conn, "lock_keys", None)
+        if callable(lock_keys):
+            lock_keys(owner_id, [paper_uuid])
         row = conn.execute(
             "SELECT data FROM paper_statuses WHERE owner_id=? AND paper_id=?",
             (owner_id, paper_uuid),
         ).fetchone()
+        row_data = json.loads(row["data"]) if row is not None else {}
         if row is not None:
-            row_data = json.loads(row["data"])
             if _is_row_active(row_data, _utc_now(), LATE_WRITE_RECLAIM_GRACE_SECONDS):
                 raise PipelineError("Cannot purge paper index data while an active ingestion lease is running.")
 
-    active_coll = collection
-    try:
-        if active_coll is None:
-            active_coll = _chroma_collection()
-        active_coll.delete(where={"$and": [{"owner_id": owner_id}, {"paper_uuid": paper_uuid}]})
-        summary["vector_purged"] = True
-    except PipelineError:
-        pass
+        if validate_asset is not None:
+            validate_asset()
 
-    active_driver = driver
-    owns_driver = False
-    try:
-        if active_driver is None and os.getenv("NEO4J_URI") and os.getenv("NEO4J_USERNAME") and os.getenv("NEO4J_PASSWORD"):
-            active_driver = _neo4j_driver()
-            owns_driver = True
-        if active_driver is not None:
-            def _tx_purge(tx: Any) -> None:
-                r1 = _neo4j_run(
-                    tx,
-                    "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-[:HAS_EVIDENCE]->"
-                    "(ev:Evidence {owner_id:$owner_id, paper_uuid:$paper_uuid}) DETACH DELETE ev",
-                    owner_id=owner_id,
-                    paper_uuid=paper_uuid,
-                )
-                if hasattr(r1, "consume"):
-                    r1.consume()
-                r2 = _neo4j_run(
-                    tx,
-                    "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-[:HAS_CHUNK]->"
-                    "(c:Chunk {owner_id:$owner_id, paper_uuid:$paper_uuid}) DETACH DELETE c",
-                    owner_id=owner_id,
-                    paper_uuid=paper_uuid,
-                )
-                if hasattr(r2, "consume"):
-                    r2.consume()
-                r3 = _neo4j_run(
-                    tx,
-                    "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
-                    "WHERE NOT (p)-[:HAS_CHUNK|HAS_EVIDENCE]->() DETACH DELETE p",
-                    owner_id=owner_id,
-                    paper_uuid=paper_uuid,
-                )
-                if hasattr(r3, "consume"):
-                    r3.consume()
+        if delete_asset is not None and driver is None and not all(
+            os.getenv(name) for name in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD")
+        ):
+            raise PipelineError("Graph index removal requires access to the graph database. The PDF remains available for retry.")
 
-            with active_driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
-                _run_neo4j_write_tx(session, _tx_purge)
-            summary["graph_purged"] = True
-    except PipelineError:
-        pass
-    finally:
-        if owns_driver and active_driver is not None:
-            active_driver.close()
+        active_coll = collection
+        try:
+            if active_coll is None:
+                active_coll = _chroma_collection()
+            filters = {"$and": [{"owner_id": owner_id}, {"paper_uuid": paper_uuid}]}
+            delete_and_verify = getattr(active_coll, "delete_and_verify_absent", None)
+            if delete_asset is not None and callable(delete_and_verify):
+                delete_and_verify(where=filters)
+            else:
+                active_coll.delete(where=filters)
+                if delete_asset is not None:
+                    result = active_coll.get(where=filters, limit=1, include=[])
+                    if not isinstance(result, dict) or result.get("ids") != []:
+                        raise PipelineError("Vector index removal could not be verified.")
+            summary["vector_purged"] = True
+        except Exception as exc:
+            if delete_asset is not None:
+                raise PipelineError("Vector index removal could not be verified. The PDF remains available for retry.") from exc
+            if not isinstance(exc, PipelineError):
+                raise
 
-    with _status_write_tx() as conn:
+        active_driver = driver
+        owns_driver = False
+        try:
+            if active_driver is None and os.getenv("NEO4J_URI") and os.getenv("NEO4J_USERNAME") and os.getenv("NEO4J_PASSWORD"):
+                active_driver = _neo4j_driver()
+                owns_driver = True
+            if active_driver is not None:
+                def _tx_purge(tx: Any) -> None:
+                    if delete_asset is not None:
+                        params = {"owner_id": owner_id, "paper_uuid": paper_uuid}
+                        node_scope = (
+                            "MATCH (n {owner_id:$owner_id}) "
+                            "WHERE ((n:Paper OR n:Chunk OR n:Evidence) AND n.paper_uuid=$paper_uuid) "
+                            "OR (n:ResearchEntity AND n:Paper AND n.paper_id=$paper_uuid) "
+                        )
+                        edge_scope = "MATCH ()-[r {owner_id:$owner_id, paper_id:$paper_uuid}]->() "
+                        for scope, variable, operation in (
+                            (node_scope, "n", "DETACH DELETE n"),
+                            (edge_scope, "r", "DELETE r"),
+                        ):
+                            _neo4j_run(tx, scope + operation, **params).consume()
+                            counts = _neo4j_run(tx, scope + f"RETURN count({variable}) AS remaining", **params).single()
+                            remaining = counts["remaining"] if counts is not None else None
+                            if type(remaining) is not int or remaining != 0:
+                                raise PipelineError("Graph index removal could not be verified.")
+                        return
+                    r1 = _neo4j_run(
+                        tx,
+                        "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-[:HAS_EVIDENCE]->"
+                        "(ev:Evidence {owner_id:$owner_id, paper_uuid:$paper_uuid}) DETACH DELETE ev",
+                        owner_id=owner_id,
+                        paper_uuid=paper_uuid,
+                    )
+                    if hasattr(r1, "consume"):
+                        r1.consume()
+                    r2 = _neo4j_run(
+                        tx,
+                        "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid})-[:HAS_CHUNK]->"
+                        "(c:Chunk {owner_id:$owner_id, paper_uuid:$paper_uuid}) DETACH DELETE c",
+                        owner_id=owner_id,
+                        paper_uuid=paper_uuid,
+                    )
+                    if hasattr(r2, "consume"):
+                        r2.consume()
+                    r3 = _neo4j_run(
+                        tx,
+                        "MATCH (p:Paper {owner_id:$owner_id, paper_uuid:$paper_uuid}) "
+                        "WHERE NOT (p)-[:HAS_CHUNK|HAS_EVIDENCE]->() DETACH DELETE p",
+                        owner_id=owner_id,
+                        paper_uuid=paper_uuid,
+                    )
+                    if hasattr(r3, "consume"):
+                        r3.consume()
+
+                with active_driver.session(database=os.getenv("NEO4J_DATABASE") or None) as session:
+                    _run_neo4j_write_tx(session, _tx_purge)
+                summary["graph_purged"] = True
+            elif delete_asset is not None:
+                # Missing graph access cannot certify the absence of orphaned nodes.
+                raise PipelineError("Graph index removal requires access to the graph database.")
+        except Exception as exc:
+            if delete_asset is not None:
+                raise PipelineError("Graph index removal could not be verified. The PDF remains available for retry.") from exc
+            if not isinstance(exc, PipelineError):
+                raise
+        finally:
+            if owns_driver and active_driver is not None:
+                active_driver.close()
+
+        if delete_asset is not None:
+            delete_asset()
         aliases_cur = conn.execute(
             "DELETE FROM paper_status_aliases WHERE owner_id=? AND paper_id=?",
             (owner_id, paper_uuid),

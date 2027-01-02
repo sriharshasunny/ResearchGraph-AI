@@ -62,10 +62,15 @@ def has_live_staging_ai() -> bool:
 def make_valid_academic_pdf_bytes(text: str) -> bytes:
     """Create a multi-section valid PDF binary in-memory using pure PDF 1.4 primitives."""
     clean = " ".join(text.split()).replace("(", "[").replace(")", "]")
+    # Do not insert section headings in the middle of a source statement.
+    first = clean.rfind(". ", 0, 120) + 2
+    first = first if first > 1 else 120
+    second = clean.rfind(". ", first, 260) + 2
+    second = second if second > first else 260
     stream_body = (
-        f"BT /F1 11 Tf 40 740 Td (Abstract) Tj 0 -18 Td ({clean[:120]}) Tj "
-        f"0 -22 Td (1. Method) Tj 0 -18 Td ({clean[120:260]}) Tj "
-        f"0 -22 Td (2. Results and Limitations) Tj 0 -18 Td ({clean[260:520]}) Tj ET"
+        f"BT /F1 11 Tf 40 740 Td (Abstract) Tj 0 -18 Td ({clean[:first]}) Tj "
+        f"0 -22 Td (1. Method) Tj 0 -18 Td ({clean[first:second]}) Tj "
+        f"0 -22 Td (2. Results and Limitations) Tj 0 -18 Td ({clean[second:520]}) Tj ET"
     ).encode("latin-1", errors="replace")
     objs = [
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",

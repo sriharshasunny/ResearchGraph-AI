@@ -42,3 +42,13 @@ export const useFeedback = () => {
   if (!value) throw new Error('useFeedback must be used inside FeedbackProvider.');
   return value;
 };
+
+export const useGeminiConsent = () => {
+  const { confirm } = useFeedback();
+  return (description: string) => confirm({
+    title: 'Allow Gemini for this request?',
+    description,
+    confirmLabel: 'Allow once',
+    onConfirm: () => undefined,
+  });
+};

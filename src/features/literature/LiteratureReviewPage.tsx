@@ -1,3 +1,4 @@
+import { useGeminiConsent } from '../../context/feedbackStore';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -76,6 +77,7 @@ export const LiteratureReviewPage: React.FC = () => {
     setSelectedPaperId,
     workspaceVersion,
   } = useApp();
+  const allowGemini = useGeminiConsent();
   const { user, loading: authLoading } = useAuth();
   const activeUserId = authLoading ? null : normalizeAuthenticatedUserId(user?.id);
 
@@ -102,6 +104,7 @@ export const LiteratureReviewPage: React.FC = () => {
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationStage, setGenerationStage] = useState('Retrieving ChromaDB passages & Neo4j entities...');
   const [generationError, setGenerationError] = useState<string | null>(null);
+  const [reviewSource, setReviewSource] = useState<{ workspaceId?: string; paperIds: string[] } | null>(null);
   const [reviewMeta, setReviewMeta] = useState<LiteratureReviewResponse | null>(null);
   const [expandedCitationKey, setExpandedCitationKey] = useState<string | null>(null);
   const [activeNavSection, setActiveNavSection] = useState<number>(0);
@@ -149,6 +152,8 @@ export const LiteratureReviewPage: React.FC = () => {
     if (prevIsolationKeyRef.current !== currentKey) {
       prevIsolationKeyRef.current = currentKey;
       setStep(1);
+      requestAbortRef.current?.abort();
+      setReviewSource(null);
       setReviewMeta(null);
       setDraft({
         ownerUserId: activeUserId,
@@ -287,11 +292,15 @@ export const LiteratureReviewPage: React.FC = () => {
   };
 
   const handleStartGeneration = async () => {
+    const hasPrivatePapers = selectedPapers.some(p => p.accessType === 'private_upload' || p.assetId);
+    if (hasPrivatePapers && !(await allowGemini('Send private paper excerpts to Gemini for this request?'))) return;
     requestAbortRef.current?.abort();
     const controller = new AbortController();
     requestAbortRef.current = controller;
 
     setStep(3);
+    setReviewSource(null);
+    setReviewMeta(null);
     setIsGenerating(true);
     setGenerationError(null);
     setExpandedCitationKey(null);
@@ -316,15 +325,19 @@ export const LiteratureReviewPage: React.FC = () => {
           scope,
           structure,
           citationStyle,
+          allowPrivateAi: hasPrivatePapers,
         },
         controller.signal,
       );
       if (controller.signal.aborted) return;
       setReviewMeta(response);
+      setReviewSource({ workspaceId: backendWorkspaceId, paperIds: cleanPaperIds });
       if (response.sections && response.sections.length > 0) {
         setReviewSections(
           response.sections.map(s => ({ title: s.title, content: s.content })),
         );
+      } else {
+        setReviewSections([]);
       }
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -540,18 +553,18 @@ export const LiteratureReviewPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    const wsId =
-                      workspaceScopeMode === 'active' && activeWorkspace.isBackendSynced && UUID_REGEX.test(activeWorkspace.id)
-                        ? activeWorkspace.id
-                        : undefined;
+                    if (!reviewSource) {
+                      setSavedDeliverableToast('Generate or reopen a review to verify its sources before saving.');
+                      return;
+                    }
                     setSavedDeliverableToast(null);
                     void saveWorkflowDeliverable({
                       workflow_type: 'literature_review',
                       title: `Literature Review: ${(reviewMeta?.topic || topic || 'Research Synthesis').slice(0, 120)}`,
                       question: reviewMeta?.topic || topic,
                       status: reviewMeta?.answer_type === 'insufficient_context' ? 'insufficient_evidence' : 'completed',
-                      workspace_id: wsId,
-                      paper_ids: effectiveSelectedPaperIds,
+                      workspace_id: reviewSource.workspaceId,
+                      paper_ids: reviewSource.paperIds,
                       output_payload: {
                         ...(reviewMeta || {}),
                         sections: reviewSections,
@@ -1130,6 +1143,10 @@ export const LiteratureReviewPage: React.FC = () => {
                                 sections?: Array<{ title: string; content: string; citation_indices?: number[] }>;
                               };
                               if (payload?.sections?.length) {
+                                requestAbortRef.current?.abort();
+                                setStep(3);
+                                setGenerationError(null);
+                                setReviewSource({ workspaceId: item.workspace_id ?? undefined, paperIds: item.scoped_paper_ids });
                                 setReviewMeta(payload);
                                 setReviewSections(payload.sections.map(s => ({ title: s.title, content: s.content })));
                                 setTopic(item.question || payload.topic || '');
