@@ -5608,6 +5608,7 @@ def ingest_paper(
     private_pdf_fetcher: Callable[[], Path] | None = None,
     on_asset_status: Callable[[str, str | None, str | None], None] | None = None,
     preferred_source_url: str | None = None,
+    on_activity_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Execute background paper ingestion with optional durable lease fencing and pre-fetched metadata."""
     ttl = _configured_lease_seconds(lease_seconds)
@@ -5615,6 +5616,14 @@ def ingest_paper(
     status_id = _require_paper_id(paper_id)
     temp: Path | None = None
     metadata: dict[str, Any] = dict(provider_metadata) if isinstance(provider_metadata, dict) else {}
+
+    def _notify_activity(event_payload: dict[str, Any]) -> None:
+        if on_activity_event is None:
+            return
+        try:
+            on_activity_event(event_payload)
+        except Exception:
+            pass
 
     def _notify_asset(proc_status: str, pub_gen: str | None = None, err: str | None = None) -> None:
         if on_asset_status is None:
@@ -5891,6 +5900,44 @@ def ingest_paper(
                 _clean_optional_str(final_status.get("vector_generation_id")),
                 None,
             )
+            if retrieval_diag.get("recovered_from_alternate"):
+                _notify_activity({
+                    "event_type": "pdf_recovered_alternate",
+                    "category": "paper",
+                    "title": "Recovered PDF from alternate source",
+                    "description": str(metadata.get("title") or "")[:1000] or None,
+                    "entity_type": "paper",
+                    "entity_id": status_id,
+                    "paper_id": status_id,
+                    "status": "completed",
+                    "metadata": {"provider": str(retrieval_diag.get("winning_provider") or "")[:80]},
+                    "idempotency_key": f"pdf_recovered:{status_id}:{job_id or 'sync'}",
+                })
+            _notify_activity({
+                "event_type": "paper_indexed",
+                "category": "paper",
+                "title": "Indexed research paper",
+                "description": str(metadata.get("title") or "")[:1000] or None,
+                "entity_type": "paper",
+                "entity_id": status_id,
+                "paper_id": status_id,
+                "status": "completed",
+                "metadata": {"chunk_count": len(chunks), "indexed_scope": "full_text"},
+                "idempotency_key": f"paper_indexed:{status_id}:{job_id or 'sync'}",
+            })
+        else:
+            _notify_activity({
+                "event_type": "paper_abstract_only_indexed",
+                "category": "paper",
+                "title": "Indexed paper abstract only",
+                "description": str(metadata.get("title") or "")[:1000] or None,
+                "entity_type": "paper",
+                "entity_id": status_id,
+                "paper_id": status_id,
+                "status": "completed",
+                "metadata": {"chunk_count": len(chunks), "indexed_scope": "abstract_only"},
+                "idempotency_key": f"paper_abstract_only:{status_id}:{job_id or 'sync'}",
+            })
 
     try:
         if job_id is not None:
@@ -5915,6 +5962,18 @@ def ingest_paper(
             return
     except PipelineError as exc:
         _notify_asset("failed", None, str(exc))
+        if private_pdf_fetcher is not None:
+            _notify_activity({
+                "event_type": "pdf_upload_failed",
+                "category": "paper",
+                "title": "PDF processing failed",
+                "description": str(metadata.get("title") or "")[:1000] or None,
+                "entity_type": "paper",
+                "entity_id": status_id,
+                "paper_id": status_id,
+                "status": "failed",
+                "idempotency_key": f"pdf_upload_failed:{status_id}:{job_id or 'sync'}",
+            })
         try:
             current_id = status_id if job_id is not None else metadata.get("id", paper_id)
             current = get_ingestion_status(owner_id, current_id) or {}

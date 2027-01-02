@@ -738,10 +738,10 @@ def test_staging_allowlist_and_phase12_hardening_artifacts(monkeypatch):
     assert "secrets.CHROMA_DATABASE" not in ci_yml
     assert "if: github.event_name == 'workflow_dispatch' && inputs.run_live_staging_tests == true" in ci_yml
     assert "          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}" in ci_yml
-    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 3
-    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 3
-    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 4
-    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 4
+    assert ci_yml.count("          SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 4
+    assert ci_yml.count("          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 4
+    assert ci_yml.count("          TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}") == 5
+    assert ci_yml.count("          TEST_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}") == 5
     assert "secrets.TEST_SUPABASE_USER_A_JWT" not in ci_yml
     assert "secrets.TEST_SUPABASE_USER_B_JWT" not in ci_yml
     for secret_name in (

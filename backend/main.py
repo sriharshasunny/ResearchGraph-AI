@@ -91,6 +91,8 @@ try:
         list_workspace_paper_states,
         list_owned_papers,
         list_research_activity,
+        get_research_activity_summary,
+        backfill_research_activity_snapshots,
         list_research_chat_messages,
         list_research_chat_sessions,
         list_owned_workspaces,
@@ -154,6 +156,8 @@ except ImportError:  # Supports Render's backend-root execution: uvicorn main:ap
         list_workspace_paper_states,
         list_owned_papers,
         list_research_activity,
+        get_research_activity_summary,
+        backfill_research_activity_snapshots,
         list_research_chat_messages,
         list_research_chat_sessions,
         list_owned_workspaces,
@@ -590,8 +594,19 @@ def _enforce_user_rate_limit(caller: AuthenticatedCaller, bucket: Literal["uploa
 def _record_activity_after_success(caller: AuthenticatedCaller, values: dict[str, Any]) -> None:
     try:
         record_research_activity(caller, values)
-    except PaperIdentityError:
-        logger.exception("Could not persist research activity event type=%s", values.get("event_type"))
+    except PaperIdentityError as exc:
+        logger.warning(
+            "event=activity_persist_failed event_type=%s category=%s exc=%s",
+            str(values.get("event_type") or "unknown"),
+            str(values.get("category") or "unknown"),
+            type(exc).__name__,
+        )
+    except Exception as exc:
+        logger.warning(
+            "event=activity_persist_unexpected_error event_type=%s exc=%s",
+            str(values.get("event_type") or "unknown"),
+            type(exc).__name__,
+        )
 
 
 @app.middleware("http")
@@ -719,7 +734,14 @@ class ResearchAskRequest(BaseModel):
 
 
 class ActivityEventCreateRequest(BaseModel):
-    event_type: Literal["paper_opened", "paper_search_performed", "graph_search_performed", "graph_exploration_performed"]
+    event_type: Literal[
+        "paper_opened",
+        "paper_search_performed",
+        "graph_opened",
+        "graph_search_performed",
+        "graph_exploration_performed",
+        "literature_review_exported",
+    ]
     title: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=1000)
     entity_type: str | None = Field(default=None, max_length=64)
@@ -1002,6 +1024,7 @@ def _enqueue_private_asset_ingestion(
                 force_rebuild=force_rebuild,
                 private_pdf_fetcher=_fetch_private_pdf,
                 on_asset_status=_sync_asset_status,
+                on_activity_event=lambda payload: _record_activity_after_success(caller, payload),
             )
         except Exception as exc:
             release_failed_claim(caller.user_id, paper_uuid, expected_job_id=claimed_job_id)
@@ -1614,6 +1637,18 @@ def ingest(
             paper_uuid = str(resolution.paper_id)
             worker_metadata = dict(provider_meta)
             legacy_keys = _candidate_legacy_keys(identifiers_to_resolve, worker_metadata, request.paper_id)
+            _record_activity_after_success(caller, {
+                "event_type": "paper_imported",
+                "category": "paper",
+                "title": "Imported research paper",
+                "description": str(provider_meta.get("title") or "")[:1000] or None,
+                "entity_type": "paper",
+                "entity_id": paper_uuid,
+                "paper_id": paper_uuid,
+                "status": "completed",
+                "metadata": {"source": str(provider_meta.get("source") or "")[:80]},
+                "idempotency_key": f"paper_imported:{paper_uuid}",
+            })
     except HTTPException:
         raise
     except PaperIdentityError as exc:
@@ -1666,6 +1701,7 @@ def ingest(
                 provider_metadata=worker_metadata,
                 job_id=claimed_job_id,
                 preferred_source_url=request.preferred_source_url,
+                on_activity_event=lambda payload: _record_activity_after_success(caller, payload),
             )
         except Exception as exc:
             release_failed_claim(caller.user_id, paper_uuid, expected_job_id=claimed_job_id)
@@ -1751,6 +1787,11 @@ def workspaces_update(
     workspace_id: str = Path(..., min_length=1, max_length=100),
     caller: AuthenticatedCaller = Depends(get_authenticated_caller),
 ):
+    old_ws = None
+    try:
+        old_ws = get_owned_workspace(caller, workspace_id)
+    except PaperIdentityError:
+        old_ws = None
     try:
         ws = update_owned_workspace(
             caller,
@@ -1764,8 +1805,43 @@ def workspaces_update(
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
-    event_type = "workspace_pinned" if request.pinned is not None and request.pinned != (not ws.pinned) else "workspace_renamed"
-    _record_activity_after_success(caller, {"event_type":event_type, "category":"workspace", "title":"Updated workspace", "description":ws.name, "entity_type":"workspace", "entity_id":str(ws.workspace_id), "workspace_id":str(ws.workspace_id), "status":"completed"})
+    if request.pinned is not None and (old_ws is None or old_ws.pinned != ws.pinned):
+        _record_activity_after_success(caller, {
+            "event_type": "workspace_pinned" if ws.pinned else "workspace_unpinned",
+            "category": "workspace",
+            "title": "Pinned workspace" if ws.pinned else "Unpinned workspace",
+            "description": ws.name,
+            "entity_type": "workspace",
+            "entity_id": str(ws.workspace_id),
+            "workspace_id": str(ws.workspace_id),
+            "status": "completed",
+        })
+    elif request.name is not None and (old_ws is None or old_ws.name != ws.name):
+        _record_activity_after_success(caller, {
+            "event_type": "workspace_renamed",
+            "category": "workspace",
+            "title": "Renamed workspace",
+            "description": ws.name,
+            "entity_type": "workspace",
+            "entity_id": str(ws.workspace_id),
+            "workspace_id": str(ws.workspace_id),
+            "status": "completed",
+        })
+    elif (
+        (request.description is not None and (old_ws is None or old_ws.description != ws.description))
+        or (request.notes is not None and (old_ws is None or old_ws.notes != ws.notes))
+        or (request.color is not None and (old_ws is None or old_ws.color != ws.color))
+    ):
+        _record_activity_after_success(caller, {
+            "event_type": "workspace_updated",
+            "category": "workspace",
+            "title": "Updated workspace",
+            "description": ws.name,
+            "entity_type": "workspace",
+            "entity_id": str(ws.workspace_id),
+            "workspace_id": str(ws.workspace_id),
+            "status": "completed",
+        })
     return _serialize_workspace(ws)
 
 
@@ -1822,6 +1898,16 @@ def workspace_folders_create(
         folder = create_workspace_folder(caller, workspace_id, name=request.name)
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "workspace_folder_created",
+        "category": "organization",
+        "title": "Created workspace folder",
+        "description": folder.name,
+        "entity_type": "folder",
+        "entity_id": str(folder.folder_id),
+        "workspace_id": str(folder.workspace_id),
+        "status": "completed",
+    })
     return _serialize_folder(folder)
 
 
@@ -1836,6 +1922,16 @@ def workspace_folders_rename(
         folder = rename_workspace_folder(caller, workspace_id, folder_id, name=request.name)
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "workspace_folder_renamed",
+        "category": "organization",
+        "title": "Renamed workspace folder",
+        "description": folder.name,
+        "entity_type": "folder",
+        "entity_id": str(folder.folder_id),
+        "workspace_id": str(folder.workspace_id),
+        "status": "completed",
+    })
     return _serialize_folder(folder)
 
 
@@ -1849,6 +1945,15 @@ def workspace_folders_delete(
         delete_workspace_folder(caller, workspace_id, folder_id)
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "workspace_folder_deleted",
+        "category": "organization",
+        "title": "Deleted workspace folder",
+        "entity_type": "folder",
+        "entity_id": folder_id,
+        "workspace_id": workspace_id,
+        "status": "completed",
+    })
     return {"workspace_id": workspace_id, "folder_id": folder_id, "deleted": True}
 
 
@@ -1887,6 +1992,15 @@ async def workspace_papers_upload(
     except PaperIdentityError as exc:
         METRICS.inc("pdf_upload_failures_total")
         _raise_identity_http_error(exc)
+
+    _record_activity_after_success(caller, {
+        "event_type": "pdf_upload_started",
+        "category": "paper",
+        "title": "Started PDF upload",
+        "description": sanitize_pdf_filename(file.filename or "document.pdf"),
+        "workspace_id": str(ws.workspace_id),
+        "status": "processing",
+    })
 
     uploaded_object_path: str | None = None
     try:
@@ -2063,6 +2177,19 @@ async def workspace_papers_upload(
         aliases = get_identifiers_for_paper(caller, stored_paper.paper_id) or tuple(identifiers_to_resolve)
         worker_metadata = _prepare_owned_worker_metadata(stored_paper, aliases)
         legacy_keys = _candidate_legacy_keys(aliases, worker_metadata)
+        _record_activity_after_success(caller, {
+            "event_type": "pdf_upload_completed",
+            "category": "paper",
+            "title": "Uploaded research PDF",
+            "description": stored_paper.title,
+            "entity_type": "paper",
+            "entity_id": paper_uuid,
+            "workspace_id": str(ws.workspace_id),
+            "paper_id": paper_uuid,
+            "status": "completed",
+            "metadata": {"duplicate_reused": duplicate_reused},
+            "idempotency_key": f"pdf_upload_completed:{asset.asset_id}",
+        })
         force_ingest = (not duplicate_reused) or asset.processing_status == "failed"
         ingestion_record = _enqueue_private_asset_ingestion(
             caller,
@@ -2094,8 +2221,24 @@ async def workspace_papers_upload(
             "ingestion": ingestion_record,
         }
     except HTTPException:
+        _record_activity_after_success(caller, {
+            "event_type": "pdf_upload_failed",
+            "category": "paper",
+            "title": "PDF upload failed",
+            "description": sanitize_pdf_filename(file.filename or "document.pdf"),
+            "workspace_id": str(ws.workspace_id),
+            "status": "failed",
+        })
         raise
     except PaperIdentityError as exc:
+        _record_activity_after_success(caller, {
+            "event_type": "pdf_upload_failed",
+            "category": "paper",
+            "title": "PDF upload failed",
+            "description": sanitize_pdf_filename(file.filename or "document.pdf"),
+            "workspace_id": str(ws.workspace_id),
+            "status": "failed",
+        })
         _raise_identity_http_error(exc)
     finally:
         staged.cleanup()
@@ -2197,6 +2340,16 @@ def _execute_single_paper_metadata_repair(
         metadata_repaired_at=repaired_at,
         existing_paper=stored,
     )
+    _record_activity_after_success(caller, {
+        "event_type": "paper_metadata_updated",
+        "category": "paper",
+        "title": "Updated paper metadata",
+        "description": updated.title,
+        "entity_type": "paper",
+        "entity_id": str(updated.paper_id),
+        "paper_id": str(updated.paper_id),
+        "status": "completed",
+    })
     return {
         **plan,
         "applied": True,
@@ -2470,6 +2623,23 @@ def workspace_papers_add(
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    paper_title = None
+    try:
+        paper_rec = get_owned_paper(caller, added_uuid)
+        paper_title = paper_rec.title if paper_rec else None
+    except PaperIdentityError:
+        paper_title = None
+    _record_activity_after_success(caller, {
+        "event_type": "paper_added_to_workspace",
+        "category": "paper",
+        "title": "Added paper to workspace",
+        "description": paper_title,
+        "entity_type": "paper",
+        "entity_id": str(added_uuid),
+        "workspace_id": workspace_id,
+        "paper_id": str(added_uuid),
+        "status": "completed",
+    })
     return {"workspace_id": workspace_id, "paper_id": added_uuid}
 
 
@@ -2493,6 +2663,18 @@ def workspace_papers_update_state(
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    if request.folder_id is not None or request.clear_folder or request.reading_status is not None:
+        _record_activity_after_success(caller, {
+            "event_type": "workspace_paper_organized",
+            "category": "organization",
+            "title": "Organized paper in workspace",
+            "entity_type": "paper",
+            "entity_id": resolved_paper_id,
+            "workspace_id": workspace_id,
+            "paper_id": resolved_paper_id,
+            "status": "completed",
+            "metadata": {"reading_status": updated.reading_status} if updated.reading_status else {},
+        })
     return _serialize_paper_state(updated)
 
 
@@ -2507,6 +2689,16 @@ def workspace_papers_remove(
         remove_paper_from_workspace(caller, workspace_id=workspace_id, paper_id=resolved_paper_id)
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "paper_removed_from_workspace",
+        "category": "paper",
+        "title": "Removed paper from workspace",
+        "entity_type": "paper",
+        "entity_id": resolved_paper_id,
+        "workspace_id": workspace_id,
+        "paper_id": resolved_paper_id,
+        "status": "completed",
+    })
     return {"workspace_id": workspace_id, "paper_id": resolved_paper_id, "removed": True}
 
 
@@ -2538,6 +2730,16 @@ def workspace_milestones_create(
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "workspace_milestone_created",
+        "category": "organization",
+        "title": "Created milestone",
+        "description": item.title,
+        "entity_type": "milestone",
+        "entity_id": str(item.milestone_id),
+        "workspace_id": str(item.workspace_id),
+        "status": "completed",
+    })
     return _serialize_milestone(item)
 
 
@@ -2561,6 +2763,16 @@ def workspace_milestones_update(
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "workspace_milestone_updated",
+        "category": "organization",
+        "title": "Completed milestone" if request.completed is True else "Updated milestone",
+        "description": item.title,
+        "entity_type": "milestone",
+        "entity_id": str(item.milestone_id),
+        "workspace_id": str(item.workspace_id),
+        "status": "completed",
+    })
     return _serialize_milestone(item)
 
 
@@ -2574,6 +2786,15 @@ def workspace_milestones_delete(
         delete_workspace_milestone(caller, workspace_id, milestone_id)
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "workspace_milestone_deleted",
+        "category": "organization",
+        "title": "Deleted milestone",
+        "entity_type": "milestone",
+        "entity_id": milestone_id,
+        "workspace_id": workspace_id,
+        "status": "completed",
+    })
     return {"workspace_id": workspace_id, "milestone_id": milestone_id, "deleted": True}
 
 
@@ -2765,6 +2986,19 @@ def graph_search(
         if cleaned_entity_type is not None:
             search_kwargs["entity_type"] = cleaned_entity_type
         results = get_graph_search(caller.user_id, cleaned_query, limit, **search_kwargs)
+        _record_activity_after_success(caller, {
+            "event_type": "graph_search_performed",
+            "category": "research",
+            "title": "Searched knowledge graph",
+            "description": cleaned_query,
+            "workspace_id": workspace_id.strip() if workspace_id and workspace_id.strip() else None,
+            "status": "completed",
+            "metadata": {
+                "query": cleaned_query,
+                "result_count": len(results) if isinstance(results, list) else 0,
+                **({"entity_type": cleaned_entity_type} if cleaned_entity_type else {}),
+            },
+        })
         return {"results": results}
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -2808,7 +3042,7 @@ def graph_discover(
     clean_etype = _clean_text(entity_type, "entity_type", min_len=1, max_len=40) if entity_type and entity_type.strip() else None
     clean_rtype = _clean_text(relation_type, "relation_type", min_len=1, max_len=40) if relation_type and relation_type.strip() else None
     try:
-        return discover_graph_insights(
+        payload = discover_graph_insights(
             caller.user_id,
             paper_ids=authorized_scope,
             query=clean_q,
@@ -2816,6 +3050,21 @@ def graph_discover(
             relation_type=clean_rtype,
             max_hops=max_hops,
         )
+        if clean_q or clean_etype or clean_rtype:
+            _record_activity_after_success(caller, {
+                "event_type": "graph_exploration_performed",
+                "category": "research",
+                "title": "Explored knowledge graph",
+                "description": clean_q or clean_etype or clean_rtype,
+                "workspace_id": workspace_id.strip() if workspace_id and workspace_id.strip() else None,
+                "status": "completed",
+                "metadata": {
+                    **({"query": clean_q} if clean_q else {}),
+                    **({"entity_type": clean_etype} if clean_etype else {}),
+                    **({"relation_type": clean_rtype} if clean_rtype else {}),
+                },
+            })
+        return payload
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -2920,8 +3169,9 @@ def research_messages_list(session_id: str, caller: AuthenticatedCaller = Depend
 def research_messages_create(session_id: str, request: ResearchMessageCreateRequest, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
     try:
         row = append_research_chat_message(caller, session_id, request.model_dump())
-        session = get_research_chat_session(caller, session_id)
-        _record_activity_after_success(caller, {"event_type":"research_question_asked", "category":"chat", "title":"Asked a research question", "entity_type":"session", "entity_id":session_id, "session_id":session_id, "workspace_id":session.get("workspace_id") if session else None, "status":"completed"})
+        if request.role == "user":
+            session = get_research_chat_session(caller, session_id)
+            _record_activity_after_success(caller, {"event_type":"research_question_asked", "category":"chat", "title":"Asked a research question", "entity_type":"session", "entity_id":session_id, "session_id":session_id, "workspace_id":session.get("workspace_id") if session else None, "status":"completed"})
         return row
     except PaperIdentityError as exc: _raise_identity_http_error(exc)
 
@@ -3133,11 +3383,49 @@ def activity_events_list(category: str | None = None, event_type: str | None = N
     return {"events":rows, "next_cursor":next_cursor, "has_more":has_more}
 
 
+@app.get("/api/activity/summary")
+def activity_events_summary(
+    category: str | None = None,
+    event_type: str | None = None,
+    workspace_id: str | None = None,
+    paper_id: str | None = None,
+    search: str | None = None,
+    date_from: str | None = Query(default=None, alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    caller: AuthenticatedCaller = Depends(get_authenticated_caller),
+):
+    return get_research_activity_summary(
+        caller,
+        category=category,
+        event_type=event_type,
+        workspace_id=workspace_id,
+        paper_id=paper_id,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+
+@app.post("/api/activity/backfill")
+def activity_events_backfill(caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
+    _enforce_user_rate_limit(caller, "heavy")
+    try:
+        counts = backfill_research_activity_snapshots(caller)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
+    return {"created": counts, "total_created": sum(counts.values())}
+
+
 @app.post("/api/activity/events", status_code=201)
 def activity_events_create(request: ActivityEventCreateRequest, caller: AuthenticatedCaller = Depends(get_authenticated_caller)):
     _enforce_user_rate_limit(caller, "query")
     values = request.model_dump()
-    category = "paper" if request.event_type == "paper_opened" else "search"
+    if request.event_type == "paper_opened":
+        category = "paper"
+    elif request.event_type == "paper_search_performed":
+        category = "search"
+    else:
+        category = "research"
     if request.paper_id:
         resolved_id = _resolve_single_paper_for_caller(caller, request.paper_id)
         paper = get_owned_paper(caller, resolved_id)
@@ -3157,8 +3445,12 @@ def activity_events_create(request: ActivityEventCreateRequest, caller: Authenti
         if request.workspace_id and session.get("workspace_id") != request.workspace_id:
             raise HTTPException(status_code=404, detail="Session does not belong to this workspace.")
     values.update(category=category, status="completed")
-    values["metadata"] = {k:v for k,v in request.metadata.items() if k in {"query", "source", "view"}}
-    return record_research_activity(caller, values)
+    allowed_meta_keys = {"query", "source", "view", "entity_type", "relation_type", "result_count", "format", "paper_count"}
+    values["metadata"] = {k: v for k, v in request.metadata.items() if k in allowed_meta_keys}
+    try:
+        return record_research_activity(caller, values)
+    except PaperIdentityError as exc:
+        _raise_identity_http_error(exc)
 
 
 @app.delete("/api/activity/events/{event_id}", status_code=204)
@@ -3827,7 +4119,7 @@ def literature_review(
         paper_ids=request.paper_ids,
     )
     try:
-        return generate_literature_review(
+        review_out = generate_literature_review(
             caller.user_id,
             authorized_ids,
             topic=request.topic,
@@ -3837,6 +4129,16 @@ def literature_review(
         )
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    _record_activity_after_success(caller, {
+        "event_type": "literature_review_created",
+        "category": "research",
+        "title": "Generated literature review",
+        "description": (request.topic or "").strip()[:200] or None,
+        "workspace_id": request.workspace_id,
+        "status": "completed",
+        "metadata": {"paper_count": len(authorized_ids), "citation_style": request.citation_style},
+    })
+    return review_out
 
 
 @app.post("/api/compare")
@@ -3851,7 +4153,7 @@ def compare_papers(
         paper_ids=request.paper_ids,
     )
     try:
-        return run_compare_papers(
+        comparison = run_compare_papers(
             caller.user_id,
             authorized_ids,
             focus_question=request.focus_question,
@@ -3859,6 +4161,16 @@ def compare_papers(
         )
     except PipelineError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    _record_activity_after_success(caller, {
+        "event_type": "paper_comparison_completed",
+        "category": "research",
+        "title": "Compared research papers",
+        "description": (request.focus_question or "").strip()[:200] or f"Compared {len(authorized_ids)} papers",
+        "workspace_id": request.workspace_id,
+        "status": "completed",
+        "metadata": {"paper_count": len(authorized_ids)},
+    })
+    return comparison
 
 
 class DeliverableSaveRequest(BaseModel):
@@ -3914,6 +4226,16 @@ def workflows_run(
             result.deliverable_id = saved["id"]
         except PaperIdentityError as exc:
             result.limitations.append(f"Deliverable could not be persisted to cloud storage ({exc}); transient result returned.")
+    wf_event_type = "research_gap_analysis_completed" if result.workflow_type == "research_gap_analysis" else "workflow_completed"
+    _record_activity_after_success(caller, {
+        "event_type": wf_event_type,
+        "category": "research",
+        "title": "Completed research gap analysis" if result.workflow_type == "research_gap_analysis" else f"Completed {result.workflow_type.replace('_', ' ')}",
+        "description": (result.question or "")[:200] or None,
+        "workspace_id": request.workspace_id,
+        "status": "completed" if result.status in {"completed", "partial"} else "failed",
+        "metadata": {"paper_count": len(authorized_ids), "workflow_type": result.workflow_type},
+    })
     return result.model_dump(mode="json")
 
 
@@ -3928,7 +4250,7 @@ def workflows_save_deliverable(
         paper_ids=request.paper_ids,
     )
     try:
-        return create_workflow_deliverable(
+        saved = create_workflow_deliverable(
             caller,
             workflow_type=request.workflow_type,
             title=request.title,
@@ -3941,6 +4263,18 @@ def workflows_save_deliverable(
         )
     except PaperIdentityError as exc:
         _raise_identity_http_error(exc)
+    _record_activity_after_success(caller, {
+        "event_type": "deliverable_saved",
+        "category": "research",
+        "title": "Saved research deliverable",
+        "description": request.title[:200],
+        "entity_type": "deliverable",
+        "entity_id": str(saved.get("id") or ""),
+        "workspace_id": request.workspace_id,
+        "status": "completed",
+        "metadata": {"workflow_type": request.workflow_type, "paper_count": len(authorized_ids)},
+    })
+    return saved
 
 
 @app.get("/api/workflows/deliverables")
