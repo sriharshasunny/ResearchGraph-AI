@@ -93,6 +93,7 @@ def _require_safe_staging_env() -> dict[str, str]:
     }
 
 
+@pytest.mark.staging_postgrest_only
 def test_live_staging_researcher_profiles_crud_rls_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = _require_safe_staging_env()
     monkeypatch.setenv("APP_ENV", "staging")

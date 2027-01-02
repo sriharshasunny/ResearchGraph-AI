@@ -8,13 +8,23 @@ import pytest
 from backend import staging_preflight
 
 
-def reject_production_environment() -> None:
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "staging_postgrest_only: live staging test using Supabase PostgREST only (exempt from direct Postgres DSN requirement while retaining all other staging safety checks).",
+    )
+
+
+def reject_production_environment(*, require_dsn: bool = True) -> None:
     app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
     if app_env in {"production", "prod"}:
         raise RuntimeError(
             "SAFETY BLOCK: Refusing to execute staging integration suite against APP_ENV=production."
         )
-    safety = staging_preflight.verify_non_production_staging_target(require_allowlist=True, require_dsn=True)
+    safety = staging_preflight.verify_non_production_staging_target(
+        require_allowlist=True,
+        require_dsn=require_dsn,
+    )
     if (safety.get("supabase_project_configured") or has_live_staging_supabase()) and not safety.get("verified_non_production"):
         raise RuntimeError(f"SAFETY BLOCK: {safety.get('reason')}")
 
@@ -78,5 +88,6 @@ def make_valid_academic_pdf_bytes(text: str) -> bytes:
 
 
 @pytest.fixture(autouse=True)
-def _guard_against_production():
-    reject_production_environment()
+def _guard_against_production(request: pytest.FixtureRequest):
+    postgrest_only = request.node.get_closest_marker("staging_postgrest_only") is not None
+    reject_production_environment(require_dsn=not postgrest_only)
