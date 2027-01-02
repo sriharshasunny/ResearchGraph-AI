@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  ArrowUpDown,
   ArrowUpRight,
   BookOpen,
   Bot,
@@ -13,7 +12,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Columns3,
   Copy,
   Database,
   Download,
@@ -27,7 +25,6 @@ import {
   FolderPlus,
   GitCompare,
   Layers,
-  LayoutGrid,
   ListChecks,
   LoaderCircle,
   MessageSquare,
@@ -43,7 +40,6 @@ import {
   Send,
   Sparkles,
   Square,
-  Table2,
   Trash2,
   Upload,
   X,
@@ -79,8 +75,6 @@ type ExamineTab = 'overview' | 'notes' | 'chunks' | 'graph';
 type RightPanelTab = 'chat' | 'tasks' | 'notes';
 type ChatEvidence = NonNullable<ChatMessage['citations']>[number];
 type StatusFilter = 'all' | ReadingStatus | 'indexed';
-type PaperViewMode = 'cards' | 'board' | 'table';
-type MatrixSortField = 'title' | 'year' | 'folder' | 'stage' | 'index';
 type UploadLifecyclePhase =
   | 'idle'
   | 'selected'
@@ -322,11 +316,7 @@ export const WorkspacesPage: React.FC = () => {
   const [addingPaperMode, setAddingPaperMode] = useState<'add' | 'index' | 'library' | null>(null);
   const [modalActionFeedback, setModalActionFeedback] = useState<{ type: 'info' | 'success' | 'error'; message: string } | null>(null);
 
-  // Workspace paper list, view, matrix sort & selection
-  const preferredView = (activeWorkspace.preferences?.viewMode as PaperViewMode) || 'cards';
-  const [localViewMode, setLocalViewMode] = useState<PaperViewMode>(preferredView);
-  const [matrixSortField, setMatrixSortField] = useState<MatrixSortField>('title');
-  const [matrixSortDir, setMatrixSortDir] = useState<'asc' | 'desc'>('asc');
+  // Workspace paper list & selection
   const [paperFilter, setPaperFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -567,11 +557,8 @@ export const WorkspacesPage: React.FC = () => {
       setIsWorkspacePickerOpen(false);
       setIsFolderPickerOpen(false);
       setActiveWorkspaceId(workspaceId);
-      const nextWs = workspaces.find(w => w.id === workspaceId);
-      const nextPrefView = (nextWs?.preferences?.viewMode as PaperViewMode) || 'cards';
-      setLocalViewMode(nextPrefView);
     },
-    [setActiveWorkspaceId, workspaces],
+    [setActiveWorkspaceId],
   );
 
   const handleDeleteWorkspace = useCallback((workspace: WorkspaceItem) => {
@@ -583,13 +570,6 @@ export const WorkspacesPage: React.FC = () => {
       onConfirm: () => deleteLocalWorkspace(workspace.id),
     });
   }, [confirm, deleteLocalWorkspace]);
-
-  const handleChangeViewMode = (mode: PaperViewMode) => {
-    setLocalViewMode(mode);
-    void updateWorkspaceMeta(activeWorkspace.id, {
-      preferences: { ...(activeWorkspace.preferences || {}), viewMode: mode },
-    }).catch(() => undefined);
-  };
 
   useEffect(() => {
     const messages = chatEndRef.current?.parentElement;
@@ -712,35 +692,10 @@ export const WorkspacesPage: React.FC = () => {
       }
       return (paperReadingStatus[paper.id] || 'to_read') === statusFilter;
     });
-
-    if (localViewMode !== 'table') return list;
-    return [...list].sort((a, b) => {
-      let cmp = 0;
-      if (matrixSortField === 'title') {
-        cmp = a.title.localeCompare(b.title);
-      } else if (matrixSortField === 'year') {
-        cmp = (a.year || 0) - (b.year || 0);
-      } else if (matrixSortField === 'folder') {
-        const fa = folderNameById.get(paperFolderMap[a.id] || '') || 'Unfiled';
-        const fb = folderNameById.get(paperFolderMap[b.id] || '') || 'Unfiled';
-        cmp = fa.localeCompare(fb);
-      } else if (matrixSortField === 'stage') {
-        const sa = paperReadingStatus[a.id] || 'to_read';
-        const sb = paperReadingStatus[b.id] || 'to_read';
-        cmp = sa.localeCompare(sb);
-      } else if (matrixSortField === 'index') {
-        const ia = Number(resolvePaperIndexStatus(a).vectorReady);
-        const ib = Number(resolvePaperIndexStatus(b).vectorReady);
-        cmp = ia - ib;
-      }
-      return matrixSortDir === 'asc' ? cmp : -cmp;
-    });
+    return list;
   }, [
     folderFilteredPapers,
     folderNameById,
-    localViewMode,
-    matrixSortDir,
-    matrixSortField,
     paperFilter,
     paperFolderMap,
     paperReadingStatus,
@@ -1944,15 +1899,6 @@ export const WorkspacesPage: React.FC = () => {
   const completedTasks = useMemo(() => projectTasks.filter(t => t.done), [projectTasks]);
   const activeColor = COLOR_STYLES[activeWorkspace.color || 'blue'];
 
-  const toggleMatrixSort = (field: MatrixSortField) => {
-    if (matrixSortField === field) {
-      setMatrixSortDir(d => (d === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setMatrixSortField(field);
-      setMatrixSortDir('asc');
-    }
-  };
-
   return (
     <div className="h-[calc(100dvh-64px)] min-h-0 overflow-y-auto min-[1140px]:overflow-hidden bg-transparent px-3 py-3 sm:px-4 lg:px-5 transition-colors duration-200">
       <div className="workspace-desktop-grid mx-auto flex min-[1140px]:h-full min-h-0 max-w-[1920px] flex-col gap-2 min-[860px]:grid lg:gap-3">
@@ -2793,7 +2739,7 @@ export const WorkspacesPage: React.FC = () => {
               </div>
 
               <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
-                <div className="relative min-w-0 flex-1 2xl:w-52 2xl:flex-none">
+                <div className="relative min-w-0 flex-1 2xl:w-64 2xl:flex-none">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
@@ -2802,33 +2748,6 @@ export const WorkspacesPage: React.FC = () => {
                     placeholder="Filter title, author, folder..."
                     className="h-7 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 pl-8 pr-2.5 text-[11px] text-slate-900 dark:text-white outline-none focus:border-blue-500"
                   />
-                </div>
-
-                <div className="inline-flex shrink-0 flex-nowrap rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5">
-                  {([
-                    { id: 'cards', label: 'Cards', title: 'Cards', icon: LayoutGrid },
-                    { id: 'board', label: 'Board', title: 'Stage Board', icon: Columns3 },
-                    { id: 'table', label: 'Matrix', title: 'Matrix', icon: Table2 },
-                  ] as Array<{ id: PaperViewMode; label: string; title: string; icon: typeof LayoutGrid }>).map(mode => {
-                    const Icon = mode.icon;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() => handleChangeViewMode(mode.id)}
-                        title={mode.title}
-                        aria-label={mode.title}
-                        className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-semibold transition ${
-                          localViewMode === mode.id
-                            ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs'
-                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                        }`}
-                      >
-                        <Icon className="h-3 w-3 shrink-0" />
-                        <span className="hidden sm:inline">{mode.label}</span>
-                      </button>
-                    );
-                  })}
                 </div>
               </div>
             </div>
@@ -2903,193 +2822,6 @@ export const WorkspacesPage: React.FC = () => {
                     <Search className="h-3.5 w-3.5" /> Add from Search
                   </button>
                 </div>
-              </div>
-            ) : localViewMode === 'board' ? (
-              <div className="grid gap-3 p-4 md:grid-cols-3 bg-transparent">
-                {([
-                  { status: 'to_read', title: 'To Read', accent: 'border-slate-300 dark:border-slate-700' },
-                  { status: 'reading', title: 'Reading', accent: 'border-blue-400 dark:border-blue-700' },
-                  { status: 'completed', title: 'Completed', accent: 'border-emerald-400 dark:border-emerald-700' },
-                ] as Array<{ status: ReadingStatus; title: string; accent: string }>).map(col => {
-                  const colPapers = filteredWorkspacePapers.filter(
-                    p => (paperReadingStatus[p.id] || 'to_read') === col.status,
-                  );
-                  return (
-                    <div key={col.status} className={`rg-glass rounded-xl border-t-2 ${col.accent} p-3 space-y-2.5`}>
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-800 dark:text-slate-100">{col.title}</span>
-                        <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-600 dark:text-slate-300">
-                          {colPapers.length}
-                        </span>
-                      </div>
-                      <div className="space-y-2">
-                        {colPapers.map(paper => {
-                          const assignedFolderName = folderNameById.get(paperFolderMap[paper.id] || '');
-                          return (
-                            <div key={paper.id} className="rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-900/50 p-2.5 space-y-2">
-                              <button
-                                type="button"
-                                onClick={() => openExaminer(paper, 'overview')}
-                                className="min-w-0 break-words text-left text-xs font-bold leading-snug text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400"
-                              >
-                                {paper.title}
-                              </button>
-                              <div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400">
-                                {assignedFolderName && (
-                                  <span className="rounded bg-amber-50 dark:bg-amber-950/50 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-300">
-                                    {assignedFolderName}
-                                  </span>
-                                )}
-                                {paper.year ? <span>{paper.year}</span> : null}
-                              </div>
-                              <div className="flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-slate-200/60 dark:border-slate-800">
-                                <button
-                                  type="button"
-                                  onClick={() => openExaminer(paper, 'overview')}
-                                  className="text-[10.5px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
-                                >
-                                  Examine
-                                </button>
-                                <select
-                                  aria-label={`Move stage for ${paper.title}`}
-                                  value={col.status}
-                                  onChange={e => setPaperReadingStatus(paper.id, e.target.value as ReadingStatus)}
-                                  className="h-6 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-1.5 text-[10px] font-medium text-slate-700 dark:text-slate-200"
-                                >
-                                  <option value="to_read">To Read</option>
-                                  <option value="reading">Reading</option>
-                                  <option value="completed">Completed</option>
-                                </select>
-                              </div>
-                            </div>
-                          );
-                        })}
-                        {colPapers.length === 0 && (
-                          <p className="py-4 text-center text-[11px] text-slate-400">No papers</p>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : localViewMode === 'table' ? (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/50 text-[10.5px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      <th className="py-2.5 pl-4 pr-2 w-8" />
-                      <th className="py-2.5 px-3">
-                        <button type="button" onClick={() => toggleMatrixSort('title')} className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-white">
-                          Paper <ArrowUpDown className="h-3 w-3" />
-                        </button>
-                      </th>
-                      <th className="py-2.5 px-3">
-                        <button type="button" onClick={() => toggleMatrixSort('year')} className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-white">
-                          Year <ArrowUpDown className="h-3 w-3" />
-                        </button>
-                      </th>
-                      <th className="py-2.5 px-3">
-                        <button type="button" onClick={() => toggleMatrixSort('folder')} className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-white">
-                          Folder <ArrowUpDown className="h-3 w-3" />
-                        </button>
-                      </th>
-                      <th className="py-2.5 px-3">
-                        <button type="button" onClick={() => toggleMatrixSort('stage')} className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-white">
-                          Stage <ArrowUpDown className="h-3 w-3" />
-                        </button>
-                      </th>
-                      <th className="py-2.5 px-3">
-                        <button type="button" onClick={() => toggleMatrixSort('index')} className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-white">
-                          Index <ArrowUpDown className="h-3 w-3" />
-                        </button>
-                      </th>
-                      <th className="py-2.5 pr-4 pl-2 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredWorkspacePapers.map(paper => {
-                      const status = resolvePaperIndexStatus(paper);
-                      const isVectorReady = status.vectorReady;
-                      return (
-                        <tr key={paper.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                          <td className="py-2.5 pl-4 pr-2">
-                            <input
-                              type="checkbox"
-                              checked={selectedIds.includes(paper.id)}
-                              onChange={() => toggleSelectPaper(paper.id)}
-                              aria-label={`Select ${paper.title}`}
-                              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
-                            />
-                          </td>
-                          <td className="py-2.5 px-3 max-w-[260px]">
-                            <button
-                              type="button"
-                              onClick={() => openExaminer(paper, 'overview')}
-                              className="max-w-full break-words text-left font-bold text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400"
-                            >
-                              {paper.title}
-                            </button>
-                            <span className="block truncate text-[10.5px] text-slate-500 dark:text-slate-400">
-                              {paper.authors.join(', ')}{paper.venue ? ` · ${paper.venue}` : ''}
-                              {paper.doi ? ` · DOI ${paper.doi}` : ''}
-                              {paper.localFileName ? ` · ${paper.localFileName}` : ''}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">{paper.year || '—'}</td>
-                          <td className="py-2.5 px-3">
-                            <select
-                              aria-label={`Folder for ${paper.title}`}
-                              value={paperFolderMap[paper.id] || ''}
-                              onChange={e => void assignPaperFolder(activeWorkspace.id, paper.id, e.target.value || null)}
-                              className="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 text-[11px] text-slate-700 dark:text-slate-200"
-                            >
-                              <option value="">Unfiled</option>
-                              {folderItems.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-                            </select>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <select
-                              aria-label={`Reading stage for ${paper.title}`}
-                              value={paperReadingStatus[paper.id] || 'to_read'}
-                              onChange={e => setPaperReadingStatus(paper.id, e.target.value as ReadingStatus)}
-                              className="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 text-[11px] text-slate-700 dark:text-slate-200"
-                            >
-                              <option value="to_read">To Read</option>
-                              <option value="reading">Reading</option>
-                              <option value="completed">Completed</option>
-                            </select>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <span className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                              isVectorReady
-                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
-                            }`}>
-                              {isVectorReady ? 'Ready' : paper.localUpload ? 'Local' : 'Unindexed'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 pr-4 pl-2 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => openExaminer(paper, 'overview')}
-                              className="mr-2 font-semibold text-blue-600 dark:text-blue-400 hover:underline"
-                            >
-                              Examine
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void removePaperFromWorkspaceState(paper.id).catch(() => undefined)}
-                              className="text-slate-400 hover:text-rose-600"
-                              title="Remove from workspace"
-                            >
-                              <Trash2 className="inline h-3.5 w-3.5" />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
               </div>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
