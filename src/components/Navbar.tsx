@@ -7,7 +7,6 @@ import {
   FolderKanban,
   LogOut,
   Menu,
-  PanelLeft,
   X,
   Moon,
   Network,
@@ -109,12 +108,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onLogout, isLoggingOut = false }
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-transparent text-slate-500 transition-[background-color,border-color,color,transform] duration-150 hover:bg-slate-100 hover:text-slate-900 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 dark:text-slate-400 dark:hover:bg-white/[0.07] dark:hover:text-white"
           >
             <span className={`motion-safe:transition-transform motion-safe:duration-200 ${isSidebarOpen ? 'rotate-90' : ''}`}>
-              {isSidebarOpen ? <X className="size-[19px] stroke-[1.9]" /> : (
-                <>
-                  <Menu className="size-[19px] stroke-[1.9] md:hidden" />
-                  <PanelLeft className="hidden size-[19px] stroke-[1.85] md:block" />
-                </>
-              )}
+              {isSidebarOpen ? <X className="size-[19px] stroke-[1.9]" /> : <Menu className="size-[19px] stroke-[1.9]" />}
             </span>
           </button>
         </div>

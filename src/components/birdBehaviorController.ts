@@ -241,26 +241,43 @@ export class BirdBehaviorController {
   }
 
   /**
-   * Pick a varied misty mountain valley/peak gap well left of the Earth globe
-   * so diving deep and re-emerging always blends naturally into the mountains.
+   * Compute actual visible half-extents at the foreground bird flight plane (z = foregroundZ),
+   * accounting for camera at z = 5.2, plus a generous horizontal buffer away from Earth.
+   */
+  private getHeroFlightBounds(anchors: BirdAnchors) {
+    const camZ = 5.2;
+    const depthRatio = (camZ - BIRD_CONFIG.foregroundZ) / camZ;
+    const fgHalfW = anchors.viewW * depthRatio;
+    const fgHalfH = anchors.viewH * depthRatio;
+    const gX = anchors.globePos.x || 0.95;
+    const globeLeftFg = (gX - anchors.globeRadius) * depthRatio;
+    // Stay clearly left of the Earth globe so the bird roams the whole hero instead of hugging Earth
+    const maxRightX = THREE.MathUtils.clamp(globeLeftFg - 0.34, -fgHalfW * 0.15, fgHalfW * 0.34);
+    const minLeftX = -fgHalfW * 0.90;
+    const minY = -fgHalfH * 0.44;
+    const maxY = fgHalfH * 0.84;
+    return { fgHalfW, fgHalfH, minLeftX, maxRightX, minY, maxY, depthRatio };
+  }
+
+  /**
+   * Pick a varied misty mountain valley/peak gap across the panoramic skyline
+   * well left of the Earth globe so diving deep and re-emerging spans the hero.
    */
   private pickMountainGap(anchors: BirdAnchors): THREE.Vector3 {
-    const gX = anchors.globePos.x || 0.85;
-    const vh = anchors.viewH;
-    const vw = anchors.viewW;
-    const maxSafeX = gX - anchors.globeRadius * 1.28;
+    const { minLeftX, maxRightX, fgHalfH } = this.getHeroFlightBounds(anchors);
+    const deepScale = (5.2 - BIRD_CONFIG.mountainDeepZ) / (5.2 - BIRD_CONFIG.foregroundZ);
 
     const gaps: Array<[number, number]> = [
-      // Deep misty valley just left of the tall central snowy spire
-      [-vw * 0.14, vh * 0.05],
-      // High alpine saddle right beside the central peak shoulder
-      [THREE.MathUtils.clamp(-vw * 0.01, -vw * 0.22, maxSafeX), vh * 0.22],
-      // Lower pine/foggy ridge pocket toward the mid-left mountains
-      [-vw * 0.28, -vh * 0.03],
-      // Upper misty ridge gap between central peak and Earth globe
-      [THREE.MathUtils.clamp(maxSafeX - 0.18, -vw * 0.05, maxSafeX), vh * 0.18],
       // Far left hazy summit valley
-      [-vw * 0.38, vh * 0.10],
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.12), fgHalfH * 0.22],
+      // Left-mid foggy pine ridge pocket
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.34), fgHalfH * 0.02],
+      // Deep misty valley just left of the tall central snowy spire
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.58), fgHalfH * 0.16],
+      // High alpine saddle near the central peak shoulder
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.78), fgHalfH * 0.42],
+      // Upper misty ridge gap well clear of Earth
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.92), fgHalfH * 0.28],
     ];
 
     let idx = Math.floor(Math.random() * gaps.length);
@@ -269,30 +286,25 @@ export class BirdBehaviorController {
     }
     this.lastMountainGap = idx;
     const [gx, gy] = gaps[idx];
-    // Compensate for perspective at deep Z so the bird enters/exits right along the visible mountain ridge
     return new THREE.Vector3(
-      gx * 1.65 + randRange(-0.18, 0.18),
-      gy * 1.45 + randRange(-0.10, 0.10),
+      gx * deepScale + randRange(-0.18, 0.18),
+      gy * deepScale + randRange(-0.08, 0.08),
       BIRD_CONFIG.mountainDeepZ
     );
   }
 
   /**
-   * Pick a varied research-paper pickup spot around the hero sky.
+   * Pick a varied research-paper pickup spot across the wide hero sky (away from Earth).
    */
   private pickRandomPaperSpot(anchors: BirdAnchors): THREE.Vector3 {
-    const gX = anchors.globePos.x || 0.85;
-    const vw = anchors.viewW;
-    const vh = anchors.viewH;
-    const rightLimit = gX - anchors.globeRadius * 1.14;
-    const baseY = anchors.skyBaselineY;
+    const { minLeftX, maxRightX, minY, maxY } = this.getHeroFlightBounds(anchors);
 
     const candidates: THREE.Vector3[] = [
-      new THREE.Vector3(-vw * 0.32, Math.max(-vh * 0.10, baseY + 0.06), 1.54),
-      new THREE.Vector3(THREE.MathUtils.lerp(-vw * 0.18, rightLimit, 0.50), Math.min(vh * 0.34, baseY + 0.56), 1.50),
-      new THREE.Vector3(THREE.MathUtils.lerp(-vw * 0.08, rightLimit, 0.62), Math.max(0.06, baseY + 0.14), 1.52),
-      new THREE.Vector3(-vw * 0.22, Math.min(vh * 0.38, baseY + 0.60), 1.54),
-      new THREE.Vector3(rightLimit - 0.08, baseY + 0.28, 1.50),
+      new THREE.Vector3(THREE.MathUtils.lerp(minLeftX, maxRightX, 0.12), THREE.MathUtils.lerp(minY, maxY, 0.78), 1.54),
+      new THREE.Vector3(THREE.MathUtils.lerp(minLeftX, maxRightX, 0.20), THREE.MathUtils.lerp(minY, maxY, 0.20), 1.54),
+      new THREE.Vector3(THREE.MathUtils.lerp(minLeftX, maxRightX, 0.48), THREE.MathUtils.lerp(minY, maxY, 0.80), 1.50),
+      new THREE.Vector3(THREE.MathUtils.lerp(minLeftX, maxRightX, 0.62), THREE.MathUtils.lerp(minY, maxY, 0.30), 1.52),
+      new THREE.Vector3(THREE.MathUtils.lerp(minLeftX, maxRightX, 0.88), THREE.MathUtils.lerp(minY, maxY, 0.62), 1.50),
     ];
 
     let idx = Math.floor(Math.random() * candidates.length);
@@ -301,29 +313,35 @@ export class BirdBehaviorController {
     }
     this.pickupSpotIndex = idx;
     const chosen = candidates[idx].clone();
-    chosen.x = THREE.MathUtils.clamp(chosen.x + randRange(-0.10, 0.10), -vw * 0.40, rightLimit);
-    chosen.y = THREE.MathUtils.clamp(chosen.y + randRange(-0.06, 0.06), Math.max(-vh * 0.08, baseY + 0.04), vh * 0.40);
+    chosen.x = THREE.MathUtils.clamp(chosen.x + randRange(-0.10, 0.10), minLeftX, maxRightX);
+    chosen.y = THREE.MathUtils.clamp(chosen.y + randRange(-0.06, 0.06), minY, maxY);
     return chosen;
   }
 
   /**
-   * Pick a varied open-sky destination so the bird soars continuously across
-   * the mountains, upper galaxy sky, valley mist, and near the glowing globe.
+   * Pick varied waypoints spanning the ENTIRE hero section — far left, center,
+   * upper sky, lower misty valley — while keeping a clean distance from the Earth.
    */
   private pickFreeRoamWaypoint(anchors: BirdAnchors): THREE.Vector3 {
-    const gX = anchors.globePos.x || 0.85;
-    const vw = anchors.viewW;
-    const vh = anchors.viewH;
-    const rightLimit = gX - anchors.globeRadius * 0.94;
-    const baseY = anchors.skyBaselineY;
+    const { minLeftX, maxRightX, minY, maxY } = this.getHeroFlightBounds(anchors);
 
     const zones: Array<[number, number, number]> = [
-      [-vw * 0.32, Math.min(vh * 0.38, baseY + 0.62), 1.56],
-      [THREE.MathUtils.lerp(-vw * 0.16, rightLimit, 0.44), Math.min(vh * 0.40, baseY + 0.68), 1.44],
-      [rightLimit - 0.12, baseY + 0.34, 1.52],
-      [THREE.MathUtils.lerp(-vw * 0.05, rightLimit, 0.56), Math.max(baseY + 0.18, 0.08), 1.58],
-      [gX - anchors.globeRadius * 0.58, Math.min(vh * 0.36, baseY + 0.58), 1.66],
-      [-vw * 0.24, baseY + 0.40, 1.46],
+      // Far left high sky (over badge/headline)
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.06), THREE.MathUtils.lerp(minY, maxY, 0.86), 1.54],
+      // Far left mid sky (wide left sweep)
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.10), THREE.MathUtils.lerp(minY, maxY, 0.42), 1.58],
+      // Lower-left misty valley above books/chips
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.24), THREE.MathUtils.lerp(minY, maxY, 0.12), 1.56],
+      // Upper center-left clouds
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.42), THREE.MathUtils.lerp(minY, maxY, 0.90), 1.46],
+      // Mid center mountain ridge
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.56), THREE.MathUtils.lerp(minY, maxY, 0.54), 1.52],
+      // Lower center misty valley
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.70), THREE.MathUtils.lerp(minY, maxY, 0.18), 1.56],
+      // Upper center-right open sky (kept well left of Earth)
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.94), THREE.MathUtils.lerp(minY, maxY, 0.74), 1.48],
+      // Mid right open sky (kept well left of Earth)
+      [THREE.MathUtils.lerp(minLeftX, maxRightX, 0.88), THREE.MathUtils.lerp(minY, maxY, 0.42), 1.52],
     ];
 
     let idx = Math.floor(Math.random() * zones.length);
@@ -333,9 +351,9 @@ export class BirdBehaviorController {
     this.lastRoamZone = idx;
     const [zx, zy, zz] = zones[idx];
     return new THREE.Vector3(
-      THREE.MathUtils.clamp(zx + randRange(-0.14, 0.14), -vw * 0.46, gX - anchors.globeRadius * 0.50),
-      THREE.MathUtils.clamp(zy + randRange(-0.08, 0.08), Math.max(0.08, baseY + 0.16), vh * 0.42),
-      THREE.MathUtils.clamp(zz + randRange(-0.06, 0.06), 1.24, 1.76)
+      THREE.MathUtils.clamp(zx + randRange(-0.14, 0.14), minLeftX, maxRightX),
+      THREE.MathUtils.clamp(zy + randRange(-0.08, 0.08), minY, maxY),
+      THREE.MathUtils.clamp(zz + randRange(-0.06, 0.06), 1.24, 1.74)
     );
   }
 
@@ -579,17 +597,17 @@ export class BirdBehaviorController {
             this.roamWaypointTimer = randRange(2.0, 3.4);
           }
 
+          const bounds = this.getHeroFlightBounds(anchors);
           this.tmpVec.subVectors(this.roamWaypoint, this.pos);
           const targetDist = this.tmpVec.length() || 1;
-          this.roamSpeed = THREE.MathUtils.lerp(this.roamSpeed, isGliding ? 0.72 : 0.90, Math.min(1, dt * 1.8));
+          this.roamSpeed = THREE.MathUtils.lerp(this.roamSpeed, isGliding ? 0.92 : 1.18, Math.min(1, dt * 1.8));
           this.tmpVec.multiplyScalar(this.roamSpeed / targetDist);
           this.flyVel.lerp(this.tmpVec, Math.min(1, dt * 2.1));
           this.pos.addScaledVector(this.flyVel, dt);
 
-          const gX = anchors.globePos.x || 0.85;
-          this.pos.x = THREE.MathUtils.clamp(this.pos.x, -anchors.viewW * 0.48, gX - anchors.globeRadius * 0.48);
-          this.pos.y = THREE.MathUtils.clamp(this.pos.y, Math.max(0.08, anchors.skyBaselineY + 0.14), anchors.viewH * 0.44);
-          this.pos.z = THREE.MathUtils.clamp(this.pos.z, 1.24, 1.78);
+          this.pos.x = THREE.MathUtils.clamp(this.pos.x, bounds.minLeftX, bounds.maxRightX);
+          this.pos.y = THREE.MathUtils.clamp(this.pos.y, bounds.minY, bounds.maxY);
+          this.pos.z = THREE.MathUtils.clamp(this.pos.z, 1.24, 1.74);
 
           const readyToDive =
             this.paperSubPhase === 'done'

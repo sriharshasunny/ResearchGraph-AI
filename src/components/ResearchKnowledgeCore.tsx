@@ -255,7 +255,7 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     renderer.setPixelRatio(activeDpr);
     renderer.setClearColor(0x000000, 0); // 100% transparent clear
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.24;
+    renderer.toneMappingExposure = 1.15;
 
     const scene = new THREE.Scene();
     scene.background = null;
@@ -264,16 +264,16 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     camera.position.set(0, 0.08, 5.2);
     camera.lookAt(0, 0, 0);
 
-    // ── Lighting (Bright Balanced Daylight & Soft Sky Fill) ──
-    const sunDir = new THREE.Vector3(-0.56, 0.36, 0.74).normalize();
-    const sunLight = new THREE.DirectionalLight(0xfff8ee, 1.85);
+    // ── Lighting (Natural Sun & Soft Sky Fill) ──
+    const sunDir = new THREE.Vector3(-0.62, 0.38, 0.69).normalize();
+    const sunLight = new THREE.DirectionalLight(0xfff5e6, 1.6);
     sunLight.position.copy(sunDir).multiplyScalar(20);
     scene.add(sunLight);
 
-    const ambientLight = new THREE.AmbientLight(0xe4efff, 0.92);
+    const ambientLight = new THREE.AmbientLight(0xdde8ff, 0.65);
     scene.add(ambientLight);
 
-    const spaceBackLight = new THREE.DirectionalLight(0x60c5ff, 0.72);
+    const spaceBackLight = new THREE.DirectionalLight(0x38bdf8, 0.45);
     spaceBackLight.position.set(4, -2, -6);
     scene.add(spaceBackLight);
 
@@ -457,9 +457,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           const ob = 0.8 + 0.4 * fbm(px * 8, sla * 8, pz * 8, 2);
           const oi = sm(72, 82, la + (n1 - 0.5) * 10) * 0.9;
 
-          let orr = lerp(18, 48, sh) * ob;
-          let og = lerp(58, 128, sh) * ob;
-          let obb = lerp(112, 182, sh) * ob;
+          let orr = lerp(6, 24, sh) * ob;
+          let og = lerp(26, 96, sh) * ob;
+          let obb = lerp(62, 130, sh) * ob;
           orr = lerp(orr, 235, oi);
           og = lerp(og, 240, oi);
           obb = lerp(obb, 248, oi);
@@ -601,32 +601,28 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
           vec3 Vv = normalize(cameraPosition - vP);
           float nd = dot(N, sun);
 
-          // Luminous atmospheric daylight wrap so oceans & shaded hemisphere stay bright & vibrant:
-          float lit = smoothstep(-0.42, 0.45, nd);
-          float dif = mix(max(nd, 0.0), pow(max(nd * 0.52 + 0.48, 0.0), 1.3), 0.55);
-          float ambient = 0.68 + 0.16 * max(0.0, dot(N, vec3(0.0, 1.0, 0.0)));
+          // Ambient daylight baseline so the shaded side is softly lit by alpine mountain sky:
+          float lit = smoothstep(-0.25, 0.4, nd);
+          float dif = max(nd, 0.0);
+          float ambient = 0.56 + 0.14 * max(0.0, dot(N, vec3(0.0, 1.0, 0.0)));
 
           vec3 day = texture2D(dayT, vUv).rgb;
           vec3 nl = texture2D(nightT, vUv).rgb;
           float sp = texture2D(specT, vUv).r;
 
-          // Lift dark oceans into rich sapphire blue while keeping continents crisp & natural:
-          vec3 liftedOcean = day * 1.48 + vec3(0.025, 0.105, 0.24);
-          vec3 baseAlbedo = mix(day * 1.12, liftedOcean, sp * 0.88);
+          vec3 lightColor = mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.96, 0.9), lit);
+          vec3 col = day * (ambient + 0.85 * dif) * lightColor;
 
-          vec3 lightColor = mix(vec3(0.80, 0.90, 1.0), vec3(1.0, 0.97, 0.92), lit);
-          vec3 col = baseAlbedo * (ambient + 0.72 * dif) * lightColor;
-
-          // Soft golden research city lights subtly glowing on the cooler hemisphere:
-          col += nl * (1.0 - lit) * 0.88;
+          // Soft golden research city lights visible on the shaded hemisphere:
+          col += nl * (1.0 - lit) * 1.15;
 
           // Ocean specular glint
           vec3 H = normalize(sun + Vv);
-          col += vec3(0.92, 0.97, 1.0) * pow(max(dot(N, H), 0.0), 120.0) * sp * 0.42 * smoothstep(-0.18, 0.15, nd);
+          col += vec3(0.9, 0.95, 1.0) * pow(max(dot(N, H), 0.0), 160.0) * sp * 0.55 * step(-0.05, nd);
 
-          // Luminous atmospheric limb Fresnel directly on Earth's surface:
-          float f = pow(1.0 - max(dot(N, Vv), 0.0), 2.6);
-          col += vec3(0.38, 0.74, 1.0) * f * (0.58 + 0.90 * smoothstep(-0.4, 0.55, nd));
+          // Natural atmospheric limb Fresnel directly on Earth's surface (No outer mesh, zero black ring):
+          float f = pow(1.0 - max(dot(N, Vv), 0.0), 3.0);
+          col += vec3(0.32, 0.62, 1.0) * f * (0.35 + 0.85 * smoothstep(-0.25, 0.5, nd));
 
           gl_FragColor = vec4(col, 1.0);
         }
@@ -636,72 +632,18 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
     const earthMesh = new THREE.Mesh(new THREE.SphereGeometry(GLOBE_R, perf.earthWSeg, perf.earthHSeg), earthMat);
     spinGroup.add(earthMesh);
 
-    // Subtle outer atmospheric glow halo + thin BackSide corona shell for a luminous space-Earth aura
-    const atmoHalo = spr(glowT, 0x5bb8ff, GLOBE_R * 2.95, 0.38, masterGlobe);
-    atmoHalo.position.set(0, 0, -0.06);
-
-    const atmoShellMat = new THREE.ShaderMaterial({
-      uniforms: {
-        glowColor: { value: new THREE.Color(0x5ec6ff) },
-      },
-      vertexShader: `
-        varying vec3 vN, vP;
-        void main() {
-          vN = normalize(mat3(modelMatrix) * normal);
-          vec4 w = modelMatrix * vec4(position, 1.0);
-          vP = w.xyz;
-          gl_Position = projectionMatrix * viewMatrix * w;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 glowColor;
-        varying vec3 vN, vP;
-        void main() {
-          vec3 N = normalize(vN);
-          vec3 V = normalize(cameraPosition - vP);
-          // BackSide normals point outward, so dot(N, V) is 0 at the outer silhouette and
-          // increasingly negative toward Earth's limb; glow peaks hugging the limb and dissolves outward.
-          float rim = pow(clamp(-dot(N, V) * 1.45, 0.0, 1.0), 2.6);
-          gl_FragColor = vec4(glowColor, rim * 0.65);
-        }
-      `,
-      side: THREE.BackSide,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    const atmoShell = new THREE.Mesh(
-      new THREE.SphereGeometry(GLOBE_R * 1.13, perf.cloudWSeg, perf.cloudHSeg),
-      atmoShellMat
-    );
-    masterGlobe.add(atmoShell);
-
-    // Natural Clouds Layer from landing page
+    // Natural Clouds Layer from landing page (4-steps-old bright procedural Earth)
     const cloudsMesh = new THREE.Mesh(
       new THREE.SphereGeometry(GLOBE_R * 1.012, perf.cloudWSeg, perf.cloudHSeg),
       new THREE.MeshLambertMaterial({
         map: E.cloud,
         transparent: true,
         depthWrite: false,
-        opacity: 0.68,
+        opacity: 0.65,
         blending: THREE.AdditiveBlending
       })
     );
     spinGroup.add(cloudsMesh);
-
-    // Keep the procedural Earth until the detailed surface has decoded.
-    const loader = new THREE.TextureLoader();
-    const detail = loader.load('/earth_atmos_2048.jpg', map => {
-      if (disposed) return;
-      map.anisotropy = maxAniso;
-      earthMat.uniforms.dayT.value = map;
-    });
-    const cloudDetail = loader.load('/earth_clouds_1024.png', map => {
-      if (disposed) return;
-      map.anisotropy = maxAniso;
-      cloudsMesh.material.map = map;
-      cloudsMesh.material.opacity = 0.58;
-    });
 
     // Subtle Ambient Research Constellation Particles (Twinkling subtle stars/dust across hero mountains)
     const DUST_COUNT = perf.dustCount;
@@ -1317,9 +1259,9 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const vh = 5.2 * Math.tan(THREE.MathUtils.degToRad(19));
       const vw = vh * (W / H);
       if (W >= 1150) {
-        tmpBaseGlobePos.set(0.35 * vw, 0, 0);
+        tmpBaseGlobePos.set(0.41 * vw, 0, 0);
       } else if (W >= 900) {
-        tmpBaseGlobePos.set(0.30 * vw, 0, 0);
+        tmpBaseGlobePos.set(0.35 * vw, 0, 0);
       } else {
         tmpBaseGlobePos.set(0, -vh * 0.28, 0);
       }
@@ -1353,12 +1295,12 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
         const ay = G_Y + screenGlobeR * Math.sin(rimAngle);
         pillBaseAnchorY[p.id] = ay;
 
-        const baseLineLen = 46;
-        const contourOffset = Math.cos(tSlot * (Math.PI * 0.48)) * 32;
+        const baseLineLen = 40;
+        const contourOffset = Math.cos(tSlot * (Math.PI * 0.48)) * 28;
         let startX = ax + baseLineLen + contourOffset;
-        const maxStartX = W - 185;
+        const maxStartX = W - 180;
         if (startX > maxStartX) startX = maxStartX;
-        if (startX < ax + 28) startX = ax + 28;
+        if (startX < ax + 24) startX = ax + 24;
 
         nextPos[p.id] = { x: startX, y: py, startX, startY: py, ax, ay };
       });
@@ -1519,10 +1461,10 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       const vw = vh * (W / H);
       const bobY = Math.sin(elapsed * 0.9) * 0.03;
       if (W >= 1150) {
-        masterGlobe.position.x = 0.35 * vw;
+        masterGlobe.position.x = 0.41 * vw;
         masterGlobe.position.y = bobY;
       } else if (W >= 900) {
-        masterGlobe.position.x = 0.30 * vw;
+        masterGlobe.position.x = 0.35 * vw;
         masterGlobe.position.y = bobY;
       } else {
         masterGlobe.position.x = 0;
@@ -1851,8 +1793,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       dragSurface.removeEventListener('pointercancel', onPointerUp);
       billEdge.geometry.dispose();
       billEdge.material.dispose();
-      detail.dispose();
-      cloudDetail.dispose();
       Object.values(E).forEach(texture => texture.dispose());
       legGeo.dispose();
       toeGeo.dispose();
@@ -1860,9 +1800,6 @@ export const ResearchKnowledgeCore: React.FC<ResearchKnowledgeCoreProps> = ({ on
       mLeg.dispose();
       eyelidGeo.dispose();
       eyelidMat.dispose();
-      atmoShell.geometry.dispose();
-      atmoShellMat.dispose();
-      atmoHalo.material.dispose();
       paperHaloMat.dispose();
       renderer.dispose();
     };
