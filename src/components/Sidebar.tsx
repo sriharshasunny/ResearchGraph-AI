@@ -22,21 +22,21 @@ const navGroups = [
   {
     group: 'Overview & Library',
     items: [
-      { id: 'dashboard', label: 'Home', rail: 'Home', description: 'Dashboard & overview', icon: Home, iconClass: 'text-blue-600 dark:text-sky-400 bg-blue-50 dark:bg-blue-500/15 border-blue-100 dark:border-blue-400/20' },
-      { id: 'workspace', label: 'Workspace', rail: 'Space', description: 'Projects, upload & chat', icon: FolderKanban, iconClass: 'text-sky-600 dark:text-cyan-400 bg-sky-50 dark:bg-sky-500/15 border-sky-100 dark:border-sky-400/20' },
-      { id: 'search', label: 'Search', rail: 'Search', description: 'Find papers & authors', icon: Search, iconClass: 'text-fuchsia-600 dark:text-fuchsia-400 bg-fuchsia-50 dark:bg-fuchsia-500/15 border-fuchsia-100 dark:border-fuchsia-400/20' },
-      { id: 'saved', label: 'Saved', rail: 'Saved', description: 'Your saved papers', icon: Bookmark, iconClass: 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-500/15 border-rose-100 dark:border-rose-400/20' },
-      { id: 'history', label: 'History', rail: 'History', description: 'Recent activity', icon: Clock3, iconClass: 'text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/15 border-indigo-100 dark:border-indigo-400/20' },
+      { id: 'dashboard', label: 'Home', rail: 'Home', description: 'Dashboard & overview', icon: Home },
+      { id: 'workspace', label: 'Workspace', rail: 'Workspace', description: 'Projects, upload & chat', icon: FolderKanban },
+      { id: 'search', label: 'Search', rail: 'Search', description: 'Find papers & authors', icon: Search },
+      { id: 'saved', label: 'Saved', rail: 'Saved', description: 'Your saved papers', icon: Bookmark },
+      { id: 'history', label: 'History', rail: 'History', description: 'Recent activity', icon: Clock3 },
     ],
   },
   {
     group: 'Research Intelligence',
     items: [
-      { id: 'chat', label: 'Chat', rail: 'Chat', description: 'Grounded RAG assistant', icon: MessageSquare, iconClass: 'text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-500/15 border-violet-100 dark:border-violet-400/20' },
-      { id: 'graph', label: 'Graph', rail: 'Graph', description: 'Neo4j knowledge explorer', icon: Network, iconClass: 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/15 border-emerald-100 dark:border-emerald-400/20' },
-      { id: 'compare', label: 'Compare', rail: 'Compare', description: 'Compare methods & results', icon: GitCompare, iconClass: 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/15 border-amber-100 dark:border-amber-400/20' },
-      { id: 'literature', label: 'Review', rail: 'Review', description: 'Literature synthesis', icon: BookOpen, iconClass: 'text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-500/15 border-purple-100 dark:border-purple-400/20' },
-      { id: 'gaps', label: 'Gaps', rail: 'Gaps', description: 'Candidate research gaps', icon: Activity, iconClass: 'text-cyan-600 dark:text-cyan-400 bg-cyan-50 dark:bg-cyan-500/15 border-cyan-100 dark:border-cyan-400/20' },
+      { id: 'chat', label: 'Chat', rail: 'Chat', description: 'Grounded RAG assistant', icon: MessageSquare },
+      { id: 'graph', label: 'Graph', rail: 'Graph', description: 'Neo4j knowledge explorer', icon: Network },
+      { id: 'compare', label: 'Compare', rail: 'Compare', description: 'Compare methods & results', icon: GitCompare },
+      { id: 'literature', label: 'Review', rail: 'Review', description: 'Literature synthesis', icon: BookOpen },
+      { id: 'gaps', label: 'Gaps', rail: 'Gaps', description: 'Candidate research gaps', icon: Activity },
     ],
   },
 ] as const;
@@ -44,7 +44,6 @@ const navGroups = [
 export const Sidebar: React.FC = () => {
   const { activePage, setActivePage, isSidebarOpen, toggleSidebar, workspaces, activeWorkspace } = useApp();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-  const [tooltip, setTooltip] = useState<{ label: string; top: number } | null>(null);
   const reduceMotion = useReducedMotion();
   const wasOpenRef = useRef(false);
 
@@ -75,6 +74,14 @@ export const Sidebar: React.FC = () => {
     wasOpenRef.current = isSidebarOpen;
   }, [isSidebarOpen, restoreToggleFocus]);
 
+  // Move keyboard focus into the drawer without scrolling the page behind it.
+  useEffect(() => {
+    if (!isSidebarOpen) return;
+    const nav = document.querySelector('#primary-sidebar-drawer nav');
+    const target = nav?.querySelector<HTMLButtonElement>('[aria-current="page"]') ?? nav?.querySelector('button');
+    target?.focus({ preventScroll: true });
+  }, [isSidebarOpen]);
+
   // Close drawer on Escape
   useEffect(() => {
     if (!isSidebarOpen) return;
@@ -102,18 +109,18 @@ export const Sidebar: React.FC = () => {
   const renderExpandedContent = (surfaceId: string) => (
     <>
       <nav aria-label="Primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3">
-        <div className="flex flex-col gap-4 px-3">
+        <div className="flex flex-col gap-3 px-3">
           {navGroups.map(({ group, items }, groupIndex) => (
             <div
               key={group}
-              className={`flex flex-col gap-1 ${
-                groupIndex > 0 ? 'border-t border-slate-200 pt-4 dark:border-slate-800' : ''
+              className={`flex flex-col gap-0.5 ${
+                groupIndex > 0 ? 'border-t border-slate-200/75 pt-3 dark:border-white/[0.07]' : ''
               }`}
             >
-              <p className="px-2.5 pb-1 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500 dark:text-slate-400">
+              <p className="px-2.5 pb-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
                 {group}
               </p>
-              {items.map(({ id, label, description, icon: Icon, iconClass }) => {
+              {items.map(({ id, label, description, icon: Icon }) => {
                 const isActive =
                   activePage === id ||
                   (id === 'workspace' && activePage === 'papers') ||
@@ -126,36 +133,38 @@ export const Sidebar: React.FC = () => {
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    className={`group relative flex h-[52px] w-full items-center gap-3 rounded-xl px-2.5 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0B1220] ${
+                    className={`group relative flex h-[clamp(44px,calc(10dvh-26px),52px)] w-full items-center gap-3 rounded-xl px-2.5 text-left transition-[background-color,color,transform] duration-150 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-1 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#081020] ${
                       isActive
-                        ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-sky-300'
-                        : 'bg-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-800/80 dark:hover:text-white'
+                        ? 'bg-gradient-to-r from-blue-50 via-blue-50/80 to-indigo-50/40 text-blue-700 ring-1 ring-inset ring-blue-200/70 dark:from-blue-500/15 dark:via-blue-500/10 dark:to-transparent dark:text-sky-300 dark:ring-sky-400/20'
+                        : 'bg-transparent text-slate-700 hover:bg-slate-100/85 hover:text-slate-950 dark:text-slate-200 dark:hover:bg-white/[0.055] dark:hover:text-white'
                     }`}
                   >
                     {isActive && (
                       <motion.span
                         layoutId={`sidebar-active-bar-${surfaceId}`}
                         aria-hidden="true"
-                        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 430, damping: 35 }}
-                        className="pointer-events-none absolute inset-y-2 left-0 w-[3.5px] rounded-r-full bg-blue-600 dark:bg-sky-400"
+                        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 450, damping: 36 }}
+                        className="pointer-events-none absolute inset-y-2.5 left-0 w-[3.5px] rounded-r-full bg-gradient-to-b from-blue-500 to-indigo-600 shadow-[0_0_8px_rgba(37,99,235,0.45)] dark:from-sky-400 dark:to-blue-500"
                       />
                     )}
                     <span
-                      className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg border transition-colors ${iconClass}`}
+                      className={`grid size-8 shrink-0 place-items-center rounded-[10px] transition-[background-color,color,box-shadow] duration-150 ${isActive
+                        ? 'bg-gradient-to-br from-blue-500 via-blue-600 to-indigo-600 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_4px_10px_-3px_rgba(37,99,235,0.45)] dark:from-sky-400 dark:to-blue-500 dark:text-slate-950'
+                        : 'bg-slate-100/80 text-slate-500 group-hover:bg-white group-hover:text-blue-600 group-hover:shadow-[0_1px_3px_rgba(15,23,42,0.08)] dark:bg-white/[0.05] dark:text-slate-400 dark:group-hover:bg-white/10 dark:group-hover:text-sky-300'}`}
                     >
-                      <Icon className="h-[17px] w-[17px] stroke-[2]" />
+                      <Icon className="size-[17px] stroke-[1.9]" />
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className={`truncate text-[13px] font-semibold leading-tight ${isActive ? 'text-blue-700 dark:text-sky-300' : 'text-slate-900 dark:text-slate-100'}`}>
+                        <span className={`truncate text-[13px] font-semibold leading-tight ${isActive ? 'text-blue-700 dark:text-sky-200' : 'text-slate-800 dark:text-slate-100'}`}>
                           {label}
                         </span>
                         {badgeText && (
                           <span
-                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${
+                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums leading-none ${
                               isActive
-                                ? 'bg-blue-600 text-white dark:bg-sky-500 dark:text-slate-950'
-                                : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                                ? 'bg-blue-600 text-white dark:bg-sky-400 dark:text-slate-950'
+                                : 'bg-slate-200/85 text-slate-700 dark:bg-white/10 dark:text-slate-200'
                             }`}
                           >
                             {badgeText}
@@ -176,8 +185,8 @@ export const Sidebar: React.FC = () => {
         </div>
       </nav>
 
-      <div className="shrink-0 border-t border-slate-200 bg-white px-3 py-3 dark:border-slate-800 dark:bg-[#0B1220]">
-        <p className="px-2.5 pb-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500 dark:text-slate-400">
+      <div className="shrink-0 border-t border-slate-200/75 bg-slate-50/70 px-3 py-2.5 dark:border-white/[0.07] dark:bg-white/[0.02]">
+        <p className="px-2.5 pb-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
           Account
         </p>
         <button
@@ -187,10 +196,10 @@ export const Sidebar: React.FC = () => {
             closeSidebar();
           }}
           aria-label="Account profile"
-          className="group flex h-[52px] w-full items-center gap-3 rounded-xl px-2.5 text-left text-slate-700 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 dark:text-slate-200 dark:hover:bg-slate-800/80 dark:hover:text-white"
+          className="group flex h-[clamp(44px,calc(10dvh-26px),52px)] w-full items-center gap-3 rounded-xl border border-slate-200/70 bg-white/80 px-2.5 text-left text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[background-color,border-color,color,transform] duration-150 hover:border-blue-200/80 hover:bg-white hover:text-slate-950 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:border-sky-400/25 dark:hover:bg-white/[0.07] dark:hover:text-white"
         >
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-sky-100 bg-sky-50 text-sky-600 dark:border-sky-400/20 dark:bg-sky-500/15 dark:text-sky-400">
-            <UserRound className="h-[17px] w-[17px] stroke-[2]" />
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] border border-sky-200/70 bg-gradient-to-br from-sky-50 to-blue-50 text-blue-600 dark:border-sky-400/25 dark:from-sky-500/15 dark:to-blue-500/15 dark:text-sky-300">
+            <UserRound className="size-[17px] stroke-[1.9]" />
           </span>
           <div className="min-w-0 flex-1">
             <span className="block truncate text-[13px] font-semibold text-slate-900 dark:text-slate-100">
@@ -208,16 +217,16 @@ export const Sidebar: React.FC = () => {
 
   const renderCollapsedRail = () => (
     <>
-      <nav aria-label="Compact primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-2.5">
+      <nav aria-label="Compact primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3">
         <div className="flex flex-col gap-3 px-2">
           {navGroups.map(({ group, items }, groupIndex) => (
             <div
               key={group}
               className={`flex flex-col gap-1 ${
-                groupIndex > 0 ? 'border-t border-slate-200 pt-3 dark:border-slate-800' : ''
+                groupIndex > 0 ? 'border-t border-slate-200/75 pt-3 dark:border-white/[0.07]' : ''
               }`}
             >
-              {items.map(({ id, label, rail, icon: Icon, iconClass }) => {
+              {items.map(({ id, label, rail, icon: Icon }) => {
                 const isActive =
                   activePage === id ||
                   (id === 'workspace' && activePage === 'papers') ||
@@ -226,29 +235,28 @@ export const Sidebar: React.FC = () => {
                   <button
                     key={id}
                     type="button"
+                    title={label}
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    onMouseEnter={event => setTooltip({ label, top: event.currentTarget.getBoundingClientRect().top + 16 })}
-                    onMouseLeave={() => setTooltip(null)}
-                    onFocus={event => setTooltip({ label, top: event.currentTarget.getBoundingClientRect().top + 16 })}
-                    onBlur={() => setTooltip(null)}
-                    className={`group relative mx-auto flex h-[54px] w-full flex-col items-center justify-center rounded-xl px-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 ${
+                    className={`group relative mx-auto flex h-[clamp(48px,6.8dvh,56px)] w-full flex-col items-center justify-center rounded-[14px] px-0 transition-[background-color,color,transform] duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 ${
                       isActive
-                        ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-sky-300'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-white'
+                        ? 'text-white'
+                        : 'text-slate-600 hover:bg-slate-200/55 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-white'
                     }`}
                   >
                     {isActive && (
-                      <span
+                      <motion.span
+                        layoutId="compact-nav-selection"
+                        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 480, damping: 39 }}
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-r-full bg-blue-600 dark:bg-sky-400"
+                        className="pointer-events-none absolute inset-0 rounded-[14px] bg-gradient-to-br from-blue-500 via-blue-600 to-indigo-600 shadow-[inset_0_1px_0_rgba(255,255,255,0.42),0_6px_14px_-4px_rgba(37,99,235,0.55)]"
                       />
                     )}
-                    <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg border ${iconClass}`}>
-                      <Icon className="h-[17px] w-[17px] stroke-[2]" />
+                    <span className="relative grid size-5 place-items-center motion-safe:transition-transform motion-safe:duration-150 motion-safe:group-hover:-translate-y-0.5">
+                      <Icon className="size-[19px] stroke-[1.85]" />
                     </span>
-                    <span className={`mt-1 block truncate text-[10px] font-medium leading-none ${isActive ? 'text-blue-700 dark:text-sky-300' : 'text-slate-600 dark:text-slate-400'}`}>
+                    <span className={`relative mt-1.5 block text-[10px] font-semibold tracking-tight leading-none ${isActive ? 'text-white' : 'text-slate-600 group-hover:text-blue-700 dark:text-slate-300 dark:group-hover:text-sky-300'}`}>
                       {rail}
                     </span>
                   </button>
@@ -258,21 +266,18 @@ export const Sidebar: React.FC = () => {
           ))}
         </div>
       </nav>
-      <div className="shrink-0 border-t border-slate-200 px-2 py-2.5 dark:border-slate-800">
+      <div className="shrink-0 border-t border-slate-200/75 px-2 py-2.5 dark:border-white/[0.07]">
         <button
           type="button"
+          title="Account profile"
           onClick={() => setIsProfileOpen(true)}
           aria-label="Account profile"
-          onMouseEnter={event => setTooltip({ label: 'Account', top: event.currentTarget.getBoundingClientRect().top + 16 })}
-          onMouseLeave={() => setTooltip(null)}
-          onFocus={event => setTooltip({ label: 'Account', top: event.currentTarget.getBoundingClientRect().top + 16 })}
-          onBlur={() => setTooltip(null)}
-          className="group mx-auto flex h-[52px] w-full flex-col items-center justify-center rounded-xl px-1 text-slate-600 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-white"
+          className="group mx-auto flex h-[50px] w-full flex-col items-center justify-center rounded-[14px] px-1 text-slate-600 transition-[background-color,color,transform] duration-150 hover:bg-slate-200/55 hover:text-slate-950 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 dark:text-slate-300 dark:hover:bg-white/[0.06] dark:hover:text-white"
         >
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-sky-100 bg-sky-50 text-sky-600 dark:border-sky-400/20 dark:bg-sky-500/15 dark:text-sky-400">
-            <UserRound className="h-[17px] w-[17px] stroke-[2]" />
+          <span className="grid size-5 place-items-center">
+            <UserRound className="size-[19px] stroke-[1.85]" />
           </span>
-          <span className="mt-1 block text-[10px] font-medium leading-none text-slate-600 dark:text-slate-400">
+          <span className="mt-1.5 block text-[10px] font-semibold leading-none text-slate-600 group-hover:text-blue-700 dark:text-slate-300 dark:group-hover:text-sky-300">
             Profile
           </span>
         </button>
@@ -282,48 +287,39 @@ export const Sidebar: React.FC = () => {
 
   return (
     <>
-      {/* Separate backdrop overlay behind the opaque navigation drawer */}
+      {/* Separate backdrop overlay behind the navigation drawer */}
       <div
         aria-hidden="true"
         onClick={closeSidebar}
-        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/35 backdrop-blur-[2px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/65 ${
+        className={`fixed inset-x-0 bottom-0 top-[64px] z-40 bg-slate-950/28 backdrop-blur-[3px] transition-opacity duration-200 motion-reduce:transition-none dark:bg-slate-950/55 ${
           isSidebarOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
 
-      {/* Desktop collapsed rail — solid opaque, preserves layout without jumping */}
+      {/* Desktop collapsed rail — preserves layout without jumping */}
       <div className="relative z-30 hidden w-[78px] shrink-0 md:block">
         <aside
           aria-label="Collapsed navigation rail"
           inert={isSidebarOpen}
-          className="flex h-full w-[78px] flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0B1220]"
+          className="flex h-full w-[78px] flex-col border-r border-slate-200/75 bg-gradient-to-b from-white via-[#fbfdff] to-[#f4f7fc] dark:border-white/[0.07] dark:from-[#0a1224] dark:via-[#080f1f] dark:to-[#060c18]"
         >
           {renderCollapsedRail()}
         </aside>
       </div>
 
-      {/* Unified expandable navigation drawer — 100% solid opaque, transform-based slide */}
+      {/* Unified expandable navigation drawer — transform-based slide */}
       <aside
         id="primary-sidebar-drawer"
         aria-label="Primary navigation drawer"
         aria-hidden={!isSidebarOpen}
         inert={!isSidebarOpen}
-        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200 bg-white shadow-[0_20px_50px_-15px_rgba(15,23,42,0.28)] transition-transform motion-reduce:transition-none dark:border-slate-800 dark:bg-[#0B1220] dark:shadow-[0_20px_50px_-15px_rgba(0,0,0,0.72)] md:w-[264px] md:max-w-[264px] ${
+        className={`fixed bottom-0 left-0 top-[64px] z-50 flex w-[88vw] max-w-[320px] flex-col border-r border-slate-200/80 bg-white/98 shadow-[0_24px_64px_-18px_rgba(15,23,42,0.28)] backdrop-blur-xl transition-transform motion-reduce:transition-none dark:border-white/[0.08] dark:bg-[#081020]/98 dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.78)] md:w-[280px] md:max-w-[280px] ${
           isSidebarOpen ? 'translate-x-0 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]' : 'pointer-events-none -translate-x-full duration-200 ease-[cubic-bezier(0.4,0,0.6,1)]'
         }`}
       >
         {renderExpandedContent('drawer')}
       </aside>
 
-      {tooltip && !isSidebarOpen && (
-        <span
-          role="tooltip"
-          className="pointer-events-none fixed left-[88px] z-[60] hidden -translate-y-1/2 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-white shadow-lg md:block"
-          style={{ top: tooltip.top }}
-        >
-          {tooltip.label}
-        </span>
-      )}
       <ProfileModal isOpen={isProfileOpen} onClose={() => setIsProfileOpen(false)} />
     </>
   );
