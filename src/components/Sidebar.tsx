@@ -245,16 +245,16 @@ export const Sidebar: React.FC = () => {
 
   const renderExpandedContent = (surfaceId: string) => (
     <>
-      <nav aria-label="Primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3.5">
-        <div className="flex flex-col gap-4 px-3">
+      <nav aria-label="Primary navigation" className="scrollbar-thin flex flex-1 flex-col overflow-y-auto overflow-x-hidden py-3">
+        <div className="flex min-h-full flex-1 flex-col gap-2 px-3">
           {navGroups.map(({ group, items }, groupIndex) => (
             <div
               key={group}
-              className={`flex flex-col gap-1 ${
-                groupIndex > 0 ? 'border-t border-slate-200/75 pt-4 dark:border-white/10' : ''
+              className={`flex flex-1 flex-col justify-evenly gap-1 ${
+                groupIndex > 0 ? 'border-t border-slate-200/75 pt-2.5 dark:border-white/10' : ''
               }`}
             >
-              <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
+              <p className="shrink-0 px-3 pb-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500">
                 {group}
               </p>
               {items.map(({ id, label, description, icon: Icon, tone }) => {
@@ -272,7 +272,7 @@ export const Sidebar: React.FC = () => {
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    className="group relative flex h-[clamp(46px,calc(9dvh-18px),52px)] w-full items-center gap-3 rounded-2xl px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                    className="group relative flex min-h-[44px] max-h-[64px] w-full flex-1 items-center gap-3 rounded-2xl px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
                   >
                     {isActive && (
                       <motion.span
@@ -366,12 +366,12 @@ export const Sidebar: React.FC = () => {
 
   const renderCollapsedRail = () => (
     <>
-      <nav aria-label="Compact primary navigation" className="scrollbar-thin flex-1 overflow-y-auto overflow-x-hidden py-3">
-        <div className="flex flex-col gap-2 px-2">
+      <nav aria-label="Compact primary navigation" className="scrollbar-thin flex flex-1 flex-col overflow-y-auto overflow-x-hidden py-2.5">
+        <div className="flex min-h-full flex-1 flex-col gap-2 px-2">
           {navGroups.map(({ group, items }, groupIndex) => (
             <div
               key={group}
-              className={`flex flex-col gap-1 ${
+              className={`flex flex-1 flex-col justify-evenly gap-1 ${
                 groupIndex > 0 ? 'border-t border-slate-200/75 pt-2 dark:border-white/10' : ''
               }`}
             >
@@ -390,7 +390,7 @@ export const Sidebar: React.FC = () => {
                     onClick={() => handleNavClick(id)}
                     aria-label={label}
                     aria-current={isActive ? 'page' : undefined}
-                    className="group relative mx-auto flex h-[50px] w-full flex-col items-center justify-center rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
+                    className="group relative mx-auto flex min-h-[46px] max-h-[68px] w-full flex-1 flex-col items-center justify-center rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40"
                   >
                     {isActive && (
                       <motion.span
